@@ -914,6 +914,14 @@ export function InProgressView({
                     </span>
                   </>
                 )}
+                {settings && settings.category !== "Image" && (Boolean(settings.startTime?.trim()) || Boolean(settings.endTime?.trim())) && (
+                  <>
+                    <span className="text-zinc-600">•</span>
+                    <span className="inline-flex items-center gap-1 rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
+                      Trim: {settings.startTime?.trim() || "0:00"} - {settings.endTime?.trim() || "end"}
+                    </span>
+                  </>
+                )}
               </div>
             </div>
           </div>

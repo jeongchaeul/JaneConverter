@@ -1866,6 +1866,64 @@ def cleanup_stale_staging_directories(directory: str, max_age_seconds: float = 8
     return cleaned
 
 
+def _format_duration_label(seconds: float) -> str:
+    """Format a duration in seconds as H:MM:SS or M:SS."""
+    total_seconds = max(0, int(round(seconds)))
+    hours, rem = divmod(total_seconds, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours}:{minutes:02d}:{secs:02d}"
+    return f"{minutes}:{secs:02d}"
+
+
+def _validate_trim_range(
+    input_path: str,
+    start_time: Optional[str],
+    end_time: Optional[str],
+    source_duration: Optional[float] = None,
+) -> None:
+    """Validate that trim offsets are ordered and within the source media duration."""
+    if not start_time and not end_time:
+        return
+
+    start_sec = parse_time_offset_seconds(start_time)
+    end_sec = parse_time_offset_seconds(end_time)
+    if start_sec is not None and end_sec is not None and end_sec <= start_sec:
+        raise ValueError(
+            f"Invalid trim range: end time ({end_time}) must be greater than start time ({start_time})."
+        )
+
+    effective_duration: Optional[float] = None
+    if isinstance(source_duration, (int, float)) and source_duration > 0:
+        effective_duration = float(source_duration)
+    elif input_path and os.path.isfile(input_path):
+        probe = probe_media_streams(input_path)
+        if probe:
+            fmt_dur = probe.get("format", {}).get("duration")
+            try:
+                if fmt_dur is not None and float(fmt_dur) > 0:
+                    effective_duration = float(fmt_dur)
+            except (TypeError, ValueError):
+                pass
+            if effective_duration is None:
+                stream_durs: list[float] = []
+                for stream in probe.get("streams", []):
+                    try:
+                        val = stream.get("duration")
+                        if val is not None and float(val) > 0:
+                            stream_durs.append(float(val))
+                    except (TypeError, ValueError):
+                        continue
+                if stream_durs:
+                    effective_duration = max(stream_durs)
+
+    if effective_duration is not None and effective_duration > 0 and start_sec is not None and start_sec >= effective_duration:
+        raise ValueError(
+            f"Invalid trim range: start time ({start_time}) is past the media duration ({_format_duration_label(effective_duration)}). "
+            "Clear or adjust Trim start/end time in Advanced Settings and try again."
+        )
+
+
 def convert_media(
     input_path: str,
     output_dir: str,
@@ -1903,6 +1961,7 @@ def convert_media(
     output_filename = sanitize_filename(output_filename or os.path.basename(input_path))
     start_time = sanitize_time_offset(start_time)
     end_time = sanitize_time_offset(end_time)
+    _validate_trim_range(input_path, start_time, end_time, source_duration=source_duration)
     if _recovery is None:
         _recovery = _create_recovery_coordinator(
             target_format=target_format, bitrate=bitrate, sample_rate=sample_rate,

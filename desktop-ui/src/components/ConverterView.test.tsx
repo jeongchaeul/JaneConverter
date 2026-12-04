@@ -308,6 +308,29 @@ describe("Converter account access feedback", () => {
     view.container.remove();
   });
 
+  it("shows active trim indicator when advanced settings is collapsed and clears it on click", async () => {
+    const onSettings = vi.fn();
+    const view = renderView(undefined, undefined, undefined, null, onSettings, {
+      category: "Video",
+      format: "mp4",
+      startTime: "1:52",
+      endTime: "2:48",
+    });
+
+    expect(view.container.textContent).toContain("Trim: 1:52 - 2:48");
+    const clearButton = view.container.querySelector<HTMLButtonElement>('button[aria-label="Clear trim range"]');
+    expect(clearButton).not.toBeNull();
+
+    await act(async () => {
+      clearButton?.click();
+      await Promise.resolve();
+    });
+    expect(onSettings).toHaveBeenLastCalledWith(expect.objectContaining({ startTime: "", endTime: "" }));
+
+    await act(async () => { view.root.unmount(); });
+    view.container.remove();
+  });
+
   it("exposes playlist download strategy outside advanced settings and switches modes", async () => {
     const onSettings = vi.fn();
     const view = renderView(undefined, undefined, undefined, null, onSettings);

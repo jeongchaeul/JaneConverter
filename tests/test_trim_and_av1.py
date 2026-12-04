@@ -134,3 +134,49 @@ def test_apply_video_quality_to_av1_encoders():
     assert "34" in svt_args
     assert "-preset" in svt_args
     assert "8" in svt_args
+
+
+def test_convert_media_rejects_start_time_past_duration(tmp_path):
+    from janeconverter.converter import convert_media
+
+    dummy_input = tmp_path / "clip.mp4"
+    dummy_input.write_bytes(b"not-a-real-mp4")
+
+    with pytest.raises(
+        ValueError,
+        match=r"Invalid trim range: start time \(1:52\) is past the media duration \(0:12\)",
+    ):
+        convert_media(
+            input_path=str(dummy_input),
+            output_dir=str(tmp_path),
+            output_filename="out.mp4",
+            target_format="mp4",
+            start_time="1:52",
+            end_time="2:48",
+            source_duration=12.07,
+        )
+
+
+def test_convert_media_rejects_end_time_not_after_start_time(tmp_path):
+    from janeconverter.converter import convert_media
+
+    dummy_input = tmp_path / "clip.mp4"
+    dummy_input.write_bytes(b"not-a-real-mp4")
+
+    with pytest.raises(ValueError, match=r"Invalid trim range: end time"):
+        convert_media(
+            input_path=str(dummy_input),
+            output_dir=str(tmp_path),
+            output_filename="out.mp4",
+            target_format="mp4",
+            start_time="0:30",
+            end_time="0:20",
+            source_duration=60.0,
+        )
+
+
+def test_validate_duration_clamps_end_time_to_source_duration():
+    from janeconverter.media_probe import _validate_duration
+
+    # 12s source trimmed from 0:02 to 2:48 produces a ~10s output; should not fail
+    _validate_duration(12.0, 10.0, "0:02", "2:48", "video ")

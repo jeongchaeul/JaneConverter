@@ -519,7 +519,10 @@ pub fn detect_gpu() -> (bool, String) {
 }
 
 pub fn settings_get_internal() -> ConverterSettings {
-    let values = read_kv();
+    settings_from_map(&read_kv())
+}
+
+fn settings_from_map(values: &std::collections::HashMap<String, String>) -> ConverterSettings {
     let output_dir = values
         .get("output_dir")
         .map(|value| crate::library::clean_windows_path(value))
@@ -589,8 +592,8 @@ pub fn settings_get_internal() -> ConverterSettings {
             .and_then(|value| value.parse().ok())
             .unwrap_or(2)
             .min(5),
-        start_time: values.get("start_time").cloned(),
-        end_time: values.get("end_time").cloned(),
+        start_time: Some(String::new()),
+        end_time: Some(String::new()),
         browser_session: values.get("browser_session").cloned(),
         playlist_mode: values
             .get("playlist_mode")
@@ -628,11 +631,7 @@ fn write_atomic(path: &Path, body: &str) -> io::Result<()> {
     fs::write(path, body)
 }
 
-pub fn write_settings(settings: &ConverterSettings) -> io::Result<()> {
-    let target = settings_path();
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent)?;
-    }
+fn serialize_settings_body(settings: &ConverterSettings) -> String {
     let clean = |v: &str| v.replace(['\r', '\n'], "");
     let output_dir = clean(&crate::library::clean_windows_path(&settings.output_dir));
     let fetched_dir = clean(&crate::library::clean_windows_path(&settings.fetched_dir));
@@ -643,8 +642,6 @@ pub fn write_settings(settings: &ConverterSettings) -> io::Result<()> {
     let resolution = clean(&settings.resolution);
     let sample_rate = settings.sample_rate.to_string();
     let retries = settings.retries.min(5).to_string();
-    let start_time = clean(&settings.start_time.clone().unwrap_or_default());
-    let end_time = clean(&settings.end_time.clone().unwrap_or_default());
     let browser_session = clean(
         &settings
             .browser_session
@@ -664,7 +661,7 @@ pub fn write_settings(settings: &ConverterSettings) -> io::Result<()> {
             .clone()
             .unwrap_or_else(|| "original".into()),
     );
-    let body = [
+    [
         ("output_dir", output_dir.as_str()),
         ("fetched_dir", fetched_dir.as_str()),
         ("temp_dir", temp_dir.as_str()),
@@ -739,8 +736,8 @@ pub fn write_settings(settings: &ConverterSettings) -> io::Result<()> {
             },
         ),
         ("retries", retries.as_str()),
-        ("start_time", start_time.as_str()),
-        ("end_time", end_time.as_str()),
+        ("start_time", ""),
+        ("end_time", ""),
         ("browser_session", browser_session.as_str()),
         ("playlist_mode", playlist_mode.as_str()),
         ("concurrency", concurrency.as_str()),
@@ -748,7 +745,15 @@ pub fn write_settings(settings: &ConverterSettings) -> io::Result<()> {
     ]
     .iter()
     .map(|(key, value)| format!("{key}={value}\n"))
-    .collect::<String>();
+    .collect::<String>()
+}
+
+pub fn write_settings(settings: &ConverterSettings) -> io::Result<()> {
+    let target = settings_path();
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let body = serialize_settings_body(settings);
     write_atomic(&target, &body)?;
     if let Some(backup) = settings_backup_path() {
         let _ = write_atomic(&backup, &body);
@@ -844,5 +849,21 @@ mod tests {
             parse_kv_str(&fs::read_to_string(&target).expect("settings file should be readable"));
         assert_eq!(round_tripped, parsed);
         let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn trim_timestamps_are_not_loaded_or_persisted_across_sessions() {
+        let stale = parse_kv_str("category=Video\nformat=mp4\nstart_time=1:52\nend_time=2:48\n");
+        let loaded = settings_from_map(&stale);
+        assert_eq!(loaded.start_time.as_deref(), Some(""));
+        assert_eq!(loaded.end_time.as_deref(), Some(""));
+
+        let mut with_trim = loaded;
+        with_trim.start_time = Some("1:52".into());
+        with_trim.end_time = Some("2:48".into());
+        let serialized = serialize_settings_body(&with_trim);
+        let reparsed = parse_kv_str(&serialized);
+        assert_eq!(reparsed.get("start_time").map(String::as_str), Some(""));
+        assert_eq!(reparsed.get("end_time").map(String::as_str), Some(""));
     }
 }

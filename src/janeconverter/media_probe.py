@@ -289,7 +289,8 @@ def _validate_duration(
         s_sec = parse_time_offset_seconds(start_time) or 0.0
         e_sec = parse_time_offset_seconds(end_time)
         if e_sec is not None and e_sec > s_sec:
-            expected_trim_duration = e_sec - s_sec
+            effective_end = min(e_sec, source_duration) if source_duration > 0 else e_sec
+            expected_trim_duration = (effective_end - s_sec) if effective_end > s_sec else None
         elif source_duration > s_sec:
             expected_trim_duration = source_duration - s_sec
         else:

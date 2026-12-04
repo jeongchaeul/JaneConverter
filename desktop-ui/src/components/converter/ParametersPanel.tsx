@@ -187,7 +187,7 @@ export function ParametersPanel({
           <span className="mb-2 hidden text-[11px] font-medium text-transparent select-none md:block" aria-hidden="true">
             &nbsp;
           </span>
-          <div className="flex min-h-[42px] items-center">
+          <div className="flex min-h-[42px] flex-wrap items-center gap-2">
             <button
               type="button"
               role="switch"
@@ -208,6 +208,21 @@ export function ParametersPanel({
               </span>
               Advanced settings
             </button>
+            {!isImage && (Boolean(settings.startTime?.trim()) || Boolean(settings.endTime?.trim())) && (
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-500/30 bg-amber-500/10 px-2.5 py-1 text-[11px] font-medium text-amber-300">
+                <span>
+                  Trim: {settings.startTime?.trim() || "0:00"} - {settings.endTime?.trim() || "end"}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => update({ startTime: "", endTime: "" })}
+                  className="rounded px-1 text-[10px] font-semibold text-amber-200 hover:bg-amber-500/20 hover:text-white"
+                  aria-label="Clear trim range"
+                >
+                  Clear
+                </button>
+              </span>
+            )}
           </div>
         </div>
       </div>
