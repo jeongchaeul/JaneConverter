@@ -165,7 +165,13 @@ export default function App() {
   const activeJobSuggestLosslessRef = useRef(false);
   const activeJobContextRef = useRef<ActiveJobContext | null>(null);
   const lastJobContextRef = useRef<ActiveJobContext | null>(null);
-  const [failure, setFailure] = useState<{ title: string; message: string; suggestLossless: boolean; elapsedMs?: number } | null>(null);
+  const [failure, setFailure] = useState<{
+    title: string;
+    message: string;
+    suggestLossless: boolean;
+    elapsedMs?: number;
+    action?: "converter" | "settings";
+  } | null>(null);
   const [success, setSuccess] = useState<SuccessPromptState | null>(null);
   const failureCloseRef = useRef<HTMLButtonElement>(null);
   const successCloseRef = useRef<HTMLButtonElement>(null);
@@ -691,9 +697,9 @@ export default function App() {
     setRawEvents((current) => [...current.slice(-9999), { jobId: "ui", kind: "status", message }]);
   }, []);
 
-  const errorMessage = useCallback((message: string) => {
+  const errorMessage = useCallback((message: string, action?: "converter" | "settings") => {
     statusMessage(message);
-    setFailure({ title: "Something went wrong", message, suggestLossless: false });
+    setFailure({ title: "Something went wrong", message, suggestLossless: false, action });
   }, [statusMessage]);
 
   const handleCheckUpdates = useCallback(async (): Promise<UpdateCheckResult> => {
@@ -755,7 +761,7 @@ export default function App() {
       );
     } catch (error) {
       const failure = error instanceof Error ? error.message : String(error);
-      errorMessage(`yt-dlp could not be updated: ${failure}`);
+      errorMessage(`yt-dlp could not be updated: ${failure}`, "settings");
     } finally {
       setUpdatingEngine(false);
     }
@@ -1350,6 +1356,8 @@ export default function App() {
                 ? "Wait for the active operation to complete, or click Abort to stop it before starting a new conversion."
                 : /timed out|capture|guest session|no public photos/i.test(failure.message)
                 ? "Verify the post link is publicly viewable, or use Account Access with the Browser Capture extension if the post requires sign-in."
+                : failure.action === "settings"
+                ? "This is an update problem, not a conversion problem, so changing preset will not help. The installed extractor still works; retry the update from Settings when you have a connection, or update yt-dlp through the desktop build's own update check."
                 : failure.suggestLossless
                 ? <>Try <strong className="text-white">Image → Lossless Image</strong> in Converter, then run the conversion again.</>
                 : failure.message.toLowerCase().includes("audio") || (settings.category === "Audio" || settings.category === "Music")
@@ -1358,7 +1366,17 @@ export default function App() {
             </div>
             <div className="mt-5 flex justify-end gap-2">
               <button type="button" onClick={() => setFailure(null)} className="subtle-button px-3 py-2 text-xs">Close</button>
-              <button type="button" onClick={() => { setFailure(null); setActiveView("converter"); }} className="primary-button px-3 py-2 text-xs">Open Converter</button>
+              <button
+                type="button"
+                onClick={() => {
+                  const target = failure.action === "settings" ? "settings" : "converter";
+                  setFailure(null);
+                  setActiveView(target);
+                }}
+                className="primary-button px-3 py-2 text-xs"
+              >
+                {failure.action === "settings" ? "Open Settings" : "Open Converter"}
+              </button>
             </div>
           </section>
         </div>

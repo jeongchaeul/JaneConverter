@@ -27,6 +27,7 @@ MAX_WHEEL_BYTES = 25 * 1024 * 1024
 MAX_EXTRACTED_BYTES = 100 * 1024 * 1024
 
 _CALVER_RE = re.compile(r"^(\d{4})(?:\.\d+)+$")
+_CALVER_PARTS_RE = re.compile(r"^\d+(?:\.\d+)*$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -61,6 +62,25 @@ def is_valid_calver(ver: str) -> bool:
         return False
     year = int(match.group(1))
     return 2024 <= year <= 2029
+
+
+def normalize_calver(ver: str) -> Optional[str]:
+    """Return a zero-pad-insensitive canonical form of a yt-dlp CalVer string.
+
+    yt-dlp publishes releases on PyPI as ``2026.12.6`` but writes
+    ``__version__ = '2026.12.06'`` into ``yt_dlp/version.py`` inside that same
+    wheel, so the padding differs between the two sources for one release.
+    Canonicalising both sides before comparing stops a purely cosmetic zero
+    difference from being reported as a corrupt download.
+    """
+    if not isinstance(ver, str):
+        return None
+    candidate = ver.strip()
+    if candidate[:1] in ("v", "V"):
+        candidate = candidate[1:]
+    if not _CALVER_PARTS_RE.fullmatch(candidate):
+        return None
+    return ".".join(str(int(part)) for part in candidate.split("."))
 
 
 def is_newer_version(candidate: str, current: str) -> bool:
@@ -267,7 +287,7 @@ def install_yt_dlp_override(
             "updated": False,
             "error": f"PyPI returned an unsupported yt-dlp version '{latest_version}'.",
         }
-    if clean_target and latest_version != clean_target:
+    if clean_target and normalize_calver(latest_version) != normalize_calver(clean_target):
         return {
             "success": False,
             "updated": False,
@@ -384,13 +404,18 @@ def install_yt_dlp_override(
             }
 
         extracted_version = _extract_version_from_file(version_file)
-        if extracted_version != latest_version:
+        # PyPI metadata and the in-wheel __version__ disagree only by zero
+        # padding for the same release (2026.12.6 vs 2026.12.06), so compare
+        # canonical forms and keep the PyPI string as the authoritative label.
+        if normalize_calver(extracted_version or "") != normalize_calver(latest_version):
             return {
                 "success": False,
                 "updated": False,
                 "error": (
                     f"Extracted yt-dlp version '{extracted_version}' did not match "
-                    f"expected v{latest_version}."
+                    f"expected v{latest_version} "
+                    f"(normalised: {normalize_calver(extracted_version or '')} vs "
+                    f"{normalize_calver(latest_version)})."
                 ),
             }
 

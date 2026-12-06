@@ -18,11 +18,12 @@ def _build_wheel_bytes(
     version: str = "2026.11.23",
     extra_entries: dict[str, bytes] | None = None,
     symlink_entry: str | None = None,
+    version_py_value: str | None = None,
 ) -> tuple[bytes, str]:
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("yt_dlp/__init__.py", "from .version import __version__\n")
-        zf.writestr("yt_dlp/version.py", f"__version__ = '{version}'\n")
+        zf.writestr("yt_dlp/version.py", f"__version__ = '{version_py_value or version}'\n")
         zf.writestr("yt_dlp/extractor/__init__.py", "# extractor\n")
         zf.writestr(f"yt_dlp-{version}.dist-info/METADATA", f"Name: yt-dlp\nVersion: {version}\n")
         if extra_entries:
@@ -167,6 +168,74 @@ def test_install_yt_dlp_override_rejects_zip_slip_and_symlinks(monkeypatch, tmp_
     assert "symlink" in res_sym["error"].lower()
 
 
+def test_normalize_calver_treats_zero_padding_as_equal():
+    assert engine_override.normalize_calver("2026.12.6") == engine_override.normalize_calver("2026.12.06")
+    assert engine_override.normalize_calver("v2026.12.06") == "2026.12.6"
+    assert engine_override.normalize_calver("2026.01.29") == "2026.1.29"
+    assert engine_override.normalize_calver("2026.12.7") != engine_override.normalize_calver("2026.12.6")
+    assert engine_override.normalize_calver("") is None
+    assert engine_override.normalize_calver("2026.12.dev0") is None
+    assert engine_override.normalize_calver(None) is None
+
+
+def test_install_yt_dlp_override_accepts_zero_padded_wheel_version(monkeypatch, tmp_path):
+    """PyPI labels the release 2026.12.6 while the wheel writes '2026.12.06'.
+
+    Both describe the same release, so the installer must accept it instead of
+    failing with a version mismatch.
+    """
+    wheel_bytes, sha256_hex = _build_wheel_bytes(
+        "2026.12.6",
+        version_py_value="2026.12.06",
+    )
+    _mock_pypi_get(monkeypatch, "2026.12.6", wheel_bytes, sha256_hex)
+
+    res = engine_override.install_yt_dlp_override(
+        target_version="2026.12.6",
+        overrides_dir=tmp_path,
+    )
+
+    assert res["success"] is True
+    assert res["updated"] is True
+    assert res["latest_version"] == "2026.12.6"
+
+    manifest = json.loads(
+        (tmp_path / engine_override.ACTIVE_DIR_NAME / engine_override.MANIFEST_NAME).read_text(
+            encoding="utf-8"
+        )
+    )
+    assert manifest["version"] == "2026.12.6"
+
+
+def test_install_yt_dlp_override_accepts_zero_padded_target_version(monkeypatch, tmp_path):
+    """The caller may ask for '2026.12.06' while PyPI reports '2026.12.6'."""
+    wheel_bytes, sha256_hex = _build_wheel_bytes("2026.12.6", version_py_value="2026.12.06")
+    _mock_pypi_get(monkeypatch, "2026.12.6", wheel_bytes, sha256_hex)
+
+    res = engine_override.install_yt_dlp_override(
+        target_version="2026.12.06",
+        overrides_dir=tmp_path,
+    )
+
+    assert res["success"] is True
+    assert res["updated"] is True
+    assert res["latest_version"] == "2026.12.6"
+
+
+def test_install_yt_dlp_override_rejects_genuinely_different_wheel_version(monkeypatch, tmp_path):
+    wheel_bytes, sha256_hex = _build_wheel_bytes("2026.12.6", version_py_value="2026.11.30")
+    _mock_pypi_get(monkeypatch, "2026.12.6", wheel_bytes, sha256_hex)
+
+    res = engine_override.install_yt_dlp_override(
+        target_version="2026.12.6",
+        overrides_dir=tmp_path,
+    )
+
+    assert res["success"] is False
+    assert "did not match" in res["error"]
+    assert not (tmp_path / engine_override.ACTIVE_DIR_NAME).exists()
+
+
 def test_install_yt_dlp_override_rejects_invalid_calver(tmp_path):
     for bad in ("2035.01.01", "2020.01.01", "invalid"):
         res = engine_override.install_yt_dlp_override(
@@ -193,6 +262,15 @@ def test_activate_yt_dlp_override_precedence(monkeypatch, tmp_path):
     try:
         for k in list(saved_yt_modules):
             sys.modules.pop(k, None)
+
+        # Start from a clean meta_path. Importing janeconverter already runs
+        # activate_yt_dlp_override() against the real per-user overrides dir,
+        # so on any machine that has a genuine override installed a finder is
+        # present before this test runs and the Case 1 assertion would fail
+        # for reasons unrelated to the behaviour under test.
+        sys.meta_path[:] = [
+            f for f in sys.meta_path if not isinstance(f, engine_override._YtDlpOverrideFinder)
+        ]
 
         # Case 1: Bundled is newer or equal -> skip override
         monkeypatch.setattr(engine_override, "get_bundled_yt_dlp_version", lambda: "2026.12.01")
