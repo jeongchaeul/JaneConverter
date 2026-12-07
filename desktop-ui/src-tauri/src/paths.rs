@@ -538,9 +538,10 @@ fn parse_bool(values: &HashMap<String, String>, key: &str, default: bool) -> boo
 static GPU_CACHE: std::sync::OnceLock<(bool, String)> = std::sync::OnceLock::new();
 
 /// `ffmpeg -encoders` reports every encoder the binary was compiled with, so an
-/// encoder name alone is not proof the host has the hardware. The NVIDIA, AMD
-/// and Intel driver paths each expose their own device node; VAAPI needs an
-/// explicit `/dev/dri/render*` node to be usable at all.
+/// encoder name alone is not proof the host has the hardware. The static Linux
+/// FFmpeg we bundle lists `h264_nvenc` on every machine, which is why a CI
+/// runner with no GPU used to report "NVIDIA NVENC". Each vendor now has to
+/// show a driver surface before we claim it.
 #[cfg(target_os = "linux")]
 fn vaapi_device_available() -> bool {
     let Ok(entries) = fs::read_dir("/dev/dri") else {
@@ -567,23 +568,37 @@ pub fn detect_gpu() -> (bool, String) {
                 .ok()
                 .map(|value| String::from_utf8_lossy(&value.stdout).to_ascii_lowercase())
                 .unwrap_or_default();
-            if text.contains("h264_nvenc") {
-                return (true, "NVIDIA NVENC".into());
+
+            // Windows and macOS expose one encoder per vendor driver, so the
+            // encoder name is a reliable signal there.
+            #[cfg(not(target_os = "linux"))]
+            {
+                if text.contains("h264_nvenc") {
+                    return (true, "NVIDIA NVENC".into());
+                }
+                if text.contains("h264_amf") {
+                    return (true, "AMD AMF".into());
+                }
+                if text.contains("h264_qsv") {
+                    return (true, "Intel Quick Sync".into());
+                }
+                if text.contains("h264_videotoolbox") {
+                    return (true, "Apple VideoToolbox".into());
+                }
+                return (false, "CPU mode".into());
             }
-            if text.contains("h264_amf") {
-                return (true, "AMD AMF".into());
-            }
-            if text.contains("h264_qsv") {
-                return (true, "Intel Quick Sync".into());
-            }
-            if text.contains("h264_videotoolbox") {
-                return (true, "Apple VideoToolbox".into());
-            }
+
+            // On Linux every vendor path (NVIDIA, AMD, Intel) runs through
+            // VAAPI, and the bundled static FFmpeg advertises all the vendor
+            // encoders on every machine. A render node is the only honest test,
+            // so the label is deliberately vendor-neutral.
             #[cfg(target_os = "linux")]
-            if text.contains("h264_vaapi") && vaapi_device_available() {
-                return (true, "VAAPI".into());
+            {
+                if text.contains("h264_vaapi") && vaapi_device_available() {
+                    return (true, "VAAPI".into());
+                }
+                return (false, "CPU mode".into());
             }
-            (false, "CPU mode".into())
         })
         .clone()
 }
