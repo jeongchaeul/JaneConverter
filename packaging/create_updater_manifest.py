@@ -57,13 +57,14 @@ def platform_asset(
     }
 
 
-def create_manifest(
+def build_manifest(
     *,
     version: str,
     commit: str,
     repository: str,
     artifacts: Path,
     notes: str = "",
+    allow_missing_platforms: bool = False,
 ) -> dict[str, object]:
     if not COMMIT_PATTERN.fullmatch(commit):
         raise ValueError("The source commit must be a full 40-character lowercase SHA.")
@@ -79,10 +80,20 @@ def create_manifest(
         "darwin-aarch64": "JaneConverter-continuous-macos-arm64.app.tar.gz",
         "darwin-x86_64": "JaneConverter-continuous-macos-x86_64.app.tar.gz",
     }
-    platforms = {
-        target: platform_asset(artifacts, repository, filename)
-        for target, filename in platform_files.items()
-    }
+    platforms: dict[str, dict[str, str]] = {}
+    for target, filename in platform_files.items():
+        try:
+            platforms[target] = platform_asset(artifacts, repository, filename)
+        except ValueError:
+            # A continuous build must not be blocked by one platform. GitHub's
+            # macOS runner pool is routinely starved, and a missing platform
+            # entry simply means the updater offers nothing there rather than
+            # pointing at a package from a different build.
+            if not allow_missing_platforms:
+                raise
+            print(f"Skipping {target}: {filename} was not produced by this build.")
+    if not platforms:
+        raise ValueError("No platform produced an updater package for this build.")
     release_notes = notes.strip() if notes.strip() else get_commit_log_notes(commit)
     return {
         "version": version,
@@ -96,6 +107,24 @@ def create_manifest(
     }
 
 
+def create_manifest(
+    *,
+    version: str,
+    commit: str,
+    repository: str,
+    artifacts: Path,
+    notes: str = "",
+) -> dict[str, object]:
+    """Strict variant: every platform must be present. Used by tagged releases."""
+    return build_manifest(
+        version=version,
+        commit=commit,
+        repository=repository,
+        artifacts=artifacts,
+        notes=notes,
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", required=True)
@@ -104,14 +133,24 @@ def main() -> int:
     parser.add_argument("--artifacts-dir", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--notes", default="", help="Custom changelog / notes string")
+    parser.add_argument(
+        "--allow-missing-platforms",
+        action="store_true",
+        help=(
+            "Publish the platforms this build produced instead of failing when one is "
+            "absent. The continuous feed uses this so a starved macOS runner cannot "
+            "block a Linux or Windows update."
+        ),
+    )
     args = parser.parse_args()
 
-    manifest = create_manifest(
+    manifest = build_manifest(
         version=args.version,
         commit=args.commit,
         repository=args.repository,
         artifacts=args.artifacts_dir,
         notes=args.notes,
+        allow_missing_platforms=args.allow_missing_platforms,
     )
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")

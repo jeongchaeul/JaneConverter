@@ -124,6 +124,58 @@ def test_continuous_manifest_uses_the_signed_windows_setup_executable(tmp_path):
     assert "dist/JaneConverter-continuous-windows-x64-setup.exe.sig" in workflow
 
 
+def test_continuous_manifest_tolerates_a_starved_platform(tmp_path):
+    """A missing macOS runner must not withhold a Linux or Windows fix."""
+    commit = "b" * 40
+    version = f"{__version__}+build.9.g{commit}"
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+    produced = {
+        "linux-x86_64": "JaneConverter-continuous-linux-x86_64.AppImage",
+        "windows-x86_64": "JaneConverter-continuous-windows-x64-setup.exe",
+    }
+    for platform, filename in produced.items():
+        (artifacts / filename).write_bytes(b"signed package")
+        (artifacts / f"{filename}.sig").write_text(f"signature-{platform}\n", encoding="utf-8")
+
+    output = tmp_path / "latest.json"
+
+    def run(*extra: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [
+                sys.executable,
+                str(REPO_ROOT / "packaging" / "create_updater_manifest.py"),
+                "--version",
+                version,
+                "--commit",
+                commit,
+                "--repository",
+                "jeongchaeul/JaneConverter",
+                "--artifacts-dir",
+                str(artifacts),
+                "--output",
+                str(output),
+                *extra,
+            ],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    strict = run()
+    assert strict.returncode != 0
+    assert "missing or empty" in (strict.stdout + strict.stderr)
+
+    relaxed = run("--allow-missing-platforms")
+    assert relaxed.returncode == 0, relaxed.stdout + relaxed.stderr
+    manifest = json.loads(output.read_text(encoding="utf-8"))
+    assert set(manifest["platforms"]) == {"linux-x86_64", "windows-x86_64"}
+
+    workflow = read(".github/workflows/continuous-updates.yml")
+    assert "--allow-missing-platforms" in workflow
+
+
 def test_linux_build_keeps_portable_tarball_and_can_build_updater_appimage():
     script = read("packaging/build_linux.sh")
 

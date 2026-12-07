@@ -291,6 +291,10 @@ jobs:
 
   publish:
     needs: [prepare, windows-x64, linux-x86_64, macos]
+    # A macOS runner that never gets allocated must not withhold a Windows or
+    # Linux fix. The manifest is built from whatever this run produced, and
+    # absent platforms simply are not offered by the updater.
+    if: ${{ always() && needs.prepare.result == 'success' && (needs.windows-x64.result == 'success' || needs.linux-x86_64.result == 'success' || needs.macos.result == 'success') }}
     runs-on: ubuntu-22.04
     permissions:
       contents: write
@@ -314,6 +318,7 @@ jobs:
             --commit "$SOURCE_COMMIT" \
             --repository "$GITHUB_REPOSITORY" \
             --artifacts-dir artifacts \
+            --allow-missing-platforms \
             --output artifacts/latest.json
       - name: Publish the rolling continuous update feed
         env:
