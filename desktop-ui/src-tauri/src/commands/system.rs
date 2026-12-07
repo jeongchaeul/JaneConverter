@@ -298,44 +298,31 @@ pub async fn runtime_info() -> Result<RuntimeInfo, String> {
 
 #[tauri::command]
 pub async fn hardware_snapshot() -> Result<HardwareSnapshot, String> {
-    tauri::async_runtime::spawn_blocking(|| {
-        let engine = find_python();
-        let mut command = Command::new(&engine);
-        if !packaged_engine(&engine) {
-            command.args(["run", "--locked", "janeconverter"]);
-        }
-        let target_pid = std::process::id().to_string();
-        command
-            .args([
-                "--hardware-snapshot-json",
-                "--hardware-target-pid",
-                &target_pid,
-            ])
-            .current_dir(project_root());
-        let output = crate::process::bounded_output(
-            &mut command,
-            std::time::Duration::from_secs(15),
-            &std::sync::atomic::AtomicBool::new(false),
-        )
-        .map_err(|error| format!("Could not read local hardware telemetry: {error}"))?;
-        if !output.status.success() {
-            let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            return Err(if detail.is_empty() {
-                format!("Hardware telemetry exited with status {}.", output.status)
-            } else {
-                detail
-            });
-        }
-        serde_json::from_slice(&output.stdout)
-            .map_err(|error| format!("Could not read the hardware telemetry response: {error}"))
-    })
-    .await
-    .map_err(|error| format!("Hardware telemetry task failed: {error}"))?
+    // Sampled in-process. This used to spawn the frozen Python engine on every
+    // poll, which cost most of a second of CPU per sample on a 2.8s timer.
+    tauri::async_runtime::spawn_blocking(crate::telemetry::hardware_snapshot)
+        .await
+        .map_err(|error| format!("Hardware telemetry task failed: {error}"))?
 }
 
 #[tauri::command]
 pub fn settings_get() -> model::ConverterSettings {
     settings_get_internal()
+}
+
+#[tauri::command]
+pub fn native_log_path() -> String {
+    crate::native_log::log_path().display().to_string()
+}
+
+#[tauri::command]
+pub fn runtime_self_check() -> serde_json::Value {
+    let (report, healthy) = crate::native_log::self_check();
+    serde_json::json!({
+        "healthy": healthy,
+        "logPath": crate::native_log::log_path().display().to_string(),
+        "report": report,
+    })
 }
 
 #[tauri::command]
@@ -442,6 +429,9 @@ pub async fn check_updates(
         command.arg("--check-updates");
     }
     command.current_dir(project_root());
+    // The engine needs the bundled ffmpeg/ffprobe on PATH and the same data
+    // root as a conversion, otherwise the update check reports a false negative.
+    prepare_command(&mut command);
     let output_res = tauri::async_runtime::spawn_blocking(move || {
         let cancel = std::sync::atomic::AtomicBool::new(false);
         crate::process::bounded_output(&mut command, Duration::from_secs(12), &cancel)

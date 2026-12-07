@@ -196,6 +196,58 @@ jobs:
             dist/JaneConverter-*-linux-x86_64.AppImage.sha256
             dist/JaneConverter-*-linux-x86_64.AppImage.sig
 
+  linux-distro-check:
+    # The AppImage is built on Ubuntu 22.04, but it is consumed on Fedora,
+    # Nobara, Arch and Debian. This job is the gate that was missing: it runs the
+    # shipped binary's own resolution logic on a non-Debian distro, which is the
+    # only place the `/usr/lib/<product>` resource layout can actually break.
+    needs: [validate, linux-x86_64]
+    runs-on: ubuntu-22.04
+    container: fedora:41
+    steps:
+      - name: Install extraction tools and the webview runtime
+        # The binary is dynamically linked against WebKitGTK, so it cannot even
+        # reach main() on a bare image. Installing the same runtime a Fedora user
+        # would have is also what makes this check meaningful: if these versions
+        # satisfy the shipped binary, the user's do too.
+        run: |
+          dnf install -y --setopt=install_weak_deps=False \
+            file tar gzip findutils \
+            webkit2gtk4.1 gtk3 librsvg2 libxdo fuse-libs openssl-libs \
+            fontconfig glib2
+      - name: Install the tray indicator library
+        # Tauri loads this with dlopen for the tray icon, so it is not a hard link
+        # dependency. Installed separately and tolerated so a rename in a future
+        # Fedora does not fail the runtime gate for an unrelated reason.
+        continue-on-error: true
+        run: |
+          dnf install -y --setopt=install_weak_deps=False libayatana-appindicator-gtk3 \
+            || dnf install -y --setopt=install_weak_deps=False libappindicator-gtk3
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-x86_64-release
+          path: release
+      - name: Verify the AppImage resolves its runtime on Fedora
+        run: |
+          set -euo pipefail
+          image="$(find "$GITHUB_WORKSPACE/release" -maxdepth 1 -name '*.AppImage' -print -quit)"
+          test -n "$image"
+          # Artifact upload does not always carry the executable bit through.
+          chmod +x "$image"
+          mkdir -p "$GITHUB_WORKSPACE/extracted"
+          cd "$GITHUB_WORKSPACE/extracted"
+          # The AppImage runtime needs FUSE to mount, which containers lack, so
+          # extract the payload and run the binary from inside it instead.
+          "$image" --appimage-extract >/dev/null
+          test -x squashfs-root/usr/bin/janeconverter-desktop
+          cd squashfs-root
+          # APPDIR is what the AppImage runtime exports at launch; setting it here
+          # reproduces the real environment without a mount.
+          if ! APPDIR="$PWD" ./usr/bin/janeconverter-desktop --self-check; then
+            echo "::error::The packaged runtime does not resolve on Fedora."
+            exit 1
+          fi
+
   macos:
     needs: validate
     name: macos-${{ matrix.arch }}
@@ -303,7 +355,7 @@ jobs:
 
   publish:
     if: startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/bootstrap-v2.2.6-') || (github.event_name == 'workflow_dispatch' && inputs.existing_release_tag != '')
-    needs: [validate, windows-x64, linux-x86_64, macos]
+    needs: [validate, windows-x64, linux-x86_64, linux-distro-check, macos]
     runs-on: ubuntu-22.04
     permissions:
       contents: write

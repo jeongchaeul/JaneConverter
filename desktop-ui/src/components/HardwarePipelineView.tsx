@@ -100,12 +100,17 @@ export function HardwarePipelineView({
   const current = snapshot;
   const finished = !active && progress >= 1;
   const stopped = !active && progress > 0 && progress < 1;
+  // Only NVIDIA exposes utilization/VRAM through nvidia-smi. AMD, Intel and
+  // Apple GPUs still accelerate conversion, they just cannot be metered here.
   const gpuTelemetry = current?.telemetrySource === "nvidia-smi";
+  const hasGpu = current?.gpuName && current.gpuName !== "Not available";
   const accelerator = settings.useGpu
     ? runtime?.gpuAvailable ? `${runtime.gpuLabel} (Adaptive GPU active)` : "Adaptive GPU enabled (CPU fallback active)"
     : runtime?.gpuAvailable ? "GPU available, disabled in current settings" : "CPU multi-core mode";
   const outputPath = settings.outputDir || "—";
   const fetchedPath = settings.fetchedDir || "—";
+  const processorLabel = current?.cpuName || (snapshotError ? "Processor unavailable" : "Detecting processor…");
+  const coresLabel = current ? `${current.logicalCores} logical cores` : snapshotError ? "Telemetry offline" : "—";
 
   return (
     <section className="muted-scroll min-h-full overflow-y-auto">
@@ -130,13 +135,13 @@ export function HardwarePipelineView({
           <div className="space-y-3">
             <div className="rounded-lg border border-white/[0.07] bg-black/[0.12] p-3">
               <div className="field-label">Processor</div>
-              <div className="mt-1 text-[13px] text-white">{current?.cpuName || "Detecting processor…"}</div>
-              <div className="mt-1 text-[10px] text-zinc-500">{current?.logicalCores || "—"} logical cores</div>
+              <div className="mt-1 text-[13px] text-white">{processorLabel}</div>
+              <div className="mt-1 text-[10px] text-zinc-500">{coresLabel}</div>
             </div>
             <div className="rounded-lg border border-white/[0.07] bg-black/[0.12] p-3">
               <div className="field-label">Accelerator</div>
               <div className="mt-1 text-[13px] text-white">{accelerator}</div>
-              <div className="mt-1 text-[10px] text-zinc-500">{current?.gpuName && current.gpuName !== "Not available" ? current.gpuName : runtime?.gpuLabel || "GPU not detected"}</div>
+              <div className="mt-1 text-[10px] text-zinc-500">{hasGpu ? current?.gpuName : runtime?.gpuLabel || "GPU not detected"}</div>
             </div>
             <div className="rounded-lg border border-white/[0.07] bg-black/[0.12] p-3">
               <div className="field-label">Runtime paths</div>
@@ -171,15 +176,24 @@ export function HardwarePipelineView({
               <Meter label="System RAM" value={current?.ramSystemPct || 0} detail={current ? `${current.ramUsedGb.toFixed(1)} / ${current.ramTotalGb.toFixed(1)} GB` : "—"} />
             </div>
             <div className="space-y-4">
-              <Meter label="GPU utilization" value={current?.gpuSystemPct || 0} detail={gpuTelemetry ? `${current.gpuSystemPct.toFixed(1)}%` : "Unavailable"} color="green" />
-              <Meter label="VRAM" value={gpuTelemetry && current.gpuVramTotalMb ? current.gpuVramUsedMb / current.gpuVramTotalMb * 100 : 0} detail={gpuTelemetry ? `${current.gpuVramUsedMb} / ${current.gpuVramTotalMb} MB` : "Unavailable"} />
+              <Meter label="GPU utilization" value={current?.gpuSystemPct || 0} detail={gpuTelemetry ? `${current.gpuSystemPct.toFixed(1)}%` : "Not reported"} color="green" />
+              <Meter label="VRAM" value={gpuTelemetry && current.gpuVramTotalMb ? current.gpuVramUsedMb / current.gpuVramTotalMb * 100 : 0} detail={gpuTelemetry ? `${current.gpuVramUsedMb} / ${current.gpuVramTotalMb} MB` : "Not reported"} />
               <div className="flex items-center gap-2 text-[10px] text-zinc-500">
                 <Thermometer size={13} />
                 GPU temperature: {current?.gpuTempC == null ? "Unavailable" : `${current.gpuTempC}°C`} · source: {current?.telemetrySource || "pending"}
               </div>
             </div>
           </div>
-          {snapshotError && <p role="status" className="mt-4 text-[10px] text-amber-300">Live telemetry unavailable: {snapshotError}</p>}
+          {snapshotError && (
+            <p role="status" className="mt-4 text-[10px] text-amber-300">
+              Live telemetry unavailable: {snapshotError} See Settings &gt; System for the native log.
+            </p>
+          )}
+          {!snapshotError && current && !gpuTelemetry && (
+            <p className="mt-4 text-[10px] text-zinc-600">
+              GPU load and VRAM are only readable on NVIDIA drivers. Conversion acceleration is unaffected.
+            </p>
+          )}
         </section>
       </div>
 
@@ -218,8 +232,8 @@ export function HardwarePipelineView({
 
       <div className="mt-4 grid gap-3 sm:grid-cols-3">
         <MetricCard icon={Cpu} label="JaneConverter memory" value={current ? `${current.ramAppMb.toFixed(0)} MB` : "—"} />
-        <MetricCard icon={MemoryStick} label="App VRAM" value={gpuTelemetry ? `${current.gpuAppVramMb} MB` : "Unavailable"} />
-        <MetricCard icon={Activity} label="Telemetry source" value={current?.telemetrySource || "Connecting"} />
+        <MetricCard icon={MemoryStick} label="App VRAM" value={gpuTelemetry ? `${current.gpuAppVramMb} MB` : "Not reported"} />
+        <MetricCard icon={Activity} label="Telemetry source" value={current?.telemetrySource || (snapshotError ? "Offline" : "Connecting")} />
       </div>
     </section>
   );

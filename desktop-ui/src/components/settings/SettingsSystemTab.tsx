@@ -6,6 +6,7 @@ import {
   ShieldCheck,
   Sparkles,
 } from "lucide-react";
+import { useState } from "react";
 import type { RuntimeInfo, UpdateCheckResult } from "../../bridge";
 import { bridge } from "../../bridge";
 import {
@@ -50,6 +51,28 @@ export function SettingsSystemTab({
     else setShowLocalChangesModal(true);
   };
 
+  const [diagnosticStatus, setDiagnosticStatus] = useState("");
+
+  const openNativeLog = async () => {
+    try {
+      const path = await bridge.nativeLogPath();
+      await bridge.openPath(path);
+      setDiagnosticStatus("");
+    } catch (error) {
+      setDiagnosticStatus(error instanceof Error ? error.message : String(error));
+    }
+  };
+
+  const copySelfCheck = async () => {
+    try {
+      const result = await bridge.runtimeSelfCheck();
+      await navigator.clipboard.writeText(result.report);
+      setDiagnosticStatus(result.healthy ? "Copied" : "Copied (runtime incomplete)");
+    } catch (error) {
+      setDiagnosticStatus(error instanceof Error ? error.message : String(error));
+    }
+  };
+
   return (
     <div className="space-y-4">
       <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-zinc-400">
@@ -68,6 +91,7 @@ export function SettingsSystemTab({
             ["FFmpeg", runtime?.ffmpegReady, runtime?.ffmpegPath || "Required by conversion and media probing"],
             ["GPU", runtime?.gpuAvailable, runtime?.gpuLabel],
             ["Data root", true, runtime?.dataRoot],
+            ["Project root", true, runtime?.projectRoot],
           ].map(([label, ready, detail]) => (
             <div key={String(label)} className="rounded-xl border border-white/[0.06] bg-black/10 px-3 py-2.5">
               <div className="flex items-center gap-2 text-xs text-zinc-300">
@@ -81,6 +105,23 @@ export function SettingsSystemTab({
               <div className="mt-1 truncate font-mono text-[10px] text-zinc-500">{String(detail ?? "Checking...")}</div>
             </div>
           ))}
+        </div>
+        <div className="mt-3 flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void openNativeLog()}
+            className="subtle-button px-3 py-1.5 text-[11px]"
+          >
+            Open native log
+          </button>
+          <button
+            type="button"
+            onClick={() => void copySelfCheck()}
+            className="subtle-button px-3 py-1.5 text-[11px]"
+          >
+            Copy diagnostic report
+          </button>
+          <span className="font-mono text-[10px] text-zinc-600">{diagnosticStatus}</span>
         </div>
       </section>
 

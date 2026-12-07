@@ -225,15 +225,18 @@ config["build"]["beforeBuildCommand"] = ""
 mode = os.environ["JANECONVERTER_TAURI_CONFIG_MODE"]
 config["bundle"]["active"] = mode == "updater"
 config["bundle"]["targets"] = ["appimage"] if mode == "updater" else []
+# Both artifact shapes ship the same payload. Declaring it here for the portable
+# build too keeps the two layouts honest: previously only the AppImage registered
+# the resources map, so the two artifacts disagreed about where the runtime lives.
+config["bundle"]["resources"] = {
+    os.environ["JANECONVERTER_RUNTIME_ROOT"]: "runtime",
+    os.environ["JANECONVERTER_STAGED_LICENSE"]: "LICENSE",
+    os.environ["JANECONVERTER_STAGED_NOTICES"]: "THIRD-PARTY-NOTICES.md",
+    os.environ["JANECONVERTER_STAGED_FFMPEG_INFO"]: "FFMPEG-BUILD-INFO.txt",
+    os.environ["JANECONVERTER_STAGED_FFMPEG_SOURCE_INFO"]: "FFMPEG-SOURCE-INFO.txt",
+}
 if mode == "updater":
     config["bundle"]["createUpdaterArtifacts"] = True
-    config["bundle"]["resources"] = {
-        os.environ["JANECONVERTER_RUNTIME_ROOT"]: "runtime",
-        os.environ["JANECONVERTER_STAGED_LICENSE"]: "LICENSE",
-        os.environ["JANECONVERTER_STAGED_NOTICES"]: "THIRD-PARTY-NOTICES.md",
-        os.environ["JANECONVERTER_STAGED_FFMPEG_INFO"]: "FFMPEG-BUILD-INFO.txt",
-        os.environ["JANECONVERTER_STAGED_FFMPEG_SOURCE_INFO"]: "FFMPEG-SOURCE-INFO.txt",
-    }
     config.setdefault("plugins", {})["updater"] = {
         "pubkey": os.environ["JANECONVERTER_UPDATER_PUBKEY"],
         "endpoints": ["https://github.com/jeongchaeul/JaneConverter/releases/download/continuous/latest.json"],
@@ -245,6 +248,55 @@ Path(os.environ["JANECONVERTER_TAURI_CONFIG"]).write_text(
     json.dumps(config, indent=2) + "\n", encoding="utf-8"
 )
 PY
+}
+
+# Verifies the shipped AppImage actually carries the runtime where the app looks
+# for it. The earlier smoke test only checked the staged payload before Tauri
+# wrapped it, so a broken resource mapping shipped green.
+verify_appimage_payload() {
+  local image="$1"
+  local extract_root="$BUILD_ROOT/appimage-verify"
+  rm -rf -- "$extract_root"
+  mkdir -p -- "$extract_root"
+  (
+    cd -- "$extract_root"
+    "$image" --appimage-extract >/dev/null 2>&1 || {
+      echo "Could not extract $image for payload verification." >&2
+      exit 1
+    }
+  )
+  local engine="$extract_root/squashfs-root/usr/lib/JaneConverter/runtime/engine/JaneConverterEngine"
+  local ffmpeg="$extract_root/squashfs-root/usr/lib/JaneConverter/runtime/bin/ffmpeg"
+  [[ -f "$engine" ]] || {
+    echo "AppImage payload is missing $engine." >&2
+    exit 1
+  }
+  [[ -x "$engine" ]] || {
+    echo "AppImage engine is not executable: $engine." >&2
+    exit 1
+  }
+  [[ -f "$ffmpeg" ]] || {
+    echo "AppImage payload is missing $ffmpeg." >&2
+    exit 1
+  }
+  echo "Verified AppImage payload at usr/lib/JaneConverter/runtime."
+
+  # Runs the shipped binary's own resolution logic against the real AppImage
+  # layout. Executed from `usr/bin` with `APPDIR` set, which is exactly how the
+  # AppImage runtime launches it, and without needing FUSE or a display.
+  local binary
+  binary="$(find "$extract_root/squashfs-root/usr/bin" -maxdepth 1 -type f -perm -111 -print -quit)"
+  [[ -n "$binary" ]] || {
+    echo "AppImage is missing an executable app binary." >&2
+    exit 1
+  }
+  echo "Running the packaged self-check from $binary:"
+  if ! APPDIR="$extract_root/squashfs-root" "$binary" --self-check; then
+    echo "The packaged runtime does not resolve correctly inside the AppImage." >&2
+    exit 1
+  fi
+
+  rm -rf -- "$extract_root"
 }
 
 export CARGO_TARGET_DIR="$TAURI_TARGET"
@@ -296,6 +348,7 @@ if ((ENABLE_UPDATER)); then
   }
   cp -p -- "$BUILT_APPIMAGE" "$UPDATER_ARTIFACT"
   cp -p -- "$BUILT_APPIMAGE.sig" "$UPDATER_SIGNATURE"
+  verify_appimage_payload "$UPDATER_ARTIFACT"
   (
     cd -- "$OUTPUT_DIR"
     sha256sum "$(basename -- "$UPDATER_ARTIFACT")" >"$(basename -- "$UPDATER_ARTIFACT").sha256"

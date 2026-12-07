@@ -229,7 +229,7 @@ def test_release_workflow_builds_and_publishes_all_agreed_platforms():
     assert "bash packaging/build_macos.sh" in workflow
     assert "macos-${{ matrix.arch }}.dmg.sha256" in workflow
     assert "uses: ./.github/workflows/ci.yml" in workflow
-    assert "needs: [validate, windows-x64, linux-x86_64, macos]" in workflow
+    assert "needs: [validate, windows-x64, linux-x86_64, linux-distro-check, macos]" in workflow
     assert "checksums.sha256" not in workflow
     assert "actions/upload-artifact@v4" in workflow
     assert "actions/download-artifact@v4" in workflow
@@ -239,6 +239,54 @@ def test_release_workflow_builds_and_publishes_all_agreed_platforms():
     assert workflow.count("uv run --locked python packaging/set_version.py --check") == 3
     assert "JaneConverter-*-linux-x86_64.AppImage" in workflow
     assert "JaneConverter-*-linux-x86_64.AppImage.sig" in workflow
+    # The AppImage layout is only exercised off Debian, which is where it broke.
+    assert "linux-distro-check:" in workflow
+    assert "container: fedora:41" in workflow
+    assert "--self-check" in workflow
+    # A bare Fedora image has no WebKitGTK, so the binary dies in the dynamic
+    # linker before main() and the gate would prove nothing.
+    distro_job = workflow.split("linux-distro-check:", 1)[1].split("macos:", 1)[0]
+    assert "webkit2gtk4.1" in distro_job
+    assert "gtk3" in distro_job
+    assert "--appimage-extract" in distro_job
+    assert 'APPDIR="$PWD"' in distro_job
+
+
+def test_linux_appimage_declares_its_payload_and_self_checks_it():
+    script = read("packaging/build_linux.sh")
+    paths = read("desktop-ui/src-tauri/src/paths.rs")
+
+    # Both artifact shapes must register the same resources map. Registering it
+    # only for the updater build is what let the AppImage ship an unreachable
+    # runtime while the portable tarball masked the bug.
+    resources_block = script.split('config["bundle"]["resources"] = {', 1)[1].split("}", 1)[0]
+    assert 'os.environ["JANECONVERTER_RUNTIME_ROOT"]: "runtime"' in resources_block
+    assert 'if mode == "updater":' in script.split('config["bundle"]["resources"] = {', 1)[1]
+    assert "verify_appimage_payload" in script
+    assert "--appimage-extract" in script
+    assert "usr/lib/JaneConverter/runtime/engine/JaneConverterEngine" in script
+    assert '"--self-check"' in script or "--self-check" in script
+
+    # The AppImage resource directory has to be a resolution candidate, and a
+    # release build must never fall back to the machine that compiled it.
+    assert "appimage_resource_candidates" in paths
+    assert 'var_os("APPDIR")' in paths
+    assert 'join("lib")' in paths
+    assert "debug_assertions" in paths
+
+
+def test_native_shell_logs_its_resolved_runtime_at_startup():
+    lib = read("desktop-ui/src-tauri/src/lib.rs")
+    log = read("desktop-ui/src-tauri/src/native_log.rs")
+    system = read("desktop-ui/src-tauri/src/commands/system.rs")
+
+    assert "native_log::log_startup()" in lib
+    assert ".setup(" in lib
+    assert "native_log_path" in lib and "runtime_self_check" in lib
+    assert "try_self_check" in read("desktop-ui/src-tauri/src/main.rs")
+    for field in ("project_root", "data_root", "python_path", "ffmpeg_path", "appdir"):
+        assert field in log
+    assert "native_log_path" in system and "runtime_self_check" in system
 
 
 def test_frozen_engine_entrypoint_calls_installed_package_cli():

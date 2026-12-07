@@ -61,6 +61,21 @@ button { cursor: pointer; }
 }
 .ambient-orb { animation: ambient-drift 14s ease-in-out infinite; will-change: transform, opacity; }
 .top-right-glow { background: radial-gradient(ellipse at center, var(--accent-subtle, rgba(197,43,104,.12)), rgba(95,23,70,.045) 44%, transparent 75%); filter: blur(48px); }
+
+/* WebKitGTK composites backdrop-filter on the CPU. With a dozen blurred layers
+   on screen it visibly drops frames, while WebView2 and WebKit do the same work
+   on the GPU. Dropping the effect on Linux only costs a little frostiness. */
+[data-platform="linux"] *,
+[data-platform="linux"] *::before,
+[data-platform="linux"] *::after {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+/* The glow is a radial gradient, which is already soft. The 48px blur pass over
+   a full-window element is the single most expensive filter in the app. */
+[data-platform="linux"] .top-right-glow {
+  filter: none;
+}
 .panel { border: 1px solid rgba(255,255,255,.075); background: rgba(255,255,255,.028); border-radius: 18px; }
 .field { border: 1px solid rgba(255,255,255,.09); background: rgba(0,0,0,.24); color: #ededed; border-radius: 10px; }
 .field:focus,

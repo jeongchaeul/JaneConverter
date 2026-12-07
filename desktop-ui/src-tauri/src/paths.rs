@@ -24,26 +24,74 @@ pub fn project_root() -> PathBuf {
                 }
             }
         }
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .and_then(Path::parent)
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("."))
+        // A release build must never report the machine that compiled it. If
+        // nothing resolves, fall back to the executable's own directory so the
+        // UI shows a path the user can act on instead of a CI runner path.
+        #[cfg(debug_assertions)]
+        {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .and_then(Path::parent)
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("."))
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            std::env::current_exe()
+                .ok()
+                .and_then(|executable| executable.parent().map(Path::to_path_buf))
+                .unwrap_or_else(|| PathBuf::from("."))
+        }
     })
     .clone()
 }
 
 pub(crate) fn project_root_candidates(directory: &Path) -> Vec<PathBuf> {
-    let mut candidates = vec![
+    let mut candidates = Vec::with_capacity(8);
+    if let Some(runtime) = macos_bundle_runtime(directory) {
+        candidates.push(runtime);
+    }
+    candidates.extend(appimage_resource_candidates(directory));
+    candidates.extend([
         directory.join("resources").join("runtime"),
         directory.join("runtime"),
         directory.join("resources"),
         directory.to_path_buf(),
-    ];
-    if let Some(runtime) = macos_bundle_runtime(directory) {
-        candidates.insert(0, runtime);
-    }
+    ]);
     candidates
+}
+
+/// Tauri maps `bundle.resources` to `${exe_dir}/../lib/${product_name}` on
+/// Linux and to `${APPDIR}/usr/lib/${product_name}` inside an AppImage
+/// (`tauri-utils::platform::resource_dir`). The AppImage binary lives in
+/// `usr/bin`, so none of the relative candidates above ever see the payload.
+fn appimage_resource_candidates(executable_directory: &Path) -> Vec<PathBuf> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = executable_directory;
+        Vec::new()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut candidates = Vec::new();
+        // `productName` in the generated tauri.conf.json.
+        const PRODUCT_NAMES: [&str; 2] = ["JaneConverter", "janeconverter-desktop"];
+
+        if let Some(parent) = executable_directory.parent() {
+            for name in PRODUCT_NAMES {
+                candidates.push(parent.join("lib").join(name).join("runtime"));
+            }
+        }
+        if let Some(appdir) = std::env::var_os("APPDIR") {
+            let appdir = PathBuf::from(appdir);
+            for name in PRODUCT_NAMES {
+                candidates.push(appdir.join("usr").join("lib").join(name).join("runtime"));
+            }
+        }
+        // Tauri keeps the resources root one level above `runtime`, so allow
+        // the root itself to be a candidate too.
+        candidates
+    }
 }
 
 fn macos_bundle_runtime(executable_directory: &Path) -> Option<PathBuf> {
@@ -71,6 +119,11 @@ fn is_runtime_root(directory: &Path) -> bool {
             .join(packaged_engine_name())
             .is_file()
         || directory.join("bin").join(ffmpeg_name()).is_file()
+}
+
+/// Same predicate as `is_runtime_root`, exposed for the startup banner.
+pub fn is_runtime_root_public(directory: &Path) -> bool {
+    is_runtime_root(directory)
 }
 
 fn is_source_checkout(directory: &Path) -> bool {
@@ -330,24 +383,24 @@ pub fn prepare_command(command: &mut Command) {
 }
 
 fn runtime_bin_candidates() -> Vec<PathBuf> {
-    let mut candidates = vec![project_root().join("bin")];
+    let mut candidates = Vec::with_capacity(8);
+    candidates.push(project_root().join("bin"));
     if let Ok(executable) = std::env::current_exe() {
         if let Some(directory) = executable.parent() {
+            candidates.extend(
+                project_root_candidates(directory)
+                    .into_iter()
+                    .map(|root| root.join("bin")),
+            );
             if let Some(runtime) = macos_bundle_runtime(directory) {
                 candidates.push(runtime.join("bin"));
             }
-            candidates.extend([
-                directory.join("bin"),
-                directory.join("resources").join("runtime").join("bin"),
-                directory.join("runtime").join("bin"),
-                directory.join("resources").join("bin"),
-            ]);
         }
     }
     candidates
 }
 
-fn find_executable_in_path(name: &str) -> Option<PathBuf> {
+pub(crate) fn find_executable_in_path(name: &str) -> Option<PathBuf> {
     let mut directories = Vec::new();
     #[cfg(target_os = "windows")]
     if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
@@ -402,20 +455,15 @@ pub fn find_ffmpeg() -> PathBuf {
     ];
     if let Ok(executable) = std::env::current_exe() {
         if let Some(directory) = executable.parent() {
+            candidates.push(directory.join(ffmpeg_name()));
+            candidates.extend(
+                project_root_candidates(directory)
+                    .into_iter()
+                    .map(|root| root.join("bin").join(ffmpeg_name())),
+            );
             if let Some(runtime) = macos_bundle_runtime(directory) {
                 candidates.push(runtime.join("bin").join(ffmpeg_name()));
             }
-            candidates.extend([
-                directory.join(ffmpeg_name()),
-                directory.join("bin").join(ffmpeg_name()),
-                directory
-                    .join("resources")
-                    .join("runtime")
-                    .join("bin")
-                    .join(ffmpeg_name()),
-                directory.join("runtime").join("bin").join(ffmpeg_name()),
-                directory.join("resources").join("bin").join(ffmpeg_name()),
-            ]);
         }
     }
     for candidate in candidates {
@@ -489,6 +537,24 @@ fn parse_bool(values: &HashMap<String, String>, key: &str, default: bool) -> boo
 
 static GPU_CACHE: std::sync::OnceLock<(bool, String)> = std::sync::OnceLock::new();
 
+/// `ffmpeg -encoders` reports every encoder the binary was compiled with, so an
+/// encoder name alone is not proof the host has the hardware. The NVIDIA, AMD
+/// and Intel driver paths each expose their own device node; VAAPI needs an
+/// explicit `/dev/dri/render*` node to be usable at all.
+#[cfg(target_os = "linux")]
+fn vaapi_device_available() -> bool {
+    let Ok(entries) = fs::read_dir("/dev/dri") else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        entry
+            .file_name()
+            .to_str()
+            .map(|name| name.starts_with("renderD"))
+            .unwrap_or(false)
+    })
+}
+
 pub fn detect_gpu() -> (bool, String) {
     GPU_CACHE
         .get_or_init(|| {
@@ -512,6 +578,10 @@ pub fn detect_gpu() -> (bool, String) {
             }
             if text.contains("h264_videotoolbox") {
                 return (true, "Apple VideoToolbox".into());
+            }
+            #[cfg(target_os = "linux")]
+            if text.contains("h264_vaapi") && vaapi_device_available() {
+                return (true, "VAAPI".into());
             }
             (false, "CPU mode".into())
         })
@@ -823,10 +893,42 @@ mod tests {
     fn project_root_candidates_prioritize_private_runtime_over_parent() {
         let dir = Path::new("/opt/JaneConverter");
         let candidates = project_root_candidates(dir);
-        assert_eq!(candidates[0], dir.join("resources").join("runtime"));
-        assert_eq!(candidates[1], dir.join("runtime"));
-        assert_eq!(candidates[2], dir.join("resources"));
-        assert_eq!(candidates[3], dir.to_path_buf());
+        let private = dir.join("resources").join("runtime");
+        let position = candidates
+            .iter()
+            .position(|candidate| *candidate == private)
+            .expect("the private runtime must be a candidate");
+        // Linux AppImage layouts are searched first, then the portable layout,
+        // then everything else. The ordering inside each group is fixed.
+        assert_eq!(candidates[position + 1], dir.join("runtime"));
+        assert_eq!(candidates[position + 2], dir.join("resources"));
+        assert_eq!(candidates[position + 3], dir.to_path_buf());
+        assert!(position + 3 < candidates.len());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn resolves_an_appimage_resource_directory_before_the_portable_layout() {
+        let dir = Path::new("/tmp/.mount_JaneCo/usr/bin");
+        let candidates = project_root_candidates(dir);
+        assert!(candidates.contains(&PathBuf::from(
+            "/tmp/.mount_JaneCo/usr/lib/JaneConverter/runtime"
+        )));
+        assert!(candidates.contains(&PathBuf::from(
+            "/tmp/.mount_JaneCo/usr/lib/janeconverter-desktop/runtime"
+        )));
+        assert_eq!(
+            candidates[0],
+            PathBuf::from("/tmp/.mount_JaneCo/usr/lib/JaneConverter/runtime")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn keeps_the_relative_runtime_candidates_for_the_portable_tarball() {
+        let dir = Path::new("/home/jane/JaneConverter");
+        let candidates = project_root_candidates(dir);
+        assert!(candidates.contains(&dir.join("resources").join("runtime")));
     }
 
     #[test]

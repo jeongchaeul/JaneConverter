@@ -5,9 +5,11 @@ mod facebook_capture;
 pub mod instances;
 mod library;
 mod model;
+mod native_log;
 mod paths;
 mod process;
 mod social_photo_capture;
+mod telemetry;
 
 use commands::*;
 pub use instances::{
@@ -110,6 +112,21 @@ pub(crate) fn cleanup_app_state(state: &AppState) {
     }
 }
 
+/// Handles `--self-check` before the window or webview is created, so a broken
+/// install reports its resolved paths instead of failing silently in the UI.
+pub fn try_self_check() {
+    let requested = std::env::args().any(|argument| argument == "--self-check");
+    if !requested {
+        return;
+    }
+    let (report, healthy) = native_log::self_check();
+    println!("{report}");
+    if !healthy {
+        eprintln!("self-check: resolved runtime is incomplete");
+    }
+    std::process::exit(if healthy { 0 } else { 1 });
+}
+
 pub fn run() {
     sweep_stale_webview_profiles();
     let builder = tauri::Builder::default();
@@ -119,11 +136,18 @@ pub fn run() {
     builder
         .manage(AppState::default())
         .manage(PendingUpdate::default())
+        .setup(|_app| {
+            native_log::log_startup();
+            telemetry::warm_up();
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             runtime_info,
             hardware_snapshot,
             settings_get,
             settings_save,
+            native_log_path,
+            runtime_self_check,
             set_data_root_path,
             choose_file,
             choose_files,

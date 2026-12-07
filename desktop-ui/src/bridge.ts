@@ -257,6 +257,8 @@ export interface JaneBridge {
   hardwareSnapshot(): Promise<HardwareSnapshot>;
   settingsGet(): Promise<ConverterSettings>;
   settingsSave(settings: ConverterSettings): Promise<void>;
+  nativeLogPath(): Promise<string>;
+  runtimeSelfCheck(): Promise<{ healthy: boolean; logPath: string; report: string }>;
   setDataRoot(path: string): Promise<string>;
   chooseFile(): Promise<string | null>;
   chooseFiles(): Promise<string[]>;
@@ -351,6 +353,10 @@ const demoBridge: JaneBridge = {
   },
   async settingsGet() { return { ...demoSettings }; },
   async settingsSave() {},
+  async nativeLogPath() { return "Unavailable in browser preview"; },
+  async runtimeSelfCheck() {
+    return { healthy: false, logPath: "Unavailable in browser preview", report: "Preview mode" };
+  },
   async setDataRoot(path) { return path; },
   async chooseFile() { return null; },
   async chooseFiles() { return []; },
@@ -469,6 +475,8 @@ const tauriBridge: JaneBridge = {
   hardwareSnapshot: () => invoke<HardwareSnapshot>("hardware_snapshot"),
   settingsGet: () => invoke<ConverterSettings>("settings_get"),
   settingsSave: (settings) => invoke<void>("settings_save", { settings }),
+  nativeLogPath: () => invoke<string>("native_log_path"),
+  runtimeSelfCheck: () => invoke<{ healthy: boolean; logPath: string; report: string }>("runtime_self_check"),
   setDataRoot: (path) => invoke<string>("set_data_root_path", { path }),
   chooseFile: () => invoke<string | null>("choose_file"),
   chooseFiles: () => invoke<string[]>("choose_files"),
