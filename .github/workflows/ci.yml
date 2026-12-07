@@ -14,15 +14,16 @@ on:
   workflow_dispatch:
   workflow_call:
     inputs:
-      include_macos:
+      matrix_os:
         description: >-
-          Validate on macOS too. The continuous update feed sets this false
-          because GitHub's macOS runner pool is routinely starved and a job that
-          never gets a machine marks the whole reusable workflow failed, which
-          would withhold a Windows or Linux fix. macOS is still validated on
-          every push by the standalone CI run.
-        type: boolean
-        default: true
+          JSON array of runner labels for the test and desktop matrices. Leave
+          empty to validate all three platforms. The continuous update feed
+          passes a two-platform list because GitHub's macOS runner pool is
+          routinely starved: a job that never gets a machine marks the whole
+          reusable workflow failed, which would withhold a Windows or Linux
+          fix. macOS is still validated on every push by standalone CI.
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -41,7 +42,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(inputs.include_macos == false && github.event_name == 'workflow_call' && '["windows-latest","ubuntu-latest"]' || '["windows-latest","ubuntu-latest","macos-latest"]') }}
+        os: ${{ fromJSON(inputs.matrix_os || '["windows-latest","ubuntu-latest","macos-latest"]') }}
         python-version: ["3.10", "3.12"]
 
     steps:
@@ -145,7 +146,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(inputs.include_macos == false && github.event_name == 'workflow_call' && '["windows-latest","ubuntu-latest"]' || '["windows-latest","ubuntu-latest","macos-latest"]') }}
+        os: ${{ fromJSON(inputs.matrix_os || '["windows-latest","ubuntu-latest","macos-latest"]') }}
     steps:
       - uses: actions/checkout@v4
       - name: Set up Node.js

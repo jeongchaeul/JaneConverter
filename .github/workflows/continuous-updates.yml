@@ -20,7 +20,11 @@ jobs:
     if: github.ref == 'refs/heads/main'
     uses: ./.github/workflows/ci.yml
     with:
-      include_macos: false
+      # Windows and Linux only. GitHub routinely never allocates a macOS runner
+      # and a queue-timeout cancellation marks the whole called workflow failed,
+      # which would withhold a Windows or Linux fix from the feed. macOS is
+      # still validated on every push by standalone CI and by tagged releases.
+      matrix_os: '["windows-latest","ubuntu-latest"]'
 
   prepare:
     # `validate` runs the reusable ci.yml matrix without macOS, so a starved

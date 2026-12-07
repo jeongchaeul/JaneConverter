@@ -178,15 +178,19 @@ def test_continuous_manifest_tolerates_a_starved_platform(tmp_path):
     # a machine marks the whole reusable workflow failed, which would withhold a
     # Windows or Linux fix. The continuous feed therefore validates without
     # macOS; the standalone CI run still covers it on every push.
-    assert "include_macos: false" in workflow
+    assert "matrix_os" in workflow
+    assert 'matrix_os: \'["windows-latest","ubuntu-latest"]\'' in workflow
     assert "needs.validate.result == 'success'" in workflow
 
     ci = read(".github/workflows/ci.yml")
-    assert "include_macos" in ci
-    assert 'default: true' in ci
+    assert "matrix_os" in ci
+    assert "macos-latest" in ci
+    # The default must keep all three platforms for plain pushes and releases,
+    # selected by falsiness so it never depends on null-vs-empty-string equality.
+    assert 'fromJSON(inputs.matrix_os ||' in ci
     release = read(".github/workflows/release.yml")
     # Tagged releases must keep validating every platform.
-    assert "include_macos" not in release
+    assert "matrix_os" not in release
 
 
 def test_linux_build_keeps_portable_tarball_and_can_build_updater_appimage():
