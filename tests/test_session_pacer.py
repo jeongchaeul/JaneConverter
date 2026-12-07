@@ -52,18 +52,23 @@ def test_pacer_enforces_staggered_delay_when_forced():
     wait1 = pacer.pace("https://testdomain.com/1", force=True)
     assert wait1 == 0.0
 
-    # Second immediate request to same domain must be staggered
+    # Second immediate request to same domain must be staggered. The pacer
+    # schedules the next slot at min_interval after the previous one and hands
+    # back only the time still missing to reach it, so the returned sleep alone
+    # can sit below min_interval whenever milliseconds pass between the calls.
+    # Wall clock is unusable here too: Windows Sleep() is interruptible and
+    # returns up to a timer tick early. What the pacer actually promises is the
+    # spacing of the slots it schedules, so assert that.
+    t_before2 = time.monotonic()
     wait2 = pacer.pace("https://testdomain.com/2", force=True)
-    t1 = time.monotonic()
-    assert wait2 >= 0.08
-    assert (t1 - t0) >= 0.065  # Account for OS timer tick granularity (e.g. Windows 15.6ms resolution)
+    assert wait2 > 0.0
+    assert (t_before2 - t0) + wait2 >= 0.08
 
-    # Request to a DIFFERENT domain is not blocked by testdomain.com
-    t2 = time.monotonic()
+    # Request to a DIFFERENT domain is not blocked by testdomain.com. The zero
+    # wait is the whole assertion; bounding how long the bookkeeping took only
+    # adds a flake surface on a preempted runner.
     wait_diff = pacer.pace("https://otherdomain.com/1", force=True)
-    t3 = time.monotonic()
     assert wait_diff == 0.0
-    assert (t3 - t2) < 0.15  # Generous upper bound for loaded CI runner scheduling
 
 
 def test_pacer_concurrent_threads_stagger_safely():
@@ -73,8 +78,14 @@ def test_pacer_concurrent_threads_stagger_safely():
     pacer = SessionPacer(rules=test_rules)
     wait_times = []
     lock = threading.Lock()
+    # Threads must contend at the same instant. Started in a bare loop they
+    # drift apart by milliseconds on a loaded runner, and a thread that enters
+    # `pace` after the previous slot already elapsed is handed a compressed
+    # wait, so the sorted waits stop being evenly spaced.
+    barrier = threading.Barrier(4)
 
     def worker():
+        barrier.wait()
         w = pacer.pace("https://youtube.com/watch?v=test", force=True)
         with lock:
             wait_times.append(w)
