@@ -174,6 +174,13 @@ def test_continuous_manifest_tolerates_a_starved_platform(tmp_path):
 
     workflow = read(".github/workflows/continuous-updates.yml")
     assert "--allow-missing-platforms" in workflow
+    # The reusable ci.yml matrix marks itself cancelled when GitHub never
+    # allocates its macOS runners. `prepare` must survive that, or Windows and
+    # Linux test green and publish nothing, while a real failure still blocks.
+    prepare_if = workflow.split("prepare:", 1)[1].split("runs-on:", 1)[0]
+    assert "needs.validate.result == 'cancelled'" in prepare_if
+    assert "needs.validate.result == 'success'" in prepare_if
+    assert "always()" in prepare_if
 
 
 def test_linux_build_keeps_portable_tarball_and_can_build_updater_appimage():
