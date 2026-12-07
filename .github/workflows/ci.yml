@@ -1,4 +1,4 @@
-name: CI
+﻿name: CI
 
 on:
   push:
@@ -13,6 +13,16 @@ on:
       - 'docs/**'
   workflow_dispatch:
   workflow_call:
+    inputs:
+      include_macos:
+        description: >-
+          Validate on macOS too. The continuous update feed sets this false
+          because GitHub's macOS runner pool is routinely starved and a job that
+          never gets a machine marks the whole reusable workflow failed, which
+          would withhold a Windows or Linux fix. macOS is still validated on
+          every push by the standalone CI run.
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -31,7 +41,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest, macos-latest]
+        os: ${{ fromJSON(inputs.include_macos == false && github.event_name == 'workflow_call' && '["windows-latest","ubuntu-latest"]' || '["windows-latest","ubuntu-latest","macos-latest"]') }}
         python-version: ["3.10", "3.12"]
 
     steps:
@@ -135,7 +145,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest, macos-latest]
+        os: ${{ fromJSON(inputs.include_macos == false && github.event_name == 'workflow_call' && '["windows-latest","ubuntu-latest"]' || '["windows-latest","ubuntu-latest","macos-latest"]') }}
     steps:
       - uses: actions/checkout@v4
       - name: Set up Node.js

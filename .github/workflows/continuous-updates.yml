@@ -19,17 +19,14 @@ jobs:
   validate:
     if: github.ref == 'refs/heads/main'
     uses: ./.github/workflows/ci.yml
+    with:
+      include_macos: false
 
   prepare:
-    # The full ci.yml matrix is reused here, and GitHub routinely fails to
-    # allocate its macOS runners: the jobs sit at `runner=-` until the queue
-    # timeout cancels them. That marks the whole reusable workflow `cancelled`,
-    # which used to skip `prepare` and every downstream build, so Windows and
-    # Linux would test green and still publish nothing.
-    #
-    # A genuine test failure must still block the feed, so only `cancelled` is
-    # tolerated. The standalone CI workflow keeps the uncompromising gate.
-    if: ${{ always() && github.ref == 'refs/heads/main' && (needs.validate.result == 'success' || needs.validate.result == 'cancelled') }}
+    # `validate` runs the reusable ci.yml matrix without macOS, so a starved
+    # macOS runner cannot reach this gate at all. Every OS that does run is a
+    # real requirement: a genuine test failure must still block the feed.
+    if: ${{ always() && github.ref == 'refs/heads/main' && needs.validate.result == 'success' }}
     needs: validate
     runs-on: ubuntu-22.04
     outputs:

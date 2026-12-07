@@ -174,13 +174,19 @@ def test_continuous_manifest_tolerates_a_starved_platform(tmp_path):
 
     workflow = read(".github/workflows/continuous-updates.yml")
     assert "--allow-missing-platforms" in workflow
-    # The reusable ci.yml matrix marks itself cancelled when GitHub never
-    # allocates its macOS runners. `prepare` must survive that, or Windows and
-    # Linux test green and publish nothing, while a real failure still blocks.
-    prepare_if = workflow.split("prepare:", 1)[1].split("runs-on:", 1)[0]
-    assert "needs.validate.result == 'cancelled'" in prepare_if
-    assert "needs.validate.result == 'success'" in prepare_if
-    assert "always()" in prepare_if
+    # GitHub's macOS runner pool is routinely starved, and a job that never gets
+    # a machine marks the whole reusable workflow failed, which would withhold a
+    # Windows or Linux fix. The continuous feed therefore validates without
+    # macOS; the standalone CI run still covers it on every push.
+    assert "include_macos: false" in workflow
+    assert "needs.validate.result == 'success'" in workflow
+
+    ci = read(".github/workflows/ci.yml")
+    assert "include_macos" in ci
+    assert 'default: true' in ci
+    release = read(".github/workflows/release.yml")
+    # Tagged releases must keep validating every platform.
+    assert "include_macos" not in release
 
 
 def test_linux_build_keeps_portable_tarball_and_can_build_updater_appimage():
