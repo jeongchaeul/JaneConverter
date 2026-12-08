@@ -377,9 +377,23 @@ describe("Converter account access feedback", () => {
     view.container.remove();
   });
 
-  it("exposes playlist download strategy outside advanced settings and switches modes", async () => {
+  it("keeps playlist download strategy inside advanced settings and switches modes", async () => {
     const onSettings = vi.fn();
     const view = renderView(undefined, undefined, undefined, null, onSettings);
+
+    expect(
+      Array.from(view.container.querySelectorAll("button")).find((item) =>
+        item.textContent?.includes("Concurrent (Parallel)"),
+      ),
+    ).toBeUndefined();
+
+    const advancedDisclosure = view.container.querySelector<HTMLButtonElement>(
+      'button[aria-controls="advanced-conversion-parameters"]',
+    );
+    await act(async () => {
+      advancedDisclosure?.click();
+      await Promise.resolve();
+    });
 
     const concurrentBtn = Array.from(view.container.querySelectorAll("button")).find((item) =>
       item.textContent?.includes("Concurrent (Parallel)"),
@@ -402,6 +416,36 @@ describe("Converter account access feedback", () => {
       await Promise.resolve();
     });
     expect(onSettings).toHaveBeenLastCalledWith(expect.objectContaining({ playlistMode: "linear", concurrency: 1 }));
+
+    await act(async () => { view.root.unmount(); });
+    view.container.remove();
+  });
+
+  it("persists More options and Fewer options state across toggles", async () => {
+    const onSettings = vi.fn();
+    const view = renderView(undefined, undefined, undefined, null, onSettings);
+
+    const moreBtn = Array.from(view.container.querySelectorAll("button")).find((item) =>
+      item.textContent?.includes("More options"),
+    );
+    expect(moreBtn).toBeDefined();
+
+    await act(async () => {
+      moreBtn?.click();
+      await Promise.resolve();
+    });
+    expect(onSettings).toHaveBeenLastCalledWith(expect.objectContaining({ advancedMode: true }));
+
+    const fewerBtn = Array.from(view.container.querySelectorAll("button")).find((item) =>
+      item.textContent?.includes("Fewer options"),
+    );
+    expect(fewerBtn).toBeDefined();
+
+    await act(async () => {
+      fewerBtn?.click();
+      await Promise.resolve();
+    });
+    expect(onSettings).toHaveBeenLastCalledWith(expect.objectContaining({ advancedMode: false }));
 
     await act(async () => { view.root.unmount(); });
     view.container.remove();

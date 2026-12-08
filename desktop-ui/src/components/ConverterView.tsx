@@ -625,9 +625,7 @@ export function ConverterView({
   function toggleAdvanced() {
     const next = !advancedMode;
     setSourceAdvancedOpen(next);
-    if (next) {
-      update({ advancedMode: true });
-    }
+    update({ advancedMode: next });
   }
 
   function handleSourceInput(val: string) {
@@ -1478,6 +1476,7 @@ export function ConverterView({
         onBrowseOutput={() => void browseOutput()}
         onOpenOutput={() => void bridge.openPath(settings.outputDir)}
         tempDir={settings.tempDir}
+        showTempDir={showAdvanced}
         onTempDirChange={(tempDir) => update({ tempDir })}
         onBrowseTempDir={() => void browseTempDir()}
         isOperationActive={isOperationActive}

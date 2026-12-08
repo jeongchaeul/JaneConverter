@@ -15,6 +15,7 @@ interface ActionBarProps {
   onBrowseOutput: () => void;
   onOpenOutput: () => void;
   tempDir?: string;
+  showTempDir?: boolean;
   onTempDirChange?: (dir: string) => void;
   onBrowseTempDir?: () => void;
   isOperationActive: boolean;
@@ -38,6 +39,7 @@ export function ActionBar({
   onBrowseOutput,
   onOpenOutput,
   tempDir,
+  showTempDir = false,
   onTempDirChange,
   onBrowseTempDir,
   isOperationActive,
@@ -89,6 +91,7 @@ export function ActionBar({
           </div>
 
           {/* Temporary scratch folder */}
+          {showTempDir && (
           <div className="mt-2.5 pt-2 border-t border-white/[0.04]">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-1.5 text-[11px] font-medium text-zinc-400">
@@ -113,6 +116,7 @@ export function ActionBar({
               </button>
             </div>
           </div>
+          )}
         </div>
 
         {/* Right Column: Compact Convert Action & High-Visibility Progress Bar */}

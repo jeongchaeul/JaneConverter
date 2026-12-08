@@ -129,7 +129,7 @@ export function ParametersPanel({
       </div>
 
       {/* Primary Controls */}
-      <div className="mt-3 grid gap-3 md:grid-cols-[minmax(180px,1fr)_minmax(280px,1.3fr)_auto] items-start">
+      <div className="mt-3 grid gap-3 md:grid-cols-[minmax(220px,1fr)_auto] items-start">
         <SelectField
           label="Container format"
           value={activeFormat}
@@ -143,47 +143,6 @@ export function ParametersPanel({
           }
           onChange={(format) => update({ format, bitrate: qualitiesFor(format, activeCategory)[0] })}
         />
-        <div>
-          <span className="mb-2 block text-[11px] font-medium text-zinc-500">Playlist download strategy</span>
-          <div className="flex rounded-lg border border-white/[0.08] bg-black/30 p-1 min-h-[42px] items-center">
-            <button
-              type="button"
-              onClick={() => update({ playlistMode: "linear", concurrency: 1 })}
-              className={`flex-1 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors ${
-                effectivePlaylistMode === "linear"
-                  ? "bg-white/[0.12] text-zinc-100 shadow-sm"
-                  : "text-zinc-400 hover:text-zinc-200"
-              }`}
-              title="Linear (Sequential): Recommended for music albums, video series, and streaming playlists (Spotify, YouTube, SoundCloud) so each item receives full adaptive error recovery and avoids rate limits."
-            >
-              Linear (Sequential)
-            </button>
-            <button
-              type="button"
-              onClick={() => update({ playlistMode: "concurrent", concurrency: 4 })}
-              className={`flex-1 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors ${
-                effectivePlaylistMode === "concurrent"
-                  ? "bg-white/[0.12] text-zinc-100 shadow-sm"
-                  : "text-zinc-400 hover:text-zinc-200"
-              }`}
-              title="Concurrent (Parallel): Recommended for high-speed bulk photo downloading (e.g. Pinterest boards, Facebook photo albums). May encounter rate limits or cookie locks on streaming video/audio."
-            >
-              Concurrent (Parallel)
-            </button>
-          </div>
-          <span
-            className="mt-1.5 block text-[10px] leading-relaxed text-zinc-500 truncate"
-            title={
-              effectivePlaylistMode === "linear"
-                ? "Sequential downloads with dedicated error recovery (recommended for albums & video playlists)."
-                : "Parallel downloads (recommended for high-speed photo albums & image galleries)."
-            }
-          >
-            {effectivePlaylistMode === "linear"
-              ? "Sequential with adaptive recovery (albums & videos)"
-              : "Parallel downloads (faster for photo albums)"}
-          </span>
-        </div>
         <div className="flex flex-col justify-start">
           <span className="mb-2 hidden text-[11px] font-medium text-transparent select-none md:block" aria-hidden="true">
             &nbsp;
@@ -232,6 +191,47 @@ export function ParametersPanel({
             className="overflow-hidden"
           >
             <div className="mt-3 border-t border-white/[0.06] pt-3">
+              <div className="mb-3 max-w-md">
+                <span className="mb-2 block text-[11px] font-medium text-zinc-500">Playlist download strategy</span>
+                <div className="flex rounded-lg border border-white/[0.08] bg-black/30 p-1 min-h-[42px] items-center">
+                  <button
+                    type="button"
+                    onClick={() => update({ playlistMode: "linear", concurrency: 1 })}
+                    className={`flex-1 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                      effectivePlaylistMode === "linear"
+                        ? "bg-white/[0.12] text-zinc-100 shadow-sm"
+                        : "text-zinc-400 hover:text-zinc-200"
+                    }`}
+                    title="Linear (Sequential): Recommended for music albums, video series, and streaming playlists (Spotify, YouTube, SoundCloud) so each item receives full adaptive error recovery and avoids rate limits."
+                  >
+                    Linear (Sequential)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => update({ playlistMode: "concurrent", concurrency: 4 })}
+                    className={`flex-1 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                      effectivePlaylistMode === "concurrent"
+                        ? "bg-white/[0.12] text-zinc-100 shadow-sm"
+                        : "text-zinc-400 hover:text-zinc-200"
+                    }`}
+                    title="Concurrent (Parallel): Recommended for high-speed bulk photo downloading (e.g. Pinterest boards, Facebook photo albums). May encounter rate limits or cookie locks on streaming video/audio."
+                  >
+                    Concurrent (Parallel)
+                  </button>
+                </div>
+                <span
+                  className="mt-1.5 block text-[10px] leading-relaxed text-zinc-500 truncate"
+                  title={
+                    effectivePlaylistMode === "linear"
+                      ? "Sequential downloads with dedicated error recovery (recommended for albums & video playlists)."
+                      : "Parallel downloads (recommended for high-speed photo albums & image galleries)."
+                  }
+                >
+                  {effectivePlaylistMode === "linear"
+                    ? "Sequential with adaptive recovery (albums & videos)"
+                    : "Parallel downloads (faster for photo albums)"}
+                </span>
+              </div>
               <div className={`grid gap-2 ${isVideo ? "md:grid-cols-3" : isAudio ? "md:grid-cols-2" : "max-w-xs"}`}>
                 <SelectField
                   label={isVideo ? "Video quality" : isImage ? "Image quality" : "Audio bitrate / quality"}

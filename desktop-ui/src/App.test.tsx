@@ -340,8 +340,18 @@ describe("Application shell", () => {
     });
 
     const exportInput = container.querySelector<HTMLInputElement>('input[aria-label="Export folder"]');
-    const tempInput = container.querySelector<HTMLInputElement>('input[aria-label="Temporary scratch folder"]');
     expect(exportInput?.value).toBe("Z:\\My Drive\\Desktop Main\\JaneConverter Library Outputs");
+    expect(container.querySelector<HTMLInputElement>('input[aria-label="Temporary scratch folder"]')).toBeNull();
+
+    const advancedDisclosure = container.querySelector<HTMLButtonElement>(
+      'button[aria-controls="advanced-conversion-parameters"]',
+    );
+    await act(async () => {
+      advancedDisclosure?.click();
+      await Promise.resolve();
+    });
+
+    const tempInput = container.querySelector<HTMLInputElement>('input[aria-label="Temporary scratch folder"]');
     expect(tempInput?.value).toBe("G:\\temp jc");
     expect(saveSpy).toHaveBeenCalledWith(
       expect.objectContaining({
