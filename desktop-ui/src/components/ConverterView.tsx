@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDownToLine,
   CheckCircle2,
@@ -36,7 +36,7 @@ import {
   videoFormats,
 } from "../options";
 import { PlaylistDialog } from "./PlaylistDialog";
-import { FlpConverterView } from "./FlpConverterView";
+const FlpConverterView = lazy(() => import("./FlpConverterView").then((m) => ({ default: m.FlpConverterView })));
 import { StoryTermsModal } from "./StoryTermsModal";
 import { type QueueItem, createQueueItems } from "./converter/queueUtils";
 import { ConverterQueue } from "./converter/ConverterQueue";
@@ -1123,7 +1123,9 @@ export function ConverterView({
       </div>
 
       {converterTab === "flp" ? (
-        <FlpConverterView onStatus={onStatus} initialFilePath={droppedFlpPath} />
+        <Suspense fallback={<div className="p-6 text-xs text-zinc-500">Loading DAW tools...</div>}>
+          <FlpConverterView onStatus={onStatus} initialFilePath={droppedFlpPath} />
+        </Suspense>
       ) : (
         <>
           {/* Source Input Section */}

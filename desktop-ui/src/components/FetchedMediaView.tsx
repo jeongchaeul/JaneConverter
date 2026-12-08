@@ -105,8 +105,18 @@ export function FetchedMediaView({ access, settings, onSettings, onSelect, onDis
         mountedRef.current = false;
       };
     }
-    const timer = window.setInterval(() => { void refresh(); }, 1000);
-    return () => { mountedRef.current = false; window.clearInterval(timer); };
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void refresh();
+    }, 1000);
+    const onVisibilityChange = () => {
+      if (!document.hidden) void refresh();
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      mountedRef.current = false;
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
   }, [access.active, access.captureCount]);
 
   async function chooseMoveFolder() {

@@ -138,7 +138,6 @@ pub fn run() {
         .manage(PendingUpdate::default())
         .setup(|_app| {
             native_log::log_startup();
-            telemetry::warm_up();
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

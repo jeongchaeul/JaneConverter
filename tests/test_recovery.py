@@ -295,6 +295,21 @@ def test_recovery_rejects_video_frame_rate_change(monkeypatch):
         converter.validate_output_intent("source", "output", _intent())
 
 
+def test_recovery_accepts_vfr_normalized_to_cfr(monkeypatch):
+    source = {
+        "streams": [{
+            "codec_type": "video",
+            "width": 1080,
+            "height": 1920,
+            "avg_frame_rate": "28.4/1",
+            "r_frame_rate": "30/1",
+        }]
+    }
+    output = {"streams": [{"codec_type": "video", "width": 1080, "height": 1920, "avg_frame_rate": "30/1"}]}
+    monkeypatch.setattr(converter, "probe_media_streams", lambda path: source if path == "source" else output)
+    converter.validate_output_intent("source", "output", _intent())
+
+
 def test_image_recovery_preserves_profile_or_stops_before_bad_color_conversion(tmp_path):
     rgb_source = tmp_path / "profiled.png"
     Image.new("RGB", (7, 5), "red").save(rgb_source, icc_profile=b"test-rgb-profile")
@@ -893,6 +908,27 @@ def test_vfr_video_auto_enforces_cfr():
     assert "-r" in cmd_fps
     assert cmd_fps[cmd_fps.index("-r") + 1] == "60"
     assert cmd_fps[cmd_fps.index("-fps_mode") + 1] == "cfr"
+
+    # Bogus container timebase (e.g. 1000/1) pins CFR to avg_frame_rate instead of duplicating to 1000fps
+    probe_timebase = {
+        "streams": [{
+            "codec_type": "video",
+            "codec_name": "h264",
+            "r_frame_rate": "1000/1",
+            "avg_frame_rate": "29.97/1",
+        }],
+        "format": {"duration": "10.0"},
+    }
+    cmd_tb = converter.build_ffmpeg_args(
+        input_path="twitter_vfr.mp4",
+        output_path="out.mp4",
+        target_format="mp4",
+        use_nvenc=False,
+        probed_info=probe_timebase,
+    )
+    assert "-r" in cmd_tb
+    assert cmd_tb[cmd_tb.index("-r") + 1] == "29.97"
+    assert cmd_tb[cmd_tb.index("-fps_mode") + 1] == "cfr"
 
 
 def test_corrupt_stream_packet_repair_adaptation():

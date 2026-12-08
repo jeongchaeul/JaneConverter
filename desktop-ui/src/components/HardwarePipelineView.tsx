@@ -90,10 +90,17 @@ export function HardwarePipelineView({
       }
     };
     void sample();
-    const timer = window.setInterval(() => void sample(), 2800);
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void sample();
+    }, 2800);
+    const onVisibilityChange = () => {
+      if (!document.hidden) void sample();
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
       mounted = false;
       window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
     };
   }, []);
 

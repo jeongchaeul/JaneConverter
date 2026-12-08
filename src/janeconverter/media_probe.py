@@ -407,13 +407,37 @@ def validate_output_intent(
         )
         if source_video:
             from fractions import Fraction
-            try:
-                source_rate = float(Fraction(source_video.get("avg_frame_rate") or "0"))
-                output_rate = float(Fraction(video.get("avg_frame_rate") or "0"))
-            except (ValueError, ZeroDivisionError, TypeError):
-                source_rate = output_rate = 0
-            if source_rate > 0 and output_rate > 0 and abs(source_rate - output_rate) > max(0.5, source_rate * 0.02):
-                raise RuntimeError("ValidationFailed: the output video frame rate changed.")
+
+            def _parse_rate(raw: object) -> float:
+                text = str(raw or "0").strip()
+                try:
+                    return float(Fraction(text))
+                except (ValueError, ZeroDivisionError, TypeError):
+                    if "/" in text:
+                        try:
+                            num, den = text.split("/", 1)
+                            d = float(den)
+                            return float(num) / d if d else 0.0
+                        except (ValueError, ZeroDivisionError, TypeError):
+                            return 0.0
+                    return 0.0
+
+            output_rate = _parse_rate(video.get("avg_frame_rate"))
+            if intent.fps:
+                if output_rate > 0 and abs(output_rate - intent.fps) > max(0.5, intent.fps * 0.02):
+                    raise RuntimeError("ValidationFailed: the output video frame rate changed.")
+            else:
+                source_avg = _parse_rate(source_video.get("avg_frame_rate"))
+                source_r = _parse_rate(source_video.get("r_frame_rate"))
+                expected_rates = []
+                if source_avg > 0:
+                    expected_rates.append(source_avg)
+                if 0 < source_r <= 240.0 and source_r != source_avg:
+                    expected_rates.append(source_r)
+                if expected_rates and output_rate > 0 and not any(
+                    abs(rate - output_rate) <= max(0.5, rate * 0.02) for rate in expected_rates
+                ):
+                    raise RuntimeError("ValidationFailed: the output video frame rate changed.")
         if intent.resolution == "original" and source_video:
             for dimension in ("width", "height"):
                 src_dim = source_video.get(dimension)

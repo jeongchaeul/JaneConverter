@@ -1,14 +1,14 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
 import { AlertCircle, CheckCircle2, Clock, FolderOpen, GripVertical, HardDrive, Play, RotateCcw, X } from "lucide-react";
 import { bridge, type AccessStatus, type ConversionHistoryItem, type ConverterEvent, type ConverterSettings, type FetchedMedia, type RuntimeInfo, type UpdateCheckResult } from "./bridge";
 import { Sidebar, type ViewKey } from "./components/Sidebar";
 import { Topbar } from "./components/Topbar";
 import { ConverterView } from "./components/ConverterView";
-import { LibraryView } from "./components/LibraryView";
 import { ConsoleView } from "./components/ConsoleView";
-import { HardwarePipelineView } from "./components/HardwarePipelineView";
-import { SettingsView } from "./components/SettingsView";
-import { FetchedMediaView } from "./components/FetchedMediaView";
+const LibraryView = lazy(() => import("./components/LibraryView").then((m) => ({ default: m.LibraryView })));
+const HardwarePipelineView = lazy(() => import("./components/HardwarePipelineView").then((m) => ({ default: m.HardwarePipelineView })));
+const SettingsView = lazy(() => import("./components/SettingsView").then((m) => ({ default: m.SettingsView })));
+const FetchedMediaView = lazy(() => import("./components/FetchedMediaView").then((m) => ({ default: m.FetchedMediaView })));
 import { UpdatePromptHeader, hasAnyUpdateAvailable } from "./components/UpdatePromptHeader";
 import { UpdateChangesModal } from "./components/UpdateChangesModal";
 import { detectCategoryFromPath, findPresetName, formatBytes, formatElapsedMs } from "./options";
@@ -1200,7 +1200,9 @@ export default function App() {
               key={activeView}
               className={activeView === "console" ? "flex flex-col flex-1 min-h-0 h-full" : "h-full"}
             >
-              {secondaryContent}
+              <Suspense fallback={<div className="p-6 text-xs text-zinc-500">Loading view...</div>}>
+                {secondaryContent}
+              </Suspense>
             </div>
           )}
         </main>

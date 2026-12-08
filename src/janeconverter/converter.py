@@ -837,7 +837,28 @@ def build_ffmpeg_args(
                     r_fps = v_streams[0].get("r_frame_rate", "")
                     avg_fps = v_streams[0].get("avg_frame_rate", "")
                     if r_fps and avg_fps and r_fps != avg_fps and avg_fps != "0/0":
-                        cmd.extend(["-fps_mode", "cfr"])
+                        from fractions import Fraction
+
+                        def _parse_fps(raw: str) -> float:
+                            try:
+                                return float(Fraction(raw))
+                            except (ValueError, ZeroDivisionError, TypeError):
+                                if "/" in raw:
+                                    try:
+                                        num, den = raw.split("/", 1)
+                                        d = float(den)
+                                        return float(num) / d if d else 0.0
+                                    except (ValueError, ZeroDivisionError, TypeError):
+                                        return 0.0
+                                return 0.0
+
+                        r_val = _parse_fps(r_fps)
+                        avg_val = _parse_fps(avg_fps)
+                        if r_val > 120.0 and 1.0 <= avg_val <= 120.0:
+                            target_fps = f"{avg_val:.3f}".rstrip("0").rstrip(".")
+                            cmd.extend(["-r", target_fps, "-fps_mode", "cfr"])
+                        else:
+                            cmd.extend(["-fps_mode", "cfr"])
 
             video_filters = []
             if resolution == "4k":
