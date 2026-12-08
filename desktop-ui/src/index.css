@@ -76,6 +76,16 @@ button { cursor: pointer; }
 [data-platform="linux"] .top-right-glow {
   filter: none;
 }
+[data-platform="linux"] .ambient-orb {
+  animation: none;
+  will-change: auto;
+  filter: none;
+  opacity: 0.32;
+}
+[data-platform="linux"] .top-left-glow {
+  background: radial-gradient(ellipse at center, var(--accent-subtle, rgba(197, 43, 104, 0.12)) 0%, transparent 70%) !important;
+  filter: none;
+}
 .panel { border: 1px solid rgba(255,255,255,.075); background: rgba(255,255,255,.028); border-radius: 18px; }
 .field { border: 1px solid rgba(255,255,255,.09); background: rgba(0,0,0,.24); color: #ededed; border-radius: 10px; }
 .field:focus,
@@ -120,8 +130,8 @@ select option:disabled {
 .preset-category-button[aria-pressed="true"] { border-bottom-color: var(--accent-color); background: var(--accent-subtle); color: var(--accent-color); }
 .preset-choice-button[aria-pressed="true"] { border-color: var(--accent-color); background: var(--accent-color); color: #fff; font-weight: 500; box-shadow: 0 1px 9px var(--accent-glow); }
 .preset-choice-button:not([aria-pressed="true"]):hover { border-color: var(--accent-glow); color: #fff; }
-.advanced-settings-switch[aria-checked="true"] .advanced-settings-track { background: var(--accent-color); }
-.preset-category-button:focus-visible, .preset-choice-button:focus-visible, .advanced-settings-switch:focus-visible { outline-color: var(--accent-color); }
+.advanced-settings-disclosure[aria-expanded="true"] { border-color: var(--accent-glow); background: var(--accent-subtle); color: #fff; }
+.preset-category-button:focus-visible, .preset-choice-button:focus-visible, .advanced-settings-disclosure:focus-visible { outline-color: var(--accent-color); }
 .danger-button { background: rgba(153, 27, 27, .75); color: #fecaca; border: 1px solid rgba(248,113,113,.22); border-radius: 10px; }
 .mono-label { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 10px; letter-spacing: .18em; text-transform: uppercase; color: #686875; }
 .console-line { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; line-height: 1.55; color: #a8a8b3; white-space: pre-wrap; overflow-wrap: anywhere; }

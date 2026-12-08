@@ -354,4 +354,49 @@ describe("Application shell", () => {
     await act(async () => { root.unmount(); });
     container.remove();
   });
+
+  it("resets trim timestamps after a conversion completes so subsequent jobs are not trimmed", async () => {
+    let deliverEvent: ((event: ConverterEvent) => void) | undefined;
+    vi.spyOn(bridge, "settingsGet").mockResolvedValue({
+      outputDir: "converted", fetchedDir: "fetched", category: "Music", format: "mp3",
+      bitrate: "320k", sampleRate: 48000, resolution: "original", normalize: false,
+      useGpu: false, saveCover: true, saveMetadata: true, retries: 2,
+      startTime: "0:19", endTime: "1:03",
+    });
+    vi.spyOn(bridge, "subscribe").mockImplementation(async (listener) => {
+      deliverEvent = listener;
+      return () => {};
+    });
+    const startConversion = vi.spyOn(bridge, "startConversion").mockResolvedValue("trim-job");
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    await act(async () => { root.render(<App />); });
+    expect(container.textContent).toContain("Trim: 0:19 - 1:03");
+
+    const input = container.querySelector<HTMLInputElement>('input[aria-label="Source media URL or local path"]');
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+      setter?.call(input, "https://bandcamp.com/track/example");
+      input?.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const convert = Array.from(container.querySelectorAll("button")).find((button) => button.textContent?.includes("Convert media"));
+    await act(async () => { convert?.click(); await Promise.resolve(); });
+    expect(startConversion).toHaveBeenCalledWith(expect.objectContaining({ startTime: "0:19", endTime: "1:03" }));
+
+    await act(async () => {
+      deliverEvent?.({ jobId: "trim-job", kind: "finished", message: "converted\\example.mp3" });
+    });
+
+    expect(container.textContent).not.toContain("Trim: 0:19 - 1:03");
+    const close = Array.from(container.querySelectorAll("button")).find((button) => button.textContent?.trim() === "Close");
+    await act(async () => { close?.click(); await Promise.resolve(); });
+
+    await act(async () => { convert?.click(); await Promise.resolve(); });
+    expect(startConversion).toHaveBeenLastCalledWith(expect.objectContaining({ startTime: "", endTime: "" }));
+
+    await act(async () => { root.unmount(); });
+    container.remove();
+  });
 });

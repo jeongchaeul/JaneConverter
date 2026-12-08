@@ -548,6 +548,11 @@ export default function App() {
           const { formatLabel, qualityLabel } = describeOutputFormatAndQuality(effective, exportPath, fallbackNote);
           const fileName = baseName(exportPath) || baseName(ctx?.source || "") || "Converted media";
           setFailure(null);
+          setSettings((current) =>
+            current.startTime || current.endTime
+              ? { ...current, startTime: "", endTime: "" }
+              : current,
+          );
           const historyId = `${event.jobId}-${Date.now()}`;
           const historyItem: ConversionHistoryItem = {
             id: historyId,
@@ -1131,7 +1136,7 @@ export default function App() {
         </div>
       )}
       <div
-        className="pointer-events-none absolute -left-32 -top-24 size-[460px] rounded-full blur-3xl ambient-orb transition-colors duration-300"
+        className="pointer-events-none absolute -left-32 -top-24 size-[460px] rounded-full blur-3xl top-left-glow ambient-orb transition-colors duration-300"
         style={{ backgroundColor: "var(--accent-subtle, rgba(197, 43, 104, 0.06))" }}
       />
       <div className="pointer-events-none absolute -right-28 -top-36 h-[390px] w-[700px] rounded-full top-right-glow ambient-orb" style={{ animationDelay: "-6s" }} />
@@ -1371,6 +1376,11 @@ export default function App() {
                 onClick={() => {
                   const target = failure.action === "settings" ? "settings" : "converter";
                   setFailure(null);
+          setSettings((current) =>
+            current.startTime || current.endTime
+              ? { ...current, startTime: "", endTime: "" }
+              : current,
+          );
                   setActiveView(target);
                 }}
                 className="primary-button px-3 py-2 text-xs"

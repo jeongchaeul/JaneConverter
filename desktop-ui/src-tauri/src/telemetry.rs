@@ -8,6 +8,7 @@
 
 use crate::model::HardwareSnapshot;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use sysinfo::{Pid, ProcessesToUpdate, System};
@@ -117,12 +118,97 @@ fn app_tree(system: &System, root: Pid) -> (Vec<Pid>, f32, u64) {
     (pids, cpu, memory)
 }
 
-fn nvidia_telemetry() -> Option<(String, f64, u64, u64, Option<u32>)> {
-    if crate::paths::find_executable_in_path("nvidia-smi").is_none() {
-        return None;
+fn resolve_nvidia_smi() -> Option<PathBuf> {
+    if let Some(path) = crate::paths::find_executable_in_path("nvidia-smi") {
+        return Some(path);
     }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(system_root) = std::env::var_os("SystemRoot") {
+            let candidate = PathBuf::from(system_root)
+                .join("System32")
+                .join("nvidia-smi.exe");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        if let Some(program_files) = std::env::var_os("ProgramFiles") {
+            let candidate = PathBuf::from(program_files)
+                .join("NVIDIA Corporation")
+                .join("NVSMI")
+                .join("nvidia-smi.exe");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
 
-    let mut query = Command::new("nvidia-smi");
+fn parse_rounded_u64(raw: &str) -> Option<u64> {
+    let value = raw.trim().parse::<f64>().ok()?;
+    if value.is_finite() && value >= 0.0 {
+        Some(value.round() as u64)
+    } else {
+        None
+    }
+}
+
+fn parse_rounded_u32(raw: &str) -> Option<u32> {
+    let value = raw.trim().parse::<f64>().ok()?;
+    if value.is_finite() && value >= 0.0 {
+        Some(value.round() as u32)
+    } else {
+        None
+    }
+}
+
+fn parse_nvidia_telemetry_output(text: &str) -> Option<(String, f64, u64, u64, Option<u32>)> {
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let fields: Vec<&str> = trimmed.split(',').map(str::trim).collect();
+        if fields.len() < 5 || fields[0].is_empty() {
+            continue;
+        }
+        let name = fields[0].to_owned();
+        let utilization = fields[1]
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 100.0))
+            .unwrap_or(0.0);
+        let used = parse_rounded_u64(fields[2]).unwrap_or(0);
+        let total = parse_rounded_u64(fields[3]).unwrap_or(0);
+        let temperature = parse_rounded_u32(fields[4]);
+        return Some((name, utilization, used, total, temperature));
+    }
+    None
+}
+
+fn parse_nvidia_app_vram_output(text: &str, app_pids: &[Pid]) -> u64 {
+    let mut total = 0u64;
+    for line in text.lines() {
+        let fields: Vec<&str> = line.split(',').map(str::trim).collect();
+        if fields.len() < 2 {
+            continue;
+        }
+        let Ok(pid) = fields[0].parse::<u32>() else {
+            continue;
+        };
+        if app_pids.iter().any(|value| value.as_u32() == pid) {
+            total += parse_rounded_u64(fields[1]).unwrap_or(0);
+        }
+    }
+    total
+}
+
+fn nvidia_telemetry() -> Option<(String, f64, u64, u64, Option<u32>)> {
+    let executable = resolve_nvidia_smi()?;
+
+    let mut query = Command::new(executable);
     query.args([
         "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu",
         "--format=csv,noheader,nounits",
@@ -135,21 +221,15 @@ fn nvidia_telemetry() -> Option<(String, f64, u64, u64, Option<u32>)> {
         return None;
     }
     let text = String::from_utf8_lossy(&output.stdout);
-    let first = text.lines().next()?;
-    let fields: Vec<&str> = first.split(',').map(str::trim).collect();
-    if fields.len() < 5 {
-        return None;
-    }
-    let name = fields[0].to_owned();
-    let utilization = fields[1].parse::<f64>().unwrap_or(0.0);
-    let used = fields[2].parse::<u64>().unwrap_or(0);
-    let total = fields[3].parse::<u64>().unwrap_or(0);
-    let temperature = fields[4].parse::<u32>().ok();
-    Some((name, utilization, used, total, temperature))
+    parse_nvidia_telemetry_output(&text)
 }
 
 fn nvidia_app_vram(app_pids: &[Pid]) -> u64 {
-    let mut query = Command::new("nvidia-smi");
+    let Some(executable) = resolve_nvidia_smi() else {
+        return 0;
+    };
+
+    let mut query = Command::new(executable);
     query.args([
         "--query-compute-apps=pid,used_memory",
         "--format=csv,noheader,nounits",
@@ -163,21 +243,7 @@ fn nvidia_app_vram(app_pids: &[Pid]) -> u64 {
     let Ok(text) = String::from_utf8(output.stdout) else {
         return 0;
     };
-
-    let mut total = 0u64;
-    for line in text.lines() {
-        let fields: Vec<&str> = line.split(',').map(str::trim).collect();
-        if fields.len() < 2 {
-            continue;
-        }
-        let Ok(pid) = fields[0].parse::<u32>() else {
-            continue;
-        };
-        if app_pids.iter().any(|value| value.as_u32() == pid) {
-            total += fields[1].parse::<u64>().unwrap_or(0);
-        }
-    }
-    total
+    parse_nvidia_app_vram_output(&text, app_pids)
 }
 
 pub fn hardware_snapshot() -> Result<HardwareSnapshot, String> {
@@ -267,5 +333,49 @@ mod tests {
         assert!(snapshot.logical_cores >= 1);
         assert!(snapshot.ram_total_gb > 0.0);
         assert!(snapshot.ram_system_pct >= 0.0 && snapshot.ram_system_pct <= 100.0);
+    }
+
+    #[test]
+    fn parses_integer_nvidia_telemetry_output() {
+        let parsed =
+            parse_nvidia_telemetry_output("NVIDIA GeForce RTX 3080, 24, 2048, 10240, 58\n")
+                .expect("valid nvidia-smi line should parse");
+        assert_eq!(parsed.0, "NVIDIA GeForce RTX 3080");
+        assert_eq!(parsed.1, 24.0);
+        assert_eq!(parsed.2, 2048);
+        assert_eq!(parsed.3, 10240);
+        assert_eq!(parsed.4, Some(58));
+    }
+
+    #[test]
+    fn parses_decimal_nvidia_telemetry_output() {
+        let parsed =
+            parse_nvidia_telemetry_output("NVIDIA GeForce RTX 5060, 12.5, 3184.4, 8151, 50.21\n")
+                .expect("decimal nvidia-smi line should parse");
+        assert_eq!(parsed.0, "NVIDIA GeForce RTX 5060");
+        assert_eq!(parsed.1, 12.5);
+        assert_eq!(parsed.2, 3184);
+        assert_eq!(parsed.3, 8151);
+        assert_eq!(parsed.4, Some(50));
+    }
+
+    #[test]
+    fn handles_not_supported_nvidia_telemetry_fields() {
+        let parsed = parse_nvidia_telemetry_output(
+            "NVIDIA GeForce GTX 1050, [N/A], [Not Supported], 4096, [N/A]\n",
+        )
+        .expect("partially unsupported nvidia-smi line should still parse");
+        assert_eq!(parsed.0, "NVIDIA GeForce GTX 1050");
+        assert_eq!(parsed.1, 0.0);
+        assert_eq!(parsed.2, 0);
+        assert_eq!(parsed.3, 4096);
+        assert_eq!(parsed.4, None);
+    }
+
+    #[test]
+    fn parses_nvidia_app_vram_with_decimals_and_na() {
+        let pids = [Pid::from_u32(101), Pid::from_u32(202)];
+        let output = "101, 512\n202, 128.6\n303, 999\n101, [N/A]\n";
+        assert_eq!(parse_nvidia_app_vram_output(output, &pids), 641);
     }
 }

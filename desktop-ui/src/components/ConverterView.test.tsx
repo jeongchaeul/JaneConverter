@@ -340,9 +340,11 @@ describe("Converter account access feedback", () => {
     await act(async () => { presetButton?.click(); await Promise.resolve(); });
     expect(view.onSettings).toHaveBeenLastCalledWith(expect.objectContaining({ format: "mkv", resolution: "original", useGpu: false }));
 
-    const advancedSwitch = view.container.querySelector<HTMLButtonElement>('button[role="switch"]');
-    await act(async () => { advancedSwitch?.click(); await Promise.resolve(); });
-    expect(advancedSwitch?.getAttribute("aria-checked")).toBe("true");
+    const advancedDisclosure = view.container.querySelector<HTMLButtonElement>('button[aria-controls="advanced-conversion-parameters"]');
+    expect(advancedDisclosure?.getAttribute("role")).toBeNull();
+    expect(advancedDisclosure?.getAttribute("aria-expanded")).toBe("false");
+    await act(async () => { advancedDisclosure?.click(); await Promise.resolve(); });
+    expect(advancedDisclosure?.getAttribute("aria-expanded")).toBe("true");
     expect(view.container.querySelector<HTMLSelectElement>('select[aria-label="Video quality"]')?.disabled).toBe(false);
     expect(view.container.querySelector<HTMLSelectElement>('select[aria-label="Video resolution"]')?.disabled).toBe(false);
     expect(view.container.querySelector<HTMLSelectElement>('select[aria-label="Audio bitrate"]')?.disabled).toBe(false);
@@ -964,8 +966,8 @@ describe("Converter account access feedback", () => {
       format: "mp3",
       reconstructFrequencyLoss: false,
     });
-    const advancedSwitch = view.container.querySelector<HTMLButtonElement>('button[role="switch"]');
-    await act(async () => { advancedSwitch?.click(); await Promise.resolve(); });
+    const advancedDisclosure = view.container.querySelector<HTMLButtonElement>('button[aria-controls="advanced-conversion-parameters"]');
+    await act(async () => { advancedDisclosure?.click(); await Promise.resolve(); });
 
     const checkboxes = Array.from(view.container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]'));
     const reconCheckbox = checkboxes.find((c) => c.closest("label")?.textContent?.includes("Harmonic Exciter"));

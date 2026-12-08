@@ -173,7 +173,7 @@ jobs:
         run: |
           version="$(uv run --locked python -c 'from janeconverter.version import __version__; print(__version__)')"
           test "$PUBLISH_TAG" = "v$version"
-      - name: Build Linux portable package
+      - name: Build Linux AppImage
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
@@ -190,8 +190,6 @@ jobs:
           name: linux-x86_64-release
           if-no-files-found: error
           path: |
-            dist/JaneConverter-*-linux-x86_64.tar.gz
-            dist/JaneConverter-*-linux-x86_64.tar.gz.sha256
             dist/JaneConverter-*-linux-x86_64.AppImage
             dist/JaneConverter-*-linux-x86_64.AppImage.sha256
             dist/JaneConverter-*-linux-x86_64.AppImage.sig

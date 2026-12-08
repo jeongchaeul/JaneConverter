@@ -134,7 +134,7 @@ JaneConverter is **not restricted to the platforms above**. Its ingestion engine
 
 Download pre-built packages from the [Releases page](https://github.com/jeongchaeul/JaneConverter/releases):
 - **Windows x64**: `JaneConverter-<version>-windows-x64-setup.exe` (or standalone `.zip`)
-- **Linux x86_64**: `JaneConverter-<version>-linux-x86_64.AppImage` (or `.tar.gz`)
+- **Linux x86_64**: `JaneConverter-<version>-linux-x86_64.AppImage`
 - **macOS**: `JaneConverter-<version>-macos-arm64.dmg` / `macos-x86_64.dmg`
 
 Python, FFmpeg, FFprobe, and Node.js runtimes are bundled into standalone release builds.

@@ -202,7 +202,7 @@ Pushing tag `v<version>` automatically triggers the `.github/workflows/release.y
 1. **`validate` matrix**: Runs cross-platform tests and builds on Ubuntu, Windows, and macOS (Python 3.10 and 3.12).
 2. **Packaging matrix**:
    - `windows-x64`: Produces NSIS setup installer (`JaneConverter-*-windows-x64-setup.exe`), portable zip, and browser bridge extension.
-   - `linux-x86_64`: Produces standalone AppImage (`JaneConverter-*-linux-x86_64.AppImage`), portable tarball, and signatures.
+   - `linux-x86_64`: Produces standalone AppImage (`JaneConverter-*-linux-x86_64.AppImage`) and signatures.
    - `macos-arm64`: Produces Apple Silicon DMG (`JaneConverter-*-macos-arm64.dmg`).
    - `macos-x86_64`: Produces Intel DMG (`JaneConverter-*-macos-x86_64.dmg`).
 3. **`publish`**: Aggregates all uploaded release assets across all platforms, generates release notes, and publishes the official release on GitHub.

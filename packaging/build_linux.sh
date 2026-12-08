@@ -30,8 +30,8 @@ Usage: packaging/build_linux.sh [options]
   --ffprobe PATH      static-compatible FFprobe executable
   --node PATH         Node.js executable
   --output-dir PATH   artifact directory (default: dist)
-  --enable-updater    also build a signed updater-capable AppImage
-  --updater-only      build only a signed continuous updater AppImage
+  --enable-updater    build a signed updater-capable AppImage
+  --updater-only      build a signed continuous updater AppImage
   --updater-version VERSION   semver build version used by the continuous feed
   --build-commit SHA  full source commit embedded in the application
   --keep-staging      retain the intermediate payload
@@ -81,7 +81,7 @@ resolve_executable() {
   printf '%s\n' "$resolved"
 }
 
-for command_name in uv npm cargo tar sha256sum install realpath; do
+for command_name in uv npm cargo sha256sum install realpath; do
   require_command "$command_name"
 done
 
@@ -139,7 +139,6 @@ RUNTIME_ENGINE="$RUNTIME_ROOT/engine"
 RUNTIME_BIN="$RUNTIME_ROOT/bin"
 PYINSTALLER_ROOT="$BUILD_ROOT/pyinstaller"
 TAURI_TARGET="$BUILD_ROOT/tauri-target"
-ARCHIVE="$OUTPUT_DIR/JaneConverter-$VERSION-linux-x86_64.tar.gz"
 if ((UPDATER_ONLY)); then
   UPDATER_ARTIFACT="$OUTPUT_DIR/JaneConverter-continuous-linux-x86_64.AppImage"
 else
@@ -148,7 +147,6 @@ fi
 UPDATER_SIGNATURE="$UPDATER_ARTIFACT.sig"
 
 rm -rf -- "$BUILD_ROOT"
-rm -f -- "$ARCHIVE" "$ARCHIVE.sha256"
 rm -f -- "$UPDATER_ARTIFACT" "$UPDATER_ARTIFACT.sha256" "$UPDATER_SIGNATURE"
 mkdir -p -- "$RUNTIME_ENGINE" "$RUNTIME_BIN" "$PYINSTALLER_ROOT/spec"
 
@@ -206,12 +204,10 @@ export JANECONVERTER_STAGED_NOTICES="$PAYLOAD_ROOT/THIRD-PARTY-NOTICES.md"
 export JANECONVERTER_STAGED_FFMPEG_INFO="$PAYLOAD_ROOT/FFMPEG-BUILD-INFO.txt"
 export JANECONVERTER_STAGED_FFMPEG_SOURCE_INFO="$PAYLOAD_ROOT/FFMPEG-SOURCE-INFO.txt"
 write_tauri_config() {
-  local config_mode="$1"
   export JANECONVERTER_REPO_ROOT="$REPO_ROOT"
   export JANECONVERTER_RELEASE_VERSION="$TAURI_VERSION"
   export JANECONVERTER_TAURI_CONFIG="$TAURI_CONFIG"
   export JANECONVERTER_ENABLE_UPDATER="$ENABLE_UPDATER"
-  export JANECONVERTER_TAURI_CONFIG_MODE="$config_mode"
   uv run --locked python - <<'PY'
 import json
 import os
@@ -222,12 +218,8 @@ config = json.loads(source.read_text(encoding="utf-8"))
 config["productName"] = "JaneConverter"
 config["version"] = os.environ["JANECONVERTER_RELEASE_VERSION"]
 config["build"]["beforeBuildCommand"] = ""
-mode = os.environ["JANECONVERTER_TAURI_CONFIG_MODE"]
-config["bundle"]["active"] = mode == "updater"
-config["bundle"]["targets"] = ["appimage"] if mode == "updater" else []
-# Both artifact shapes ship the same payload. Declaring it here for the portable
-# build too keeps the two layouts honest: previously only the AppImage registered
-# the resources map, so the two artifacts disagreed about where the runtime lives.
+config["bundle"]["active"] = True
+config["bundle"]["targets"] = ["appimage"]
 config["bundle"]["resources"] = {
     os.environ["JANECONVERTER_RUNTIME_ROOT"]: "runtime",
     os.environ["JANECONVERTER_STAGED_LICENSE"]: "LICENSE",
@@ -235,14 +227,13 @@ config["bundle"]["resources"] = {
     os.environ["JANECONVERTER_STAGED_FFMPEG_INFO"]: "FFMPEG-BUILD-INFO.txt",
     os.environ["JANECONVERTER_STAGED_FFMPEG_SOURCE_INFO"]: "FFMPEG-SOURCE-INFO.txt",
 }
-if mode == "updater":
+if os.environ["JANECONVERTER_ENABLE_UPDATER"] == "1":
     config["bundle"]["createUpdaterArtifacts"] = True
     config.setdefault("plugins", {})["updater"] = {
         "pubkey": os.environ["JANECONVERTER_UPDATER_PUBKEY"],
         "endpoints": ["https://github.com/jeongchaeul/JaneConverter/releases/download/continuous/latest.json"],
     }
-elif os.environ["JANECONVERTER_ENABLE_UPDATER"] == "1":
-    # The portable archive is deliberately built without the AppImage updater.
+else:
     config.pop("plugins", None)
 Path(os.environ["JANECONVERTER_TAURI_CONFIG"]).write_text(
     json.dumps(config, indent=2) + "\n", encoding="utf-8"
@@ -306,31 +297,9 @@ export npm_config_cache="$BUILD_ROOT/npm-cache"
   npm ci --no-audit --no-fund --ignore-scripts
   npm run build
 )
-if ((!UPDATER_ONLY)); then
-  write_tauri_config portable
-  unset JANECONVERTER_BUILD_COMMIT
-  echo "Building the portable Linux application..."
-  (
-    cd -- "$REPO_ROOT/desktop-ui"
-    ./node_modules/.bin/tauri build --no-bundle --config "$TAURI_CONFIG"
-  )
-  TAURI_EXECUTABLE="$TAURI_TARGET/release/janeconverter-desktop"
-  [[ -x "$TAURI_EXECUTABLE" ]] || {
-    echo "Tauri did not produce the expected executable." >&2
-    exit 1
-  }
-  install -m 0755 -- "$TAURI_EXECUTABLE" "$PAYLOAD_ROOT/JaneConverter"
-  tar -C "$BUILD_ROOT/payload" -czf "$ARCHIVE" JaneConverter
-  (
-    cd -- "$OUTPUT_DIR"
-    sha256sum "$(basename -- "$ARCHIVE")" >"$(basename -- "$ARCHIVE").sha256"
-  )
-  echo "Created $ARCHIVE"
-fi
-
+write_tauri_config
 if ((ENABLE_UPDATER)); then
   export JANECONVERTER_BUILD_COMMIT="$BUILD_COMMIT"
-  write_tauri_config updater
   echo "Building the signed Linux AppImage updater..."
   (
     cd -- "$REPO_ROOT/desktop-ui"
@@ -340,21 +309,34 @@ if ((ENABLE_UPDATER)); then
     fi
     ./node_modules/.bin/tauri build --features updater --config "$TAURI_CONFIG"
   )
-  APPIMAGE_DIRECTORY="$TAURI_TARGET/release/bundle/appimage"
-  BUILT_APPIMAGE="$(find "$APPIMAGE_DIRECTORY" -type f -iname '*.AppImage' -print -quit)"
-  [[ -n "$BUILT_APPIMAGE" && -f "$BUILT_APPIMAGE.sig" ]] || {
+else
+  unset JANECONVERTER_BUILD_COMMIT
+  echo "Building the Linux AppImage..."
+  (
+    cd -- "$REPO_ROOT/desktop-ui"
+    ./node_modules/.bin/tauri build --config "$TAURI_CONFIG"
+  )
+fi
+APPIMAGE_DIRECTORY="$TAURI_TARGET/release/bundle/appimage"
+BUILT_APPIMAGE="$(find "$APPIMAGE_DIRECTORY" -type f -iname '*.AppImage' -print -quit)"
+[[ -n "$BUILT_APPIMAGE" ]] || {
+  echo "Tauri did not produce the expected Linux AppImage." >&2
+  exit 1
+}
+cp -p -- "$BUILT_APPIMAGE" "$UPDATER_ARTIFACT"
+if ((ENABLE_UPDATER)); then
+  [[ -f "$BUILT_APPIMAGE.sig" ]] || {
     echo "Tauri did not produce the signed Linux AppImage updater." >&2
     exit 1
   }
-  cp -p -- "$BUILT_APPIMAGE" "$UPDATER_ARTIFACT"
   cp -p -- "$BUILT_APPIMAGE.sig" "$UPDATER_SIGNATURE"
-  verify_appimage_payload "$UPDATER_ARTIFACT"
-  (
-    cd -- "$OUTPUT_DIR"
-    sha256sum "$(basename -- "$UPDATER_ARTIFACT")" >"$(basename -- "$UPDATER_ARTIFACT").sha256"
-  )
-  echo "Created signed updater package $UPDATER_ARTIFACT"
 fi
+verify_appimage_payload "$UPDATER_ARTIFACT"
+(
+  cd -- "$OUTPUT_DIR"
+  sha256sum "$(basename -- "$UPDATER_ARTIFACT")" >"$(basename -- "$UPDATER_ARTIFACT").sha256"
+)
+echo "Created $UPDATER_ARTIFACT"
 
 if ((KEEP_STAGING == 0)); then
   rm -rf -- "$BUILD_ROOT"

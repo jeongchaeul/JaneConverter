@@ -400,6 +400,17 @@ fn runtime_bin_candidates() -> Vec<PathBuf> {
     candidates
 }
 
+pub(crate) fn executable_candidates(name: &str) -> Vec<String> {
+    let mut candidates = vec![name.to_owned()];
+    #[cfg(target_os = "windows")]
+    if Path::new(name).extension().is_none() {
+        for ext in ["exe", "cmd", "bat"] {
+            candidates.push(format!("{name}.{ext}"));
+        }
+    }
+    candidates
+}
+
 pub(crate) fn find_executable_in_path(name: &str) -> Option<PathBuf> {
     let mut directories = Vec::new();
     #[cfg(target_os = "windows")]
@@ -414,15 +425,17 @@ pub(crate) fn find_executable_in_path(name: &str) -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("PATH") {
         directories.extend(std::env::split_paths(&path));
     }
+    let candidates = executable_candidates(name);
     for directory in directories {
         if directory.as_os_str().is_empty() {
             continue;
         }
-        let candidate = directory.join(name);
-        if !candidate.is_file() {
-            continue;
+        for candidate_name in &candidates {
+            let candidate = directory.join(candidate_name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
         }
-        return Some(candidate);
     }
     None
 }

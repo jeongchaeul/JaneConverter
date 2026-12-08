@@ -6,6 +6,7 @@ import {
   Clapperboard,
   FileImage,
   Music2,
+  ChevronDown,
 } from "lucide-react";
 import { SelectField, Toggle } from "./FormControls";
 import {
@@ -190,23 +191,16 @@ export function ParametersPanel({
           <div className="flex min-h-[42px] flex-wrap items-center gap-2">
             <button
               type="button"
-              role="switch"
-              aria-checked={showAdvanced}
+              aria-expanded={showAdvanced}
               aria-controls="advanced-conversion-parameters"
               onClick={() => setShowAdvanced((v) => !v)}
-              className="advanced-settings-switch inline-flex min-h-9 items-center gap-2 rounded-lg px-2 text-xs text-zinc-300 transition-colors hover:text-white focus-visible:outline focus-visible:outline-2"
+              className="advanced-settings-disclosure inline-flex min-h-9 items-center gap-2 rounded-lg border border-white/[0.08] bg-white/[0.03] px-3 text-xs font-medium text-zinc-300 transition-colors hover:border-white/[0.16] hover:text-white focus-visible:outline focus-visible:outline-2"
             >
-              <span
-                aria-hidden="true"
-                className="advanced-settings-track relative h-5 w-9 rounded-full bg-zinc-700 transition-colors"
-              >
-                <span
-                  className={`absolute left-0.5 top-0.5 size-4 rounded-full bg-white shadow-sm transition-transform ${
-                    showAdvanced ? "translate-x-4" : ""
-                  }`}
-                />
-              </span>
               Advanced settings
+              <ChevronDown
+                aria-hidden="true"
+                className={`size-3.5 transition-transform ${showAdvanced ? "rotate-180" : ""}`}
+              />
             </button>
             {!isImage && (Boolean(settings.startTime?.trim()) || Boolean(settings.endTime?.trim())) && (
               <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-500/30 bg-amber-500/10 px-2.5 py-1 text-[11px] font-medium text-amber-300">

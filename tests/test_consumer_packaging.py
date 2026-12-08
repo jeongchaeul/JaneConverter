@@ -45,12 +45,11 @@ def test_manifest_defines_one_ui_engine_and_toolset():
     assert manifest["artifacts"] == [
         "JaneConverter-<version>-windows-x64-setup.exe",
         "JaneConverter-<version>-windows-x64-portable.zip",
-        "JaneConverter-<version>-linux-x86_64.tar.gz",
         "JaneConverter-<version>-linux-x86_64.AppImage",
         "JaneConverter-<version>-macos-arm64.dmg",
         "JaneConverter-<version>-macos-x86_64.dmg",
     ]
-    assert len(manifest["artifacts"]) == 6
+    assert len(manifest["artifacts"]) == 5
 
 
 def test_windows_build_stages_one_private_runtime_for_both_outputs():
@@ -194,14 +193,14 @@ def test_continuous_manifest_tolerates_a_starved_platform(tmp_path):
     assert "matrix_os" not in release
 
 
-def test_linux_build_keeps_portable_tarball_and_can_build_updater_appimage():
+def test_linux_build_produces_appimage_and_supports_updater():
     script = read("packaging/build_linux.sh")
 
     assert script.startswith("#!/usr/bin/env bash")
     assert "x86_64" in script and "Unsupported architecture" in script
     assert "--ffmpeg" in script and "--ffprobe" in script and "--node" in script
     assert "--onedir" in script
-    assert "linux-x86_64.tar.gz" in script
+    assert "linux-x86_64.tar.gz" not in script
     assert "install -m 0755" in script
     assert 'uv run --locked python "$REPO_ROOT/packaging/smoke_test_engine.py"' in script
     assert '--engine "$RUNTIME_ENGINE/JaneConverterEngine"' in script
@@ -331,7 +330,7 @@ def test_linux_appimage_declares_its_payload_and_self_checks_it():
     # runtime while the portable tarball masked the bug.
     resources_block = script.split('config["bundle"]["resources"] = {', 1)[1].split("}", 1)[0]
     assert 'os.environ["JANECONVERTER_RUNTIME_ROOT"]: "runtime"' in resources_block
-    assert 'if mode == "updater":' in script.split('config["bundle"]["resources"] = {', 1)[1]
+    assert 'if os.environ["JANECONVERTER_ENABLE_UPDATER"] == "1":' in script.split('config["bundle"]["resources"] = {', 1)[1]
     assert "verify_appimage_payload" in script
     assert "--appimage-extract" in script
     assert "usr/lib/JaneConverter/runtime/engine/JaneConverterEngine" in script
