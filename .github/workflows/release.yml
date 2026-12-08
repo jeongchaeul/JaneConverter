@@ -354,7 +354,13 @@ jobs:
             dist/JaneConverter-*-macos-${{ matrix.arch }}.dmg.sha256
 
   publish:
-    if: startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/bootstrap-v2.2.6-') || (github.event_name == 'workflow_dispatch' && inputs.existing_release_tag != '')
+    # A macOS runner that never gets allocated must not withhold a Linux fix,
+    # so this no longer requires every packaging leg to succeed. Two things are
+    # still mandatory: at least one platform actually built, and the Fedora gate
+    # did not report a failure. A real `linux-distro-check` failure means the
+    # packaged runtime does not resolve on a Fedora family system, which is the
+    # exact class of bug this pipeline exists to stop, so it blocks the release.
+    if: ${{ (startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/bootstrap-v2.2.6-') || (github.event_name == 'workflow_dispatch' && inputs.existing_release_tag != '')) && always() && needs.linux-distro-check.result != 'failure' && (needs.linux-x86_64.result == 'success' || needs.windows-x64.result == 'success' || needs.macos.result == 'success') }}
     needs: [validate, windows-x64, linux-x86_64, linux-distro-check, macos]
     runs-on: ubuntu-22.04
     permissions:

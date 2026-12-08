@@ -174,6 +174,7 @@ def test_continuous_manifest_tolerates_a_starved_platform(tmp_path):
 
     workflow = read(".github/workflows/continuous-updates.yml")
     assert "--allow-missing-platforms" in workflow
+    assert "matrix_os" in workflow
     # GitHub's macOS runner pool is routinely starved, and a job that never gets
     # a machine marks the whole reusable workflow failed, which would withhold a
     # Windows or Linux fix. The continuous feed therefore validates without
