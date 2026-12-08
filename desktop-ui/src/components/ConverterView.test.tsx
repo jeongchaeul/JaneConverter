@@ -98,7 +98,15 @@ function renderView(
     });
   };
 
-  return { container, root, updateProps, onStatus, onSettings, onError, onNavigateToProgress };
+  // Batch, playlist and queue controls live behind a disclosure so the default
+  // view is one URL field and a convert button. Tests that exercise those
+  // controls have to open it first, the same way a user would.
+  const openAdvanced = async () => {
+    const toggle = Array.from(container.querySelectorAll("button")).find((item) => item.textContent?.includes("More options"));
+    await act(async () => { toggle?.click(); });
+  };
+
+  return { container, root, updateProps, onStatus, onSettings, onError, onNavigateToProgress, openAdvanced };
 }
 
 describe("Converter account access feedback", () => {
@@ -131,6 +139,40 @@ describe("Converter account access feedback", () => {
     view.container.remove();
   });
 
+  it("hides batch, playlist and queue controls until the source view is expanded", async () => {
+    const view = renderView();
+    const labels = ["Batch", "Playlist tracks", "Queue"];
+    const present = (label: string) =>
+      Array.from(view.container.querySelectorAll("button")).some((item) => item.textContent?.trim() === label);
+
+    for (const label of labels) {
+      expect(present(label)).toBe(false);
+    }
+    expect(present("Paste")).toBe(true);
+    expect(present("Browse")).toBe(true);
+
+    await view.openAdvanced();
+
+    for (const label of labels) {
+      expect(present(label)).toBe(true);
+    }
+
+    await act(async () => { view.root.unmount(); });
+    view.container.remove();
+  });
+
+  it("remembers an expanded source view from saved settings", async () => {
+    const view = renderView(undefined, undefined, undefined, null, undefined, { advancedMode: true });
+    const present = (label: string) =>
+      Array.from(view.container.querySelectorAll("button")).some((item) => item.textContent?.trim() === label);
+
+    expect(present("Batch")).toBe(true);
+    expect(present("Queue")).toBe(true);
+
+    await act(async () => { view.root.unmount(); });
+    view.container.remove();
+  });
+
   it("cancels a pending playlist load and closes the loading overlay", async () => {
     let rejectLoad: (reason: Error) => void = () => {};
     bridge.loadPlaylist.mockImplementationOnce(() => new Promise((_, reject) => { rejectLoad = reject; }));
@@ -142,6 +184,7 @@ describe("Converter account access feedback", () => {
       input?.dispatchEvent(new Event("input", { bubbles: true }));
       input?.dispatchEvent(new Event("change", { bubbles: true }));
     });
+    await view.openAdvanced();
     await act(async () => {
       Array.from(view.container.querySelectorAll("button")).find((item) => item.textContent?.includes("Playlist tracks"))?.click();
     });
@@ -170,6 +213,7 @@ describe("Converter account access feedback", () => {
       input?.dispatchEvent(new Event("input", { bubbles: true }));
       input?.dispatchEvent(new Event("change", { bubbles: true }));
     });
+    await view.openAdvanced();
     const storyButton = Array.from(view.container.querySelectorAll("button")).find((item) => item.textContent?.includes("Story items"));
     expect(storyButton).toBeDefined();
 
@@ -762,6 +806,8 @@ describe("Converter account access feedback", () => {
       input.dispatchEvent(new Event("input", { bubbles: true }));
     });
 
+    await view.openAdvanced();
+
     const queueButton = Array.from(view.container.querySelectorAll("button")).find((btn) => btn.textContent?.trim() === "Queue");
     expect(queueButton).toBeDefined();
 
@@ -796,6 +842,7 @@ describe("Converter account access feedback", () => {
         setter?.call(input, url);
         input.dispatchEvent(new Event("input", { bubbles: true }));
       });
+      await view.openAdvanced();
       const queueButton = Array.from(view.container.querySelectorAll("button")).find((btn) => btn.textContent?.trim() === "Queue");
       await act(async () => {
         queueButton?.click();
@@ -834,6 +881,7 @@ describe("Converter account access feedback", () => {
         setter?.call(input, url);
         input.dispatchEvent(new Event("input", { bubbles: true }));
       });
+      await view.openAdvanced();
       const queueButton = Array.from(view.container.querySelectorAll("button")).find((btn) => btn.textContent?.trim() === "Queue");
       await act(async () => {
         queueButton?.click();

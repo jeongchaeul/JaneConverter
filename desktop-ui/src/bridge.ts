@@ -61,6 +61,8 @@ export interface ConverterSettings {
   playlistMode?: "linear" | "concurrent";
   concurrency?: number;
   audioBitrate?: string;
+  /** When false, batch, playlist and story controls collapse behind a disclosure. */
+  advancedMode?: boolean;
 }
 
 export interface UpdateCheckResult {

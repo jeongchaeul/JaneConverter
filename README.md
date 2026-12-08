@@ -139,6 +139,36 @@ Download pre-built packages from the [Releases page](https://github.com/jeongcha
 
 Python, FFmpeg, FFprobe, and Node.js runtimes are bundled into standalone release builds.
 
+### Linux & Wayland notes
+
+JaneConverter ships its own runtime so it works on a fresh machine with no Python, FFmpeg or Node installed. If you would rather use your distro's packages, install them and the bundled copies are ignored in favour of whatever resolves on `PATH`.
+
+**The window does not open, or you see `Could not create default EGL display`.** WebKitGTK 2.42 and later draw through a DMA-BUF renderer that assumes the GPU driver can map GBM buffers. On NVIDIA that often requires `nvidia_drm.modeset=1`, and without it the process dies before the window appears. The app disables that renderer by default to avoid this. If you want the faster compositing path back and your driver handles DMA-BUF correctly:
+
+```bash
+JANECONVERTER_ENABLE_DMABUF=1 ./JaneConverter-<version>-linux-x86_64.AppImage
+```
+
+**Wayland.** Some Wayland setups need the system Wayland client preloaded before the GUI will start:
+
+```bash
+LD_PRELOAD=/usr/lib/libwayland-client.so ./JaneConverter-<version>-linux-x86_64.AppImage
+```
+
+If the window still renders black or badly, force WebKit onto its simpler compositing path:
+
+```bash
+WEBKIT_DISABLE_COMPOSITING_MODE=1 ./JaneConverter-<version>-linux-x86_64.AppImage
+```
+
+**Diagnosing any launch problem.** Every launch writes its resolved paths to `<data root>/logs/native.log` (`~/.local/share/JaneConverter/logs/native.log` on a standard Linux setup). The same report prints to stdout and exits non-zero if the runtime did not resolve:
+
+```bash
+./JaneConverter-<version>-linux-x86_64.AppImage --self-check
+```
+
+Paste that output into a bug report. It names the project root, data root, Python engine and FFmpeg paths the app actually resolved, which is the fastest way to tell a packaging problem from an environment one.
+
 ---
 
 ## Development & CLI

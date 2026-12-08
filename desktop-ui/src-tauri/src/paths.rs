@@ -692,6 +692,7 @@ fn settings_from_map(values: &std::collections::HashMap<String, String>) -> Conv
             .get("audio_bitrate")
             .cloned()
             .or_else(|| Some("original".into())),
+        advanced_mode: parse_bool(values, "advanced_mode", false),
     }
 }
 
@@ -827,6 +828,14 @@ fn serialize_settings_body(settings: &ConverterSettings) -> String {
         ("playlist_mode", playlist_mode.as_str()),
         ("concurrency", concurrency.as_str()),
         ("audio_bitrate", audio_bitrate.as_str()),
+        (
+            "advanced_mode",
+            if settings.advanced_mode {
+                "true"
+            } else {
+                "false"
+            },
+        ),
     ]
     .iter()
     .map(|(key, value)| format!("{key}={value}\n"))

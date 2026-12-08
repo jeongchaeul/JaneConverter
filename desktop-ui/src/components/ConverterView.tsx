@@ -17,6 +17,7 @@ import {
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
+  SlidersHorizontal,
   X,
 } from "lucide-react";
 import { motion } from "framer-motion";
@@ -110,6 +111,12 @@ export function ConverterView({
   const [loadingPlaylist, setLoadingPlaylist] = useState(false);
   const [notesOpen, setNotesOpen] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState(false);
+  // Batch, playlist and queue are deliberately hidden until asked for. The
+  // default view is one URL field and a convert button, which is what a first
+  // time user needs; the extra surface stays one click away and the choice is
+  // remembered in settings so it does not have to be re-made every launch.
+  const [sourceAdvancedOpen, setSourceAdvancedOpen] = useState(Boolean(settings.advancedMode));
+  const advancedMode = sourceAdvancedOpen;
   const [selectedPresetId, setSelectedPresetId] = useState<string | null>(null);
   const presetBaselineRef = useRef<ConverterSettings | null>(null);
   const [facebookCaptureBusy, setFacebookCaptureBusy] = useState(false);
@@ -610,6 +617,18 @@ export function ConverterView({
     setSelectedPresetId(null);
     onSettings({ ...settings, ...patch });
   };
+
+  // Opening the extra controls is a preference, so it is written back to
+  // settings rather than kept in component state alone. Closing it stays a
+  // session gesture: a user who tidied the view once should not have their
+  // saved preference flipped by every collapse.
+  function toggleAdvanced() {
+    const next = !advancedMode;
+    setSourceAdvancedOpen(next);
+    if (next) {
+      update({ advancedMode: true });
+    }
+  }
 
   function handleSourceInput(val: string) {
     setSource(val);
@@ -1133,7 +1152,22 @@ export function ConverterView({
             <div className="text-sm font-medium text-zinc-200">Source media</div>
             <div className="mt-1 text-xs text-zinc-600">Paste or drag a public URL, choose or drop files, or queue a batch.</div>
           </div>
-          <span className="text-[11px] text-zinc-600">{queue.length > 0 ? `${queue.length} items queued` : source ? "Source provided" : "Ready for URL, drop, or path"}</span>
+          <div className="flex items-center gap-3">
+            <span className="text-[11px] text-zinc-600">{queue.length > 0 ? `${queue.length} items queued` : source ? "Source provided" : "Ready for URL, drop, or path"}</span>
+            <button
+              type="button"
+              onClick={() => void toggleAdvanced()}
+              aria-expanded={advancedMode}
+              aria-controls="source-advanced-controls"
+              title={advancedMode ? "Hide batch, playlist and queue controls" : "Show batch, playlist and queue controls"}
+              className={`subtle-button flex items-center gap-1.5 px-2.5 py-1 text-[11px] ${
+                advancedMode ? "text-pink-300 hover:text-pink-200" : "text-zinc-500 hover:text-zinc-300"
+              }`}
+            >
+              <SlidersHorizontal className="size-3" aria-hidden="true" />
+              {advancedMode ? "Fewer options" : "More options"}
+            </button>
+          </div>
         </div>
         <div className="mt-4 flex gap-2">
           <input
@@ -1154,39 +1188,6 @@ export function ConverterView({
           <button type="button" onClick={() => void browseFile()} className="subtle-button flex items-center gap-2 px-3 text-xs disabled:cursor-not-allowed disabled:opacity-50">
             <FilePlus2 className="size-3.5" /> Browse
           </button>
-          <button type="button" onClick={() => void browseBatch()} className="subtle-button flex items-center gap-2 px-3 text-xs disabled:cursor-not-allowed disabled:opacity-50">
-            <Files className="size-3.5" /> Batch
-          </button>
-          {isEphemeralStoryUrl(source.trim()) ? (
-            <button
-              type="button"
-              disabled={loadingPlaylist || facebookCaptureBusy || socialCaptureBusy}
-              onClick={() => void loadPlaylist()}
-              className="subtle-button flex items-center gap-2 px-3 text-xs text-pink-300 hover:text-pink-200 border-pink-500/25 bg-pink-500/[0.04] disabled:cursor-not-allowed disabled:opacity-50"
-              title="Read all active realtime stories for this user"
-            >
-              <Layers className="size-3.5 text-pink-400" /> {loadingPlaylist ? "Reading stories..." : "Story items"}
-            </button>
-          ) : (
-            <button
-              type="button"
-              disabled={loadingPlaylist || facebookCaptureBusy || socialCaptureBusy}
-              onClick={() => void loadPlaylist()}
-              className="subtle-button flex items-center gap-2 px-3 text-xs disabled:cursor-not-allowed disabled:opacity-50"
-              title="Load playlist tracks and inspect catalog"
-            >
-              <ListMusic className="size-3.5" /> {loadingPlaylist ? "Loading..." : "Playlist tracks"}
-            </button>
-          )}
-          <button
-            type="button"
-            disabled={!source.trim()}
-            onClick={() => addToQueue()}
-            className="subtle-button flex items-center gap-1.5 px-3 text-xs text-pink-300 hover:text-pink-200 border-pink-500/25 bg-pink-500/[0.04] disabled:cursor-not-allowed disabled:opacity-40"
-            title="Add this source to conversion queue"
-          >
-            <ListPlus className="size-3.5" /> Queue
-          </button>
           {source.trim().startsWith("http") && (
             <button
               type="button"
@@ -1199,6 +1200,44 @@ export function ConverterView({
             </button>
           )}
         </div>
+
+        {advancedMode && (
+          <div id="source-advanced-controls" className="mt-2 flex flex-wrap gap-2 rounded-xl border border-white/[0.06] bg-white/[0.02] p-2">
+            <button type="button" onClick={() => void browseBatch()} className="subtle-button flex items-center gap-2 px-3 text-xs disabled:cursor-not-allowed disabled:opacity-50">
+              <Files className="size-3.5" /> Batch
+            </button>
+            {isEphemeralStoryUrl(source.trim()) ? (
+              <button
+                type="button"
+                disabled={loadingPlaylist || facebookCaptureBusy || socialCaptureBusy}
+                onClick={() => void loadPlaylist()}
+                className="subtle-button flex items-center gap-2 px-3 text-xs text-pink-300 hover:text-pink-200 border-pink-500/25 bg-pink-500/[0.04] disabled:cursor-not-allowed disabled:opacity-50"
+                title="Read all active realtime stories for this user"
+              >
+                <Layers className="size-3.5 text-pink-400" /> {loadingPlaylist ? "Reading stories..." : "Story items"}
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={loadingPlaylist || facebookCaptureBusy || socialCaptureBusy}
+                onClick={() => void loadPlaylist()}
+                className="subtle-button flex items-center gap-2 px-3 text-xs disabled:cursor-not-allowed disabled:opacity-50"
+                title="Load playlist tracks and inspect catalog"
+              >
+                <ListMusic className="size-3.5" /> {loadingPlaylist ? "Loading..." : "Playlist tracks"}
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={!source.trim()}
+              onClick={() => addToQueue()}
+              className="subtle-button flex items-center gap-1.5 px-3 text-xs text-pink-300 hover:text-pink-200 border-pink-500/25 bg-pink-500/[0.04] disabled:cursor-not-allowed disabled:opacity-40"
+              title="Add this source to conversion queue"
+            >
+              <ListPlus className="size-3.5" /> Queue
+            </button>
+          </div>
+        )}
 
         {extractInstagramProfileUser(source) && (
           <div className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-sky-500/30 bg-sky-500/10 p-3.5 text-xs text-sky-200">

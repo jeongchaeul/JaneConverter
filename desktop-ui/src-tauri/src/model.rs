@@ -41,6 +41,10 @@ pub struct ConverterSettings {
     pub concurrency: Option<u8>,
     #[serde(default)]
     pub audio_bitrate: Option<String>,
+    /// When false, batch, playlist and story controls collapse behind a
+    /// disclosure so the default view is one URL field and a convert button.
+    #[serde(default)]
+    pub advanced_mode: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
