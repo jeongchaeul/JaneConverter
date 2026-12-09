@@ -1397,4 +1397,97 @@ describe("ConsoleView", () => {
     });
     container.remove();
   });
+
+  it("renders Copy Source Link / Path button beside Overall Progress and copies session source", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+    const onStatus = vi.fn();
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    const historyUrl = "https://www.instagram.com/p/C9exampleCarousel/";
+    await act(async () => {
+      root.render(
+        <ConsoleView
+          events={[
+            { jobId: "ig-job-1", kind: "started", message: "[*] Starting conversion..." },
+            { jobId: "ig-job-1", kind: "log", message: "[+] Saved photo: 1. Photo_001.png" },
+            { jobId: "ig-job-1", kind: "log", message: "[+] Saved photo: 2. Photo_002.png" },
+            { jobId: "ig-job-1", kind: "finished", message: "Conversion finished. Your media is ready." },
+          ]}
+          historyItems={[
+            {
+              id: "ig-job-1-1700000000000",
+              timestamp: "2026-12-09T09:00:00.000Z",
+              source: historyUrl,
+              fileName: "Photo Carousel",
+              exportPath: "D:\\Exports\\Photo Carousel",
+              presetName: "Lossless Image",
+              formatLabel: "PNG",
+              qualityLabel: "Lossless",
+              elapsedMs: 1200,
+              status: "succeeded",
+            },
+          ]}
+          initialMode="in_progress"
+          onClear={vi.fn()}
+          onStatus={onStatus}
+        />
+      );
+    });
+
+    const copyBtn = container.querySelector<HTMLButtonElement>("button[aria-label='Copy source link']");
+    expect(copyBtn).not.toBeNull();
+    expect(copyBtn?.textContent).toContain("Copy Source Link");
+
+    await act(async () => {
+      copyBtn?.click();
+      await Promise.resolve();
+    });
+
+    expect(writeText).toHaveBeenCalledWith(historyUrl);
+    expect(onStatus).toHaveBeenCalledWith("Copied source link to clipboard.");
+    expect(copyBtn?.textContent).toContain("Copied Link");
+
+    // Local file path source shows Copy Source Path
+    const localPath = "D:\\Media\\sample-track.wav";
+    await act(async () => {
+      root.render(
+        <ConsoleView
+          events={[
+            { jobId: "local-1", kind: "started", message: "[*] Starting conversion..." },
+            { jobId: "local-1", kind: "log", message: "[+] Exported: sample-track.mp3" },
+          ]}
+          jobId="local-1"
+          running={true}
+          sourceTitle={localPath}
+          initialMode="in_progress"
+          onClear={vi.fn()}
+          onStatus={onStatus}
+        />
+      );
+    });
+
+    const copyPathBtn = container.querySelector<HTMLButtonElement>("button[aria-label='Copy source path']");
+    expect(copyPathBtn).not.toBeNull();
+    expect(copyPathBtn?.textContent).toContain("Copy Source Path");
+
+    await act(async () => {
+      copyPathBtn?.click();
+      await Promise.resolve();
+    });
+
+    expect(writeText).toHaveBeenCalledWith(localPath);
+    expect(onStatus).toHaveBeenCalledWith("Copied source path to clipboard.");
+
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+  });
 });

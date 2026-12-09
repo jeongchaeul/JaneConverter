@@ -1,9 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
+  Check,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
+  Copy,
   LayoutGrid,
   List,
   Music,
@@ -274,6 +276,61 @@ export function InProgressView({
     if (!currentJobId) return undefined;
     return historyItems.find((h) => h.id === currentJobId || h.id.startsWith(currentJobId + "-"));
   }, [currentJobId, historyItems]);
+
+  const [copiedSource, setCopiedSource] = useState(false);
+  const copiedSourceTimerRef = useRef<number | null>(null);
+
+  const sessionSource = useMemo(() => {
+    const candidates = [
+      currentHistoryItem?.source,
+      isViewingLive || (currentJobId && jobId && currentJobId === jobId) ? sourceTitle : undefined,
+      items.length === 1 ? items[0]?.url : undefined,
+    ];
+    for (const candidate of candidates) {
+      const trimmed = candidate?.trim();
+      if (trimmed && trimmed !== "Media source") {
+        return trimmed;
+      }
+    }
+    return undefined;
+  }, [currentHistoryItem?.source, isViewingLive, currentJobId, jobId, sourceTitle, items]);
+
+  const isSessionSourceUrl = Boolean(sessionSource && /^https?:\/\//i.test(sessionSource));
+
+  useEffect(() => {
+    setCopiedSource(false);
+    if (copiedSourceTimerRef.current !== null) {
+      window.clearTimeout(copiedSourceTimerRef.current);
+      copiedSourceTimerRef.current = null;
+    }
+  }, [currentJobId, sessionSource]);
+
+  useEffect(() => {
+    return () => {
+      if (copiedSourceTimerRef.current !== null) {
+        window.clearTimeout(copiedSourceTimerRef.current);
+      }
+    };
+  }, []);
+
+  function handleCopySessionSource() {
+    if (!sessionSource) return;
+    void Promise.resolve(navigator.clipboard?.writeText(sessionSource))
+      .then(() => {
+        setCopiedSource(true);
+        if (copiedSourceTimerRef.current !== null) {
+          window.clearTimeout(copiedSourceTimerRef.current);
+        }
+        copiedSourceTimerRef.current = window.setTimeout(() => {
+          setCopiedSource(false);
+          copiedSourceTimerRef.current = null;
+        }, 2000);
+        onStatus(isSessionSourceUrl ? "Copied source link to clipboard." : "Copied source path to clipboard.");
+      })
+      .catch(() => {
+        onStatus("Could not copy source to clipboard.");
+      });
+  }
 
   // Computed session summaries for in-memory jobs (only computed when modal is open to avoid O(N * M) regex recomputation on live progress)
   const sessionSummaries = useMemo<SessionSummary[]>(() => {
@@ -926,11 +983,36 @@ export function InProgressView({
             </div>
           </div>
 
-          <div className="shrink-0 text-right">
-            <div className="font-mono text-xl font-bold text-white tracking-tight">
-              {effectivePercent}%
+          <div className="flex shrink-0 items-center gap-4">
+            {sessionSource && (
+              <button
+                type="button"
+                onClick={handleCopySessionSource}
+                className="subtle-button flex items-center gap-1.5 px-3 py-1.5 text-xs text-zinc-300 hover:text-white"
+                aria-label={isSessionSourceUrl ? "Copy source link" : "Copy source path"}
+                title={`Copy source: ${sessionSource}`}
+              >
+                {copiedSource ? (
+                  <>
+                    <Check size={13} className="text-emerald-400" />
+                    <span className="text-emerald-400">
+                      {isSessionSourceUrl ? "Copied Link" : "Copied Path"}
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <Copy size={13} className="text-zinc-400" />
+                    <span>{isSessionSourceUrl ? "Copy Source Link" : "Copy Source Path"}</span>
+                  </>
+                )}
+              </button>
+            )}
+            <div className="text-right">
+              <div className="font-mono text-xl font-bold text-white tracking-tight">
+                {effectivePercent}%
+              </div>
+              <div className="text-[10px] uppercase tracking-wider text-zinc-500">Overall Progress</div>
             </div>
-            <div className="text-[10px] uppercase tracking-wider text-zinc-500">Overall Progress</div>
           </div>
         </div>
 
