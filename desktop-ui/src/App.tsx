@@ -1136,10 +1136,9 @@ export default function App() {
         </div>
       )}
       <div
-        className="pointer-events-none absolute -left-32 -top-24 size-[460px] rounded-full blur-3xl top-left-glow ambient-orb transition-colors duration-300"
-        style={{ backgroundColor: "var(--accent-subtle, rgba(197, 43, 104, 0.06))" }}
+        className="pointer-events-none absolute -left-32 -top-24 size-[460px] rounded-full top-left-glow ambient-orb"
       />
-      <div className="pointer-events-none absolute -right-28 -top-36 h-[390px] w-[700px] rounded-full top-right-glow ambient-orb" style={{ animationDelay: "-6s" }} />
+      <div className="pointer-events-none absolute -right-28 -top-36 h-[390px] w-[700px] rounded-full top-right-glow ambient-orb" />
       <div className="pointer-events-none absolute inset-0 bg-[linear-gradient(120deg,rgba(255,255,255,.018),transparent_35%)]" />
 
       {/* Custom Window Header & Controls */}

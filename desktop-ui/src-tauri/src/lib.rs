@@ -127,6 +127,36 @@ pub fn try_self_check() {
     std::process::exit(if healthy { 0 } else { 1 });
 }
 
+#[cfg(target_os = "windows")]
+fn configure_webview_memory_management(window: &WebviewWindow) {
+    let webview_window = window.clone();
+    window.on_window_event(move |event| {
+        if let tauri::WindowEvent::Focused(focused) = event {
+            let low_memory = !focused;
+            let _ = webview_window.with_webview(move |webview| {
+                use webview2_com::Microsoft::Web::WebView2::Win32::{
+                    ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+                    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+                };
+                use windows_core::Interface;
+
+                unsafe {
+                    if let Ok(core) = webview.controller().CoreWebView2() {
+                        if let Ok(core19) = core.cast::<ICoreWebView2_19>() {
+                            let level = if low_memory {
+                                COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+                            } else {
+                                COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+                            };
+                            let _ = core19.SetMemoryUsageTargetLevel(level);
+                        }
+                    }
+                }
+            });
+        }
+    });
+}
+
 pub fn run() {
     sweep_stale_webview_profiles();
     let builder = tauri::Builder::default();
@@ -136,8 +166,16 @@ pub fn run() {
     builder
         .manage(AppState::default())
         .manage(PendingUpdate::default())
-        .setup(|_app| {
+        .setup(|app| {
             native_log::log_startup();
+            #[cfg(target_os = "windows")]
+            {
+                use tauri::Manager;
+                if let Some(window) = app.get_webview_window("main") {
+                    configure_webview_memory_management(&window);
+                }
+            }
+            let _ = app;
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

@@ -55,12 +55,12 @@ button { cursor: pointer; }
   background: var(--accent-color, rgba(197, 43, 104, 0.65));
 }
 
-@keyframes ambient-drift {
-  0%, 100% { transform: translate3d(0, 0, 0) scale(1); opacity: .28; }
-  50% { transform: translate3d(18px, -14px, 0) scale(1.06); opacity: .42; }
-}
-.ambient-orb { animation: ambient-drift 14s ease-in-out infinite; will-change: transform, opacity; }
-.top-right-glow { background: radial-gradient(ellipse at center, var(--accent-subtle, rgba(197,43,104,.12)), rgba(95,23,70,.045) 44%, transparent 75%); filter: blur(48px); }
+/* Soft radial ambient glows. Kept static without expensive full-layer blur()
+   or infinite 60fps drift animations so WebView2 idles at ~0% GPU/CPU and
+   avoids holding large offscreen blur compositor textures in RAM. */
+.ambient-orb { opacity: 0.32; }
+.top-left-glow { background: radial-gradient(ellipse at center, var(--accent-subtle, rgba(197, 43, 104, 0.12)) 0%, transparent 70%); }
+.top-right-glow { background: radial-gradient(ellipse at center, var(--accent-subtle, rgba(197,43,104,.12)), rgba(95,23,70,.045) 44%, transparent 75%); }
 
 /* WebKitGTK composites backdrop-filter on the CPU. With a dozen blurred layers
    on screen it visibly drops frames, while WebView2 and WebKit do the same work
@@ -70,21 +70,6 @@ button { cursor: pointer; }
 [data-platform="linux"] *::after {
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
-}
-/* The glow is a radial gradient, which is already soft. The 48px blur pass over
-   a full-window element is the single most expensive filter in the app. */
-[data-platform="linux"] .top-right-glow {
-  filter: none;
-}
-[data-platform="linux"] .ambient-orb {
-  animation: none;
-  will-change: auto;
-  filter: none;
-  opacity: 0.32;
-}
-[data-platform="linux"] .top-left-glow {
-  background: radial-gradient(ellipse at center, var(--accent-subtle, rgba(197, 43, 104, 0.12)) 0%, transparent 70%) !important;
-  filter: none;
 }
 .panel { border: 1px solid rgba(255,255,255,.075); background: rgba(255,255,255,.028); border-radius: 18px; }
 .field { border: 1px solid rgba(255,255,255,.09); background: rgba(0,0,0,.24); color: #ededed; border-radius: 10px; }

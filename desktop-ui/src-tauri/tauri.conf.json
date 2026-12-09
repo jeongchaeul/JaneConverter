@@ -20,7 +20,8 @@
         "resizable": true,
         "fullscreen": false,
         "decorations": false,
-        "transparent": false
+        "transparent": false,
+        "additionalBrowserArgs": "--disable-background-networking --disable-component-update --disable-sync --disable-default-apps --disable-extensions --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate"
       }
     ],
     "security": {
