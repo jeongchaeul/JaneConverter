@@ -161,7 +161,8 @@ RUNTIME_ROOT="$STAGING_ROOT/runtime"
 RUNTIME_ENGINE="$RUNTIME_ROOT/engine"
 RUNTIME_BIN="$RUNTIME_ROOT/bin"
 PYINSTALLER_ROOT="$BUILD_ROOT/pyinstaller"
-TAURI_TARGET="$BUILD_ROOT/tauri-target"
+TAURI_TARGET="${CARGO_TARGET_DIR:-$BUILD_ROOT/tauri-target}"
+ENGINE_CACHE_DIR="${JANECONVERTER_ENGINE_CACHE_DIR:-}"
 ARTIFACT="$OUTPUT_DIR/JaneConverter-$VERSION-macos-$ARCH.dmg"
 UPDATER_ARTIFACT="$OUTPUT_DIR/JaneConverter-continuous-macos-$ARCH.app.tar.gz"
 UPDATER_SIGNATURE="$UPDATER_ARTIFACT.sig"
@@ -171,25 +172,35 @@ rm -f -- "$ARTIFACT" "$ARTIFACT.sha256"
 rm -f -- "$UPDATER_ARTIFACT" "$UPDATER_SIGNATURE"
 mkdir -p -- "$RUNTIME_ENGINE" "$RUNTIME_BIN" "$PYINSTALLER_ROOT/spec"
 
-echo "Building the frozen engine (onedir)..."
-uv run --locked pyinstaller --noconfirm --clean --onedir --contents-directory _internal \
-  --collect-all yt_dlp_ejs \
-  --collect-submodules janeconverter.flp \
-  --collect-submodules janeconverter.als \
-  --hidden-import urllib.request \
-  --name JaneConverterEngine \
-  --paths "$REPO_ROOT/src" \
-  --distpath "$PYINSTALLER_ROOT/dist" \
-  --workpath "$PYINSTALLER_ROOT/work" \
-  --specpath "$PYINSTALLER_ROOT/spec" \
-  "$REPO_ROOT/packaging/engine_entry.py"
+if [[ -n "$ENGINE_CACHE_DIR" && -x "$ENGINE_CACHE_DIR/JaneConverterEngine" ]]; then
+  echo "Reusing cached frozen engine from $ENGINE_CACHE_DIR..."
+  cp -a -- "$ENGINE_CACHE_DIR/." "$RUNTIME_ENGINE/"
+else
+  echo "Building the frozen engine (onedir)..."
+  uv run --locked pyinstaller --noconfirm --clean --onedir --contents-directory _internal \
+    --collect-all yt_dlp_ejs \
+    --collect-submodules janeconverter.flp \
+    --collect-submodules janeconverter.als \
+    --hidden-import urllib.request \
+    --name JaneConverterEngine \
+    --paths "$REPO_ROOT/src" \
+    --distpath "$PYINSTALLER_ROOT/dist" \
+    --workpath "$PYINSTALLER_ROOT/work" \
+    --specpath "$PYINSTALLER_ROOT/spec" \
+    "$REPO_ROOT/packaging/engine_entry.py"
 
-BUILT_ENGINE="$PYINSTALLER_ROOT/dist/JaneConverterEngine"
-[[ -x "$BUILT_ENGINE/JaneConverterEngine" ]] || {
-  echo "PyInstaller did not produce the expected onedir engine." >&2
-  exit 1
-}
-cp -a -- "$BUILT_ENGINE/." "$RUNTIME_ENGINE/"
+  BUILT_ENGINE="$PYINSTALLER_ROOT/dist/JaneConverterEngine"
+  [[ -x "$BUILT_ENGINE/JaneConverterEngine" ]] || {
+    echo "PyInstaller did not produce the expected onedir engine." >&2
+    exit 1
+  }
+  cp -a -- "$BUILT_ENGINE/." "$RUNTIME_ENGINE/"
+  if [[ -n "$ENGINE_CACHE_DIR" ]]; then
+    rm -rf -- "$ENGINE_CACHE_DIR"
+    mkdir -p -- "$ENGINE_CACHE_DIR"
+    cp -a -- "$BUILT_ENGINE/." "$ENGINE_CACHE_DIR/"
+  fi
+fi
 if [[ -d "$RUNTIME_ENGINE/_internal/yt_dlp_ejs" ]]; then
   find "$RUNTIME_ENGINE/_internal/yt_dlp_ejs" -type f -name '*.py' -delete
 fi
@@ -275,8 +286,9 @@ Path(os.environ["JANECONVERTER_TAURI_CONFIG"]).write_text(
 PY
 
 echo "Building the production Tauri app and DMG..."
+rm -rf -- "$TAURI_TARGET/release/bundle"
 export CARGO_TARGET_DIR="$TAURI_TARGET"
-export npm_config_cache="$BUILD_ROOT/npm-cache"
+export npm_config_cache="${npm_config_cache:-$BUILD_ROOT/npm-cache}"
 (
   cd -- "$REPO_ROOT/desktop-ui"
   npm ci --no-audit --no-fund --ignore-scripts

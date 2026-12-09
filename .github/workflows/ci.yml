@@ -161,6 +161,11 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop-ui/src-tauri
+          key: ci-desktop-${{ runner.os }}
       - name: Install Tauri Linux dependencies
         if: runner.os == 'Linux'
         env:

@@ -97,7 +97,8 @@ $runtimeRoot = Join-Path $payloadRoot "resources\runtime"
 $runtimeEngine = Join-Path $runtimeRoot "engine"
 $runtimeBin = Join-Path $runtimeRoot "bin"
 $pyinstallerRoot = Join-Path $buildRoot "pyinstaller"
-$tauriTarget = Join-Path $buildRoot "tauri-target"
+$tauriTarget = if ($env:CARGO_TARGET_DIR) { [System.IO.Path]::GetFullPath($env:CARGO_TARGET_DIR) } else { Join-Path $buildRoot "tauri-target" }
+$engineCacheDir = if ($env:JANECONVERTER_ENGINE_CACHE_DIR) { [System.IO.Path]::GetFullPath($env:JANECONVERTER_ENGINE_CACHE_DIR) } else { "" }
 $installerOutput = Join-Path $OutputDirectory "JaneConverter-$Version-windows-x64-setup.exe"
 $portableOutput = Join-Path $OutputDirectory "JaneConverter-$Version-windows-x64-portable.zip"
 $updaterOutput = Join-Path $OutputDirectory "JaneConverter-continuous-windows-x64-setup.exe"
@@ -131,26 +132,36 @@ Invoke-Checked { & $ffprobe -version | Out-Null } "FFprobe validation"
 Invoke-Checked { & $node --version | Out-Null } "Node.js validation"
 Invoke-Checked { & $cargo --version | Out-Null } "Cargo validation"
 
-Write-Host "Building the frozen engine (onedir)..." -ForegroundColor Cyan
 $engineDist = Join-Path $pyinstallerRoot "dist"
-Invoke-Checked {
-    & $uv run --locked pyinstaller --noconfirm --clean --onedir --contents-directory _internal `
-        --collect-all yt_dlp_ejs `
-        --collect-submodules janeconverter.flp `
-        --collect-submodules janeconverter.als `
-        --hidden-import urllib.request `
-        --name JaneConverterEngine `
-        --paths (Join-Path $repoRoot "src") `
-        --distpath $engineDist `
-        --workpath (Join-Path $pyinstallerRoot "work") `
-        --specpath (Join-Path $pyinstallerRoot "spec") `
-        (Join-Path $repoRoot "packaging\engine_entry.py")
-} "Frozen engine build"
-$builtEngine = Join-Path $engineDist "JaneConverterEngine"
-if (-not (Test-Path -LiteralPath (Join-Path $builtEngine "JaneConverterEngine.exe") -PathType Leaf)) {
-    throw "PyInstaller did not produce the expected onedir engine."
+if ($engineCacheDir -and (Test-Path -LiteralPath (Join-Path $engineCacheDir "JaneConverterEngine.exe") -PathType Leaf)) {
+    Write-Host "Reusing cached frozen engine from $engineCacheDir..." -ForegroundColor Cyan
+    Copy-Item -Path (Join-Path $engineCacheDir "*") -Destination $runtimeEngine -Recurse -Force
+} else {
+    Write-Host "Building the frozen engine (onedir)..." -ForegroundColor Cyan
+    Invoke-Checked {
+        & $uv run --locked pyinstaller --noconfirm --clean --onedir --contents-directory _internal `
+            --collect-all yt_dlp_ejs `
+            --collect-submodules janeconverter.flp `
+            --collect-submodules janeconverter.als `
+            --hidden-import urllib.request `
+            --name JaneConverterEngine `
+            --paths (Join-Path $repoRoot "src") `
+            --distpath $engineDist `
+            --workpath (Join-Path $pyinstallerRoot "work") `
+            --specpath (Join-Path $pyinstallerRoot "spec") `
+            (Join-Path $repoRoot "packaging\engine_entry.py")
+    } "Frozen engine build"
+    $builtEngine = Join-Path $engineDist "JaneConverterEngine"
+    if (-not (Test-Path -LiteralPath (Join-Path $builtEngine "JaneConverterEngine.exe") -PathType Leaf)) {
+        throw "PyInstaller did not produce the expected onedir engine."
+    }
+    Copy-Item -Path (Join-Path $builtEngine "*") -Destination $runtimeEngine -Recurse -Force
+    if ($engineCacheDir) {
+        if (Test-Path -LiteralPath $engineCacheDir) { Remove-Item -LiteralPath $engineCacheDir -Recurse -Force }
+        New-Item -ItemType Directory -Path $engineCacheDir -Force | Out-Null
+        Copy-Item -Path (Join-Path $builtEngine "*") -Destination $engineCacheDir -Recurse -Force
+    }
 }
-Copy-Item -Path (Join-Path $builtEngine "*") -Destination $runtimeEngine -Recurse -Force
 $ytDlpEjsDir = Join-Path $runtimeEngine "_internal\yt_dlp_ejs"
 if (Test-Path -LiteralPath $ytDlpEjsDir) {
     Get-ChildItem -LiteralPath $ytDlpEjsDir -Recurse -Force -File -Filter "*.py" | Remove-Item -Force
@@ -230,10 +241,14 @@ $tauriConfig = Join-Path $buildRoot "tauri.release.json"
 $baseConfig | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $tauriConfig -Encoding utf8
 
 Write-Host "Building the production Tauri UI..." -ForegroundColor Cyan
+$staleBundleDir = Join-Path $tauriTarget "release\bundle"
+if (Test-Path -LiteralPath $staleBundleDir) { Remove-Item -LiteralPath $staleBundleDir -Recurse -Force }
 $previousCargoTarget = $env:CARGO_TARGET_DIR
 $previousNpmCache = $env:npm_config_cache
 $env:CARGO_TARGET_DIR = $tauriTarget
-$env:npm_config_cache = Join-Path $buildRoot "npm-cache"
+if (-not $env:npm_config_cache) {
+    $env:npm_config_cache = Join-Path $buildRoot "npm-cache"
+}
 try {
     Push-Location (Join-Path $repoRoot "desktop-ui")
     try {
