@@ -491,6 +491,185 @@ def process_conversion(
             save_cover_art=save_cover_art,
         )
 
+        multi_items = stream_info.get("multi_items")
+        if isinstance(multi_items, list) and len(multi_items) > 1:
+            collection_title = stream_info.get("collection_title") or stream_info.get("title") or "Media Collection"
+            source_type = stream_info.get("source_type", "other")
+            organized_output_dir = media_library_folder(
+                output_dir, target_format, source_type, content_category
+            )
+            os.makedirs(organized_output_dir, exist_ok=True)
+            safe_folder = sanitize_filename(collection_title, max_length=60) or "Media_Collection"
+            collection_dir = _unique_directory_path(organized_output_dir, safe_folder)
+            metadata_dir = os.path.join(collection_dir, "metadata")
+            os.makedirs(collection_dir, exist_ok=True)
+            if save_cover_art or save_metadata:
+                os.makedirs(metadata_dir, exist_ok=True)
+
+            total_items = len(multi_items)
+            print(f"Playlist: {collection_title}", flush=True)
+            print(f"Target Directory: {collection_dir}", flush=True)
+            for idx, item in enumerate(multi_items, start=1):
+                item_title = strip_playlist_track_prefix(item.get("title") or f"{collection_title} #{idx}")
+                item_artist = item.get("artist") or ""
+                item_thumb = item.get("thumbnail_url") or ""
+                item_url = item.get("webpage_url") or source
+                print(
+                    f"[*] Track #{idx} Manifest: {item_title}\t{item_artist}\t{item_thumb}\t{item_url}",
+                    flush=True,
+                )
+
+            collection_cover_dest = os.path.join(metadata_dir, "cover.jpg")
+            converted_files: list[str] = []
+            failed_items: list[Dict[str, Any]] = []
+            last_item_error: Optional[Exception] = None
+
+            for idx, item in enumerate(multi_items, start=1):
+                if abort_event and abort_event.is_set():
+                    raise KeyboardInterrupt("Conversion aborted by user.")
+
+                item_title = strip_playlist_track_prefix(item.get("title") or f"{collection_title} #{idx}")
+                item_artist = item.get("artist") or ""
+                item_year = item.get("year") or ""
+                item_desc = item.get("description") or ""
+                item_cover = item.get("thumbnail_path")
+                ordered_filename = f"{idx}. {sanitize_filename(item_title, max_length=80)}"
+
+                if save_cover_art and item_cover and os.path.exists(item_cover):
+                    track_jpg = os.path.join(metadata_dir, f"{ordered_filename}.jpg")
+                    try:
+                        shutil.copy2(item_cover, track_jpg)
+                        print(f"[*] Track #{idx} Cover: {track_jpg}", flush=True)
+                    except OSError as exc:
+                        _warn_optional_output(f"Track #{idx} cover art", exc)
+                    if not os.path.exists(collection_cover_dest):
+                        try:
+                            shutil.copy2(item_cover, collection_cover_dest)
+                            print(f"[*] Playlist Cover Art: {collection_cover_dest}", flush=True)
+                        except OSError as exc:
+                            _warn_optional_output("Collection cover art", exc)
+
+                if save_metadata:
+                    track_credits = os.path.join(metadata_dir, f"{ordered_filename}_credits.txt")
+                    try:
+                        write_credits_file(track_credits, {
+                            "title": item_title,
+                            "artist": item_artist,
+                            "album": collection_title,
+                            "year": item_year,
+                            "source_url": source,
+                            "platform": item.get("platform") or source_type,
+                            "duration": item.get("duration", 0),
+                            "duration_str": format_duration(item.get("duration", 0)),
+                            "description": item_desc,
+                            "tags": item.get("tags", []),
+                            "categories": item.get("categories", []),
+                            "webpage_url": item.get("webpage_url") or source,
+                        })
+                    except (OSError, TypeError, ValueError) as exc:
+                        _warn_optional_output(f"Track #{idx} credits", exc)
+
+                item_metadata = {
+                    "title": item_title,
+                    "artist": item_artist,
+                    "album": collection_title,
+                    "track": str(idx),
+                    "date": str(item_year) if item_year else "",
+                    "comment": "Converted by JaneConverter",
+                }
+
+                def _make_item_progress(cur_idx: int, cur_title: str, done_so_far: int):
+                    def _cb(sub_frac: float, sub_msg: str):
+                        base = 0.70 + (0.29 * (done_so_far + max(0.0, min(1.0, float(sub_frac)))) / max(1, total_items))
+                        detail = f" — {sub_msg}" if sub_msg else f" ({int(sub_frac * 100)}%)"
+                        report(base, f"[{done_so_far}/{total_items}] #{cur_idx}: {cur_title}{detail}")
+                    return _cb
+
+                try:
+                    item_result = convert_media(
+                        input_path=item["media_path"],
+                        output_dir=collection_dir,
+                        output_filename=ordered_filename,
+                        target_format=target_format,
+                        bitrate=bitrate,
+                        sample_rate=sample_rate,
+                        normalize_audio=normalize_audio,
+                        resolution=resolution,
+                        use_nvenc=active_gpu,
+                        use_gpu=active_gpu,
+                        metadata=item_metadata,
+                        cover_path=item_cover if save_cover_art else None,
+                        abort_event=abort_event,
+                        progress_callback=_make_item_progress(idx, item_title, len(converted_files)),
+                        allow_lossless_png_recovery=allow_lossless_png_recovery,
+                        start_time=start_time,
+                        end_time=end_time,
+                        reconstruct_frequency_loss=reconstruct_frequency_loss,
+                        expected_category=content_category,
+                        audio_bitrate=audio_bitrate,
+                        source_duration=item.get("duration"),
+                    )
+                    converted_files.append(item_result)
+                    print(f"[+] Converted: {os.path.basename(item_result)}", flush=True)
+                    done_frac = 0.70 + (0.29 * len(converted_files) / max(1, total_items))
+                    report(done_frac, f"[{len(converted_files)}/{total_items}] Converted #{idx}: {item_title}")
+                except KeyboardInterrupt:
+                    raise
+                except Exception as item_err:
+                    last_item_error = item_err
+                    failed_items.append({"index": idx, "title": item_title, "error": str(item_err)})
+                    print(f"[!] Error converting track #{idx} '{item_title}': {item_err}", flush=True)
+
+            if not converted_files and last_item_error is not None:
+                raise last_item_error
+
+            if save_metadata:
+                summary_credits_path = os.path.join(metadata_dir, "playlist_credits.txt")
+                try:
+                    pl_lines = [
+                        "=" * 80,
+                        f"PLAYLIST: {collection_title}",
+                        "=" * 80,
+                        f"Total Tracks Converted: {len(converted_files)} / {total_items}",
+                        f"Format: {target_format.upper()} | Bitrate: {bitrate}",
+                        "-" * 80,
+                        "TRACK LISTING:",
+                        "-" * 80,
+                    ]
+                    for idx, item in enumerate(multi_items, start=1):
+                        t_tit = item.get("title", f"Item {idx}")
+                        t_art = item.get("artist", "")
+                        t_dur = format_duration(item.get("duration", 0))
+                        pl_lines.append(f"{idx}. {t_tit} - {t_art} ({t_dur})")
+                    pl_lines.extend(["=" * 80, ""])
+                    with open(summary_credits_path, "w", encoding="utf-8") as f:
+                        f.write("\n".join(pl_lines))
+                except (OSError, TypeError, ValueError) as exc:
+                    _warn_optional_output("Collection credits summary", exc)
+
+                try:
+                    with open(os.path.join(metadata_dir, "manifest.json"), "w", encoding="utf-8") as manifest_file:
+                        json.dump({
+                            "playlist_title": collection_title,
+                            "source": source,
+                            "source_type": source_type,
+                            "category": content_category or ("Music" if is_audio_target else "Images" if is_image_target else "Videos"),
+                            "playlist_dir": os.path.abspath(collection_dir),
+                            "metadata_dir": os.path.abspath(metadata_dir),
+                            "total_selected": total_items,
+                            "converted_files": [os.path.abspath(p) for p in converted_files],
+                            "failed_files": failed_items,
+                        }, manifest_file, indent=2, ensure_ascii=False)
+                except OSError as exc:
+                    _warn_optional_output("Collection manifest", exc)
+
+            report(1.0, f"Ready! Exported {len(converted_files)}/{total_items} items to: {os.path.basename(collection_dir)}")
+            print("\n" + "=" * 60)
+            print(f"Export Directory: {os.path.abspath(collection_dir)}")
+            print(f"DONE! Exported: {os.path.abspath(collection_dir)}")
+            print("=" * 60)
+            return os.path.abspath(collection_dir)
+
         input_media = stream_info["media_path"]
         title = stream_info.get("title", "converted_media")
         safe_title = sanitize_filename(title)

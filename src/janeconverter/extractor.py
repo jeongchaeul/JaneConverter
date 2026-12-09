@@ -1237,6 +1237,8 @@ def fetch_media_stream(
 
     try:
         info = None
+        parent_info = None
+        multi_entries = None
         last_error = None
         catalog_meta = spotify_meta or apple_meta
         recovery_deadline = time.monotonic() + 60
@@ -1315,9 +1317,12 @@ def fetch_media_stream(
                         if not cand_info:
                             continue
                         if "entries" in cand_info:
-                            sub_entries = cand_info.get("entries")
+                            sub_entries = [e for e in (cand_info.get("entries") or []) if isinstance(e, dict)]
                             if not sub_entries:
                                 continue
+                            if len(sub_entries) > 1 and not catalog_meta:
+                                parent_info = cand_info
+                                multi_entries = sub_entries
                             cand_info = sub_entries[0]
                         info = cand_info
                         break
@@ -1424,108 +1429,143 @@ def fetch_media_stream(
                         msg += f" Last error: {last_error}"
                 raise ValueError(msg)
 
-            downloaded_file = ydl.prepare_filename(info)
-            if not os.path.exists(downloaded_file):
-                base_stem, _ = os.path.splitext(downloaded_file)
-                for ext in (".mp4", ".mkv", ".webm", ".mov", ".m4a", ".mp3", ".opus", ".aac", ".ogg", ".avi", ".wav"):
-                    candidate = base_stem + ext
-                    if os.path.exists(candidate):
-                        downloaded_file = candidate
-                        break
+            def _finalize_entry(
+                entry_info: Dict[str, Any],
+                item_index: Optional[int],
+                claimed_files: set[str],
+                allow_dir_scan: bool,
+            ) -> Dict[str, Any]:
+                downloaded_file = ydl.prepare_filename(entry_info)
+                if not os.path.exists(downloaded_file):
+                    base_stem, _ = os.path.splitext(downloaded_file)
+                    for ext in (".mp4", ".mkv", ".webm", ".mov", ".m4a", ".mp3", ".opus", ".aac", ".ogg", ".avi", ".wav"):
+                        candidate = base_stem + ext
+                        if os.path.exists(candidate) and os.path.abspath(candidate) not in claimed_files:
+                            downloaded_file = candidate
+                            break
 
-            if not os.path.exists(downloaded_file) and os.path.isdir(output_dir):
-                stream_exts = {".mp4", ".mkv", ".webm", ".mov", ".m4a", ".mp3", ".opus", ".aac", ".ogg", ".avi", ".wav", ".flac"}
-                fresh_candidates = []
-                for entry in os.scandir(output_dir):
-                    if not entry.is_file():
-                        continue
-                    _, ext = os.path.splitext(entry.name)
-                    if ext.lower() not in stream_exts:
-                        continue
-                    abs_candidate = os.path.abspath(entry.path)
+                if allow_dir_scan and not os.path.exists(downloaded_file) and os.path.isdir(output_dir):
+                    stream_exts = {".mp4", ".mkv", ".webm", ".mov", ".m4a", ".mp3", ".opus", ".aac", ".ogg", ".avi", ".wav", ".flac"}
+                    fresh_candidates = []
+                    for entry in os.scandir(output_dir):
+                        if not entry.is_file():
+                            continue
+                        _, ext = os.path.splitext(entry.name)
+                        if ext.lower() not in stream_exts:
+                            continue
+                        abs_candidate = os.path.abspath(entry.path)
+                        if abs_candidate in claimed_files:
+                            continue
+                        try:
+                            stat = entry.stat()
+                        except OSError:
+                            continue
+                        prev = preexisting_stream_files.get(abs_candidate)
+                        if prev and (stat.st_size, stat.st_mtime_ns) == prev:
+                            continue
+                        fresh_candidates.append((stat.st_mtime_ns, entry.path))
+                    if fresh_candidates:
+                        fresh_candidates.sort(reverse=True)
+                        downloaded_file = fresh_candidates[0][1]
+
+                if not os.path.exists(downloaded_file):
+                    raise FileNotFoundError(f"Downloaded stream file not found at: {downloaded_file}")
+                try:
+                    downloaded_stat = os.stat(downloaded_file)
+                except OSError as exc:
+                    raise FileNotFoundError(f"Downloaded stream file is unavailable: {downloaded_file}") from exc
+                abs_downloaded = os.path.abspath(downloaded_file)
+                previous_stat = preexisting_stream_files.get(abs_downloaded)
+                if previous_stat and (downloaded_stat.st_size, downloaded_stat.st_mtime_ns) == previous_stat:
+                    raise FileNotFoundError(
+                        f"Refusing to reuse a stale downloaded stream: {downloaded_file}"
+                    )
+                claimed_files.add(abs_downloaded)
+
+                effective_catalog = catalog_meta or spotify_meta or apple_meta
+                extracted_title = effective_catalog["title"] if effective_catalog else entry_info.get("title", "Media Track")
+                extracted_artist = effective_catalog["artist"] if effective_catalog else entry_info.get("uploader", "Unknown Artist")
+                extracted_album = effective_catalog["album"] if effective_catalog else ""
+                upload_date = str(entry_info.get("upload_date") or "")
+                extracted_year = (effective_catalog.get("year", "") if effective_catalog else "") or (upload_date[:4] if upload_date else "")
+                description = entry_info.get("description", "") or (effective_catalog.get("description", "") if effective_catalog else "")
+                tags = entry_info.get("tags", []) or []
+                categories = entry_info.get("categories", []) or []
+                webpage_url = entry_info.get("webpage_url") or source
+
+                selected_width = entry_info.get("width")
+                selected_height = entry_info.get("height")
+                selected_format = entry_info.get("format_note") or entry_info.get("format_id") or "provider-selected stream"
+                if selected_width and selected_height and (item_index is None or item_index == 1):
+                    report(
+                        0.75,
+                        f"Selected source stream: {selected_width}×{selected_height} ({selected_format}).",
+                        force=True,
+                    )
+
+                # Thumbnail download and conversion to JPEG
+                thumb_url = (effective_catalog.get("thumbnail") if effective_catalog and effective_catalog.get("thumbnail") else None) or entry_info.get("thumbnail")
+                if not thumb_url:
+                    v_id = str(entry_info.get("id") or "").strip()
+                    if v_id and len(v_id) == 11 and re.match(r'^[a-zA-Z0-9_-]{11}$', v_id):
+                        thumb_url = f"https://i.ytimg.com/vi/{v_id}/hqdefault.jpg"
+                if item_index is None or item_index == 1:
+                    _maybe_emit_thumbnail(thumb_url)
+                thumbnail_local_path = None
+                if save_cover_art and thumb_url:
+                    thumb_name = f"cover_{item_index}.jpg" if item_index is not None else "cover.jpg"
+                    local_thumb_file = os.path.join(output_dir, thumb_name)
+                    thumbnail_local_path = download_and_convert_thumbnail(thumb_url, local_thumb_file)
+
+                return {
+                    "media_path": abs_downloaded,
+                    "title": extracted_title,
+                    "artist": extracted_artist,
+                    "album": extracted_album,
+                    "year": extracted_year,
+                    "description": description,
+                    "tags": tags,
+                    "categories": categories,
+                    "webpage_url": webpage_url,
+                    "thumbnail_url": thumb_url or "",
+                    "thumbnail_path": thumbnail_local_path,
+                    "duration": entry_info.get("duration", 0),
+                    "source_format": selected_format,
+                    "source_format_id": entry_info.get("format_id", ""),
+                    "source_width": selected_width,
+                    "source_height": selected_height,
+                    "source_video_codec": entry_info.get("vcodec", ""),
+                    "source_audio_codec": entry_info.get("acodec", ""),
+                    "source_type": source_type,
+                    "catalog_match": "verified-metadata" if effective_catalog else None,
+                    "requested_catalog_url": source if effective_catalog else None,
+                    "matched_source_title": entry_info.get("title", ""),
+                    "matched_source_artist": entry_info.get("artist") or entry_info.get("uploader", ""),
+                    "is_local": False
+                }
+
+            claimed_files: set[str] = set()
+            if multi_entries and len(multi_entries) > 1:
+                built_items: list[Dict[str, Any]] = []
+                for item_idx, sub_entry in enumerate(multi_entries, start=1):
                     try:
-                        stat = entry.stat()
-                    except OSError:
+                        built_items.append(
+                            _finalize_entry(sub_entry, item_index=item_idx, claimed_files=claimed_files, allow_dir_scan=False)
+                        )
+                    except FileNotFoundError:
                         continue
-                    prev = preexisting_stream_files.get(abs_candidate)
-                    if prev and (stat.st_size, stat.st_mtime_ns) == prev:
-                        continue
-                    fresh_candidates.append((stat.st_mtime_ns, entry.path))
-                if fresh_candidates:
-                    fresh_candidates.sort(reverse=True)
-                    downloaded_file = fresh_candidates[0][1]
+                if len(built_items) > 1:
+                    primary = dict(built_items[0])
+                    primary["multi_items"] = built_items
+                    primary["collection_title"] = (
+                        (parent_info.get("title") if isinstance(parent_info, dict) else None)
+                        or primary["title"]
+                    )
+                    return primary
+                if len(built_items) == 1:
+                    return built_items[0]
 
-            if not os.path.exists(downloaded_file):
-                raise FileNotFoundError(f"Downloaded stream file not found at: {downloaded_file}")
-            try:
-                downloaded_stat = os.stat(downloaded_file)
-            except OSError as exc:
-                raise FileNotFoundError(f"Downloaded stream file is unavailable: {downloaded_file}") from exc
-            previous_stat = preexisting_stream_files.get(os.path.abspath(downloaded_file))
-            if previous_stat and (downloaded_stat.st_size, downloaded_stat.st_mtime_ns) == previous_stat:
-                raise FileNotFoundError(
-                    f"Refusing to reuse a stale downloaded stream: {downloaded_file}"
-                )
-
-            catalog_meta = catalog_meta or spotify_meta or apple_meta
-            extracted_title = catalog_meta["title"] if catalog_meta else info.get("title", "Media Track")
-            extracted_artist = catalog_meta["artist"] if catalog_meta else info.get("uploader", "Unknown Artist")
-            extracted_album = catalog_meta["album"] if catalog_meta else ""
-            upload_date = str(info.get("upload_date") or "")
-            extracted_year = (catalog_meta.get("year", "") if catalog_meta else "") or (upload_date[:4] if upload_date else "")
-            description = info.get("description", "") or (catalog_meta.get("description", "") if catalog_meta else "")
-            tags = info.get("tags", []) or []
-            categories = info.get("categories", []) or []
-            webpage_url = info.get("webpage_url") or source
-
-            selected_width = info.get("width")
-            selected_height = info.get("height")
-            selected_format = info.get("format_note") or info.get("format_id") or "provider-selected stream"
-            if selected_width and selected_height:
-                report(
-                    0.75,
-                    f"Selected source stream: {selected_width}×{selected_height} ({selected_format}).",
-                    force=True,
-                )
-
-            # Thumbnail download and conversion to JPEG
-            thumb_url = (catalog_meta.get("thumbnail") if catalog_meta and catalog_meta.get("thumbnail") else None) or info.get("thumbnail")
-            if not thumb_url:
-                v_id = str(info.get("id") or "").strip()
-                if v_id and len(v_id) == 11 and re.match(r'^[a-zA-Z0-9_-]{11}$', v_id):
-                    thumb_url = f"https://i.ytimg.com/vi/{v_id}/hqdefault.jpg"
-            _maybe_emit_thumbnail(thumb_url)
-            thumbnail_local_path = None
-            if save_cover_art and thumb_url:
-                local_thumb_file = os.path.join(output_dir, "cover.jpg")
-                thumbnail_local_path = download_and_convert_thumbnail(thumb_url, local_thumb_file)
-
-            return {
-                "media_path": os.path.abspath(downloaded_file),
-                "title": extracted_title,
-                "artist": extracted_artist,
-                "album": extracted_album,
-                "year": extracted_year,
-                "description": description,
-                "tags": tags,
-                "categories": categories,
-                "webpage_url": webpage_url,
-                "thumbnail_url": thumb_url or "",
-                "thumbnail_path": thumbnail_local_path,
-                "duration": info.get("duration", 0),
-                "source_format": selected_format,
-                "source_format_id": info.get("format_id", ""),
-                "source_width": selected_width,
-                "source_height": selected_height,
-                "source_video_codec": info.get("vcodec", ""),
-                "source_audio_codec": info.get("acodec", ""),
-                "source_type": source_type,
-                "catalog_match": "verified-metadata" if catalog_meta else None,
-                "requested_catalog_url": source if catalog_meta else None,
-                "matched_source_title": info.get("title", ""),
-                "matched_source_artist": info.get("artist") or info.get("uploader", ""),
-                "is_local": False
-            }
+            return _finalize_entry(info, item_index=None, claimed_files=claimed_files, allow_dir_scan=True)
     except BrowserSessionError:
         if is_tiktok_source:
             report(0.18, "Engaging direct TikTok stream extractor...", force=True)

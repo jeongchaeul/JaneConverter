@@ -173,3 +173,139 @@ def test_fetch_media_stream_tiktok_fallback(tmp_path, monkeypatch):
     assert mock_direct.call_count == 1
 
 
+def test_fetch_media_stream_multi_video_post(tmp_path, monkeypatch):
+    import os
+    import yt_dlp
+    from janeconverter.extractor import fetch_media_stream
+
+    url = "https://x.com/example_user/status/2130498781624033412"
+    entry1 = {
+        "id": "2130498763492143104",
+        "title": "Cosplay Post #1",
+        "uploader": "example_user",
+        "ext": "mp4",
+        "duration": 3.6,
+        "webpage_url": url,
+        "thumbnail": "",
+    }
+    entry2 = {
+        "id": "2130498763471114240",
+        "title": "Cosplay Post #2",
+        "uploader": "example_user",
+        "ext": "mp4",
+        "duration": 2.9,
+        "webpage_url": url,
+        "thumbnail": "",
+    }
+
+    def fake_extract(self, query, download=False, **kwargs):
+        for entry in (entry1, entry2):
+            path = self.prepare_filename(entry)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as f:
+                f.write(f"video-{entry['id']}".encode("utf-8"))
+        return {
+            "_type": "playlist",
+            "id": "2130498781624033412",
+            "title": "Cosplay Post",
+            "entries": [entry1, entry2],
+        }
+
+    monkeypatch.setattr(yt_dlp.YoutubeDL, "extract_info", fake_extract)
+    monkeypatch.setattr("janeconverter.extractor.pace_request", lambda *a, **kw: None)
+
+    result = fetch_media_stream(url, str(tmp_path), audio_only=False, save_cover_art=False)
+
+    assert result["collection_title"] == "Cosplay Post"
+    assert "multi_items" in result
+    assert len(result["multi_items"]) == 2
+    assert result["multi_items"][0]["title"] == "Cosplay Post #1"
+    assert result["multi_items"][1]["title"] == "Cosplay Post #2"
+    assert result["multi_items"][0]["media_path"] != result["multi_items"][1]["media_path"]
+    assert os.path.exists(result["multi_items"][0]["media_path"])
+    assert os.path.exists(result["multi_items"][1]["media_path"])
+
+
+def test_process_conversion_multi_video_post(tmp_path, monkeypatch, capsys):
+    import json
+    import os
+    from janeconverter.cli import process_conversion
+
+    src_dir = tmp_path / "src"
+    out_dir = tmp_path / "out"
+    src_dir.mkdir()
+    out_dir.mkdir()
+    vid1 = src_dir / "v1.mp4"
+    vid2 = src_dir / "v2.mp4"
+    vid1.write_bytes(b"video-one")
+    vid2.write_bytes(b"video-two")
+
+    url = "https://x.com/example_user/status/2130498781624033412"
+
+    monkeypatch.setattr("janeconverter.cli.fetch_twitter_manifest", lambda *a, **kw: {"platform": "twitter", "media_kind": "video"})
+    monkeypatch.setattr(
+        "janeconverter.cli.fetch_media_stream",
+        lambda *a, **kw: {
+            "media_path": str(vid1),
+            "title": "Cosplay Post #1",
+            "collection_title": "Cosplay Post",
+            "artist": "example_user",
+            "source_type": "twitter",
+            "multi_items": [
+                {
+                    "media_path": str(vid1),
+                    "title": "Cosplay Post #1",
+                    "artist": "example_user",
+                    "duration": 3.6,
+                    "webpage_url": url,
+                    "thumbnail_url": "https://pbs.twimg.com/thumb1.jpg",
+                    "thumbnail_path": None,
+                    "source_type": "twitter",
+                },
+                {
+                    "media_path": str(vid2),
+                    "title": "Cosplay Post #2",
+                    "artist": "example_user",
+                    "duration": 2.9,
+                    "webpage_url": url,
+                    "thumbnail_url": "https://pbs.twimg.com/thumb2.jpg",
+                    "thumbnail_path": None,
+                    "source_type": "twitter",
+                },
+            ],
+        },
+    )
+
+    def fake_convert_media(input_path, output_dir, output_filename, target_format, **kwargs):
+        dest = os.path.join(output_dir, f"{output_filename}.{target_format}")
+        with open(input_path, "rb") as src_f, open(dest, "wb") as dst_f:
+            dst_f.write(src_f.read())
+        return dest
+
+    monkeypatch.setattr("janeconverter.cli.convert_media", fake_convert_media)
+
+    exported_dir = process_conversion(
+        source=url,
+        output_dir=str(out_dir),
+        target_format="mp4",
+        use_gpu=False,
+        save_cover_art=False,
+        save_metadata=True,
+    )
+
+    captured = capsys.readouterr().out
+    assert os.path.isdir(exported_dir)
+    exported_files = sorted(f for f in os.listdir(exported_dir) if f.endswith(".mp4"))
+    assert exported_files == ["1. Cosplay Post #1.mp4", "2. Cosplay Post #2.mp4"]
+    assert "[*] Track #1 Manifest: Cosplay Post #1" in captured
+    assert "[*] Track #2 Manifest: Cosplay Post #2" in captured
+    assert "[+] Converted: 1. Cosplay Post #1.mp4" in captured
+    assert "[+] Converted: 2. Cosplay Post #2.mp4" in captured
+    assert f"DONE! Exported: {exported_dir}" in captured
+
+    manifest_path = os.path.join(exported_dir, "metadata", "manifest.json")
+    assert os.path.exists(manifest_path)
+    with open(manifest_path, "r", encoding="utf-8") as mf:
+        manifest = json.load(mf)
+    assert manifest["total_selected"] == 2
+    assert len(manifest["converted_files"]) == 2
