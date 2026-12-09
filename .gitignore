@@ -35,6 +35,7 @@ config.json
 .wrangler/
 temp_verify/
 ytdlp_cache/
+engine_overrides/
 desktop-ui/.npm-cache/
 desktop-ui/.cargo-target/
 .cargo-local/
