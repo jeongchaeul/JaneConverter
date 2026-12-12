@@ -88,6 +88,92 @@ pub fn clear_conversion_timings() -> Result<(), String> {
     Ok(())
 }
 
+fn take_digit_run(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
+    let mut run = String::new();
+    while let Some(next) = chars.peek().copied() {
+        if next.is_ascii_digit() {
+            run.push(next);
+            chars.next();
+        } else {
+            break;
+        }
+    }
+    run
+}
+
+fn compare_digit_runs(left: &str, right: &str) -> std::cmp::Ordering {
+    let left_significant = left.trim_start_matches('0');
+    let right_significant = right.trim_start_matches('0');
+    left_significant
+        .len()
+        .cmp(&right_significant.len())
+        .then_with(|| left_significant.cmp(right_significant))
+}
+
+/// Windows Explorer style ordering: text compares case-insensitively and digit
+/// runs compare by numeric value, so `9. Track` sorts before `10. Track`.
+pub fn natural_cmp(left: &str, right: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+
+    let mut left_chars = left.chars().peekable();
+    let mut right_chars = right.chars().peekable();
+    loop {
+        match (left_chars.peek().copied(), right_chars.peek().copied()) {
+            (None, None) => break,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(left_char), Some(right_char))
+                if left_char.is_ascii_digit() && right_char.is_ascii_digit() =>
+            {
+                let ordering = compare_digit_runs(
+                    &take_digit_run(&mut left_chars),
+                    &take_digit_run(&mut right_chars),
+                );
+                if ordering != Ordering::Equal {
+                    return ordering;
+                }
+            }
+            (Some(left_char), Some(right_char))
+                if left_char.is_ascii_digit() != right_char.is_ascii_digit() =>
+            {
+                // A digit run occupies the '0'..='9' slot of the ASCII range, so
+                // punctuation before '0' sorts first and letters after '9' sort last.
+                let left_slot = if left_char.is_ascii_digit() {
+                    '0'
+                } else {
+                    left_char
+                };
+                let right_slot = if right_char.is_ascii_digit() {
+                    '0'
+                } else {
+                    right_char
+                };
+                let ordering = left_slot
+                    .to_ascii_lowercase()
+                    .cmp(&right_slot.to_ascii_lowercase());
+                if ordering != Ordering::Equal {
+                    return ordering;
+                }
+                left_chars.next();
+                right_chars.next();
+            }
+            (Some(left_char), Some(right_char)) => {
+                let ordering = left_char
+                    .to_ascii_lowercase()
+                    .cmp(&right_char.to_ascii_lowercase());
+                if ordering != Ordering::Equal {
+                    return ordering;
+                }
+                left_chars.next();
+                right_chars.next();
+            }
+        }
+    }
+    left.to_lowercase()
+        .cmp(&right.to_lowercase())
+        .then_with(|| left.cmp(right))
+}
+
 pub fn first_media_file_in_dir(dir: &Path) -> Option<PathBuf> {
     let mut files: Vec<PathBuf> = fs::read_dir(dir)
         .ok()?
@@ -96,17 +182,10 @@ pub fn first_media_file_in_dir(dir: &Path) -> Option<PathBuf> {
         .filter(|path| path.is_file() && library_file_extension(path) && !is_metadata_path(path))
         .collect();
     files.sort_by(|left, right| {
-        left.file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_lowercase()
-            .cmp(
-                &right
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_lowercase(),
-            )
+        natural_cmp(
+            &left.file_name().unwrap_or_default().to_string_lossy(),
+            &right.file_name().unwrap_or_default().to_string_lossy(),
+        )
     });
     files.into_iter().next()
 }
@@ -355,8 +434,9 @@ pub fn scan(path: &str) -> Result<Vec<LibraryEntry>, String> {
         }
     }
     result.sort_by(|left, right| {
-        (!left.is_directory, left.name.to_lowercase())
-            .cmp(&(!right.is_directory, right.name.to_lowercase()))
+        (!left.is_directory)
+            .cmp(&(!right.is_directory))
+            .then_with(|| natural_cmp(&left.name, &right.name))
     });
     Ok(result)
 }
@@ -414,7 +494,7 @@ pub fn recent(path: &str, limit: usize) -> Result<Vec<LibraryEntry>, String> {
         right
             .0
             .cmp(&left.0)
-            .then_with(|| left.1.name.to_lowercase().cmp(&right.1.name.to_lowercase()))
+            .then_with(|| natural_cmp(&left.1.name, &right.1.name))
     });
     Ok(candidates
         .into_iter()
@@ -989,6 +1069,157 @@ mod tests {
         assert!(!media_extension(Path::new("cover.jpg")));
         assert!(library_file_extension(Path::new("photo.jpeg")));
         assert!(library_file_extension(Path::new("photo.webp")));
+    }
+
+    fn naturally_sorted(names: &[&str]) -> Vec<String> {
+        let mut values: Vec<String> = names.iter().map(|name| (*name).to_string()).collect();
+        values.sort_by(|left, right| natural_cmp(left, right));
+        values
+    }
+
+    #[test]
+    fn natural_cmp_orders_numbered_tracks_like_explorer() {
+        assert_eq!(
+            naturally_sorted(&[
+                "16. Finale.mp3",
+                "11. i2i.mp3",
+                "2. Track Two.mp3",
+                "10. Betrayal.mp3",
+                "9. Ninth.mp3",
+                "1. Spring (Love Me).mp3",
+            ]),
+            vec![
+                "1. Spring (Love Me).mp3",
+                "2. Track Two.mp3",
+                "9. Ninth.mp3",
+                "10. Betrayal.mp3",
+                "11. i2i.mp3",
+                "16. Finale.mp3",
+            ]
+        );
+    }
+
+    #[test]
+    fn natural_cmp_keeps_zero_padded_tracks_stable() {
+        use std::cmp::Ordering;
+
+        assert_eq!(natural_cmp("01. Track.mp3", "1. Track.mp3"), Ordering::Less);
+        assert_eq!(
+            natural_cmp("1. Track.mp3", "01. Track.mp3"),
+            Ordering::Greater
+        );
+        assert_eq!(natural_cmp("1. Track.mp3", "2. Track.mp3"), Ordering::Less);
+        assert_eq!(
+            naturally_sorted(&[
+                "02. Track.mp3",
+                "2. Track.mp3",
+                "01. Track.mp3",
+                "1. Track.mp3"
+            ]),
+            vec![
+                "01. Track.mp3",
+                "1. Track.mp3",
+                "02. Track.mp3",
+                "2. Track.mp3",
+            ]
+        );
+    }
+
+    #[test]
+    fn natural_cmp_handles_text_numbers_case_and_punctuation() {
+        use std::cmp::Ordering;
+
+        assert_eq!(natural_cmp("Track 2.mp3", "Track 10.mp3"), Ordering::Less);
+        assert_eq!(
+            natural_cmp("Track 10.mp3", "Track 2.mp3"),
+            Ordering::Greater
+        );
+        assert_eq!(natural_cmp("Track 2.mp3", "Track 2.mp3"), Ordering::Equal);
+
+        // Case-insensitive primary pass, deterministic byte tie-break after it.
+        assert_eq!(
+            natural_cmp("track 10.mp3", "Track 10.mp3"),
+            Ordering::Greater
+        );
+        assert_eq!(natural_cmp("TRACK 10.mp3", "track 10.mp3"), Ordering::Less);
+
+        // Punctuation sits before the numeric slot, letters sit after it.
+        assert_eq!(natural_cmp("#. Intro.mp3", "1. Intro.mp3"), Ordering::Less);
+        assert_eq!(natural_cmp("2. Intro.mp3", "Track 2.mp3"), Ordering::Less);
+
+        // Antisymmetry over every ordered pair of a mixed sample.
+        let sample = [
+            "1. Spring.mp3",
+            "01. Spring.mp3",
+            "Track 2.mp3",
+            "Track 10.mp3",
+            "#. Intro.mp3",
+        ];
+        for left in sample {
+            for right in sample {
+                let forward = natural_cmp(left, right);
+                let backward = natural_cmp(right, left);
+                assert_eq!(forward, backward.reverse(), "{left} vs {right}");
+            }
+        }
+    }
+
+    #[test]
+    fn natural_cmp_compares_huge_numbers_without_overflow() {
+        use std::cmp::Ordering;
+
+        assert_eq!(
+            natural_cmp(
+                "99999999999999999999999. Track.mp3",
+                "100000000000000000000000. Track.mp3"
+            ),
+            Ordering::Less
+        );
+        assert_eq!(
+            natural_cmp(
+                "100000000000000000000000. Track.mp3",
+                "99999999999999999999999. Track.mp3"
+            ),
+            Ordering::Greater
+        );
+        assert_eq!(
+            natural_cmp("0000000000000000000000099. Track.mp3", "99. Track.mp3"),
+            Ordering::Less
+        );
+    }
+
+    #[test]
+    fn scan_sorts_directories_first_then_natural_track_order() {
+        let root = std::env::temp_dir().join(format!(
+            "janec-natural-scan-{}-{}",
+            crate::paths::now_stamp(),
+            std::process::id()
+        ));
+        fs::create_dir_all(root.join("metadata")).expect("create metadata folder");
+        for name in [
+            "10. Betrayal.mp3",
+            "2. Track Two.mp3",
+            "11. i2i.mp3",
+            "1. Spring (Love Me).mp3",
+        ] {
+            fs::write(root.join(name), b"media").expect("write numbered track");
+        }
+
+        let entries = scan(root.to_str().expect("natural scan root")).expect("scan natural folder");
+        let names: Vec<String> = entries.iter().map(|entry| entry.name.clone()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "metadata".to_string(),
+                "1. Spring (Love Me).mp3".to_string(),
+                "2. Track Two.mp3".to_string(),
+                "10. Betrayal.mp3".to_string(),
+                "11. i2i.mp3".to_string(),
+            ]
+        );
+        assert!(entries[0].is_directory);
+
+        fs::remove_dir_all(root).expect("clean natural scan test folder");
     }
 
     #[test]
