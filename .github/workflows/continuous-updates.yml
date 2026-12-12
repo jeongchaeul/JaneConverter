@@ -27,11 +27,12 @@ jobs:
       matrix_os: '["windows-latest","ubuntu-latest"]'
 
   prepare:
-    # `validate` runs the reusable ci.yml matrix without macOS, so a starved
-    # macOS runner cannot reach this gate at all. Every OS that does run is a
-    # real requirement: a genuine test failure must still block the feed.
-    if: ${{ always() && github.ref == 'refs/heads/main' && needs.validate.result == 'success' }}
-    needs: validate
+    # Packaging deliberately starts as soon as the push lands instead of waiting
+    # for the whole test matrix: the frozen engine, icon checks and bundling are
+    # the long pole, and they do not depend on test outcomes to be produced. A
+    # red matrix still cannot ship, because `publish` requires
+    # `needs.validate.result == 'success'` before it touches the feed.
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-22.04
     outputs:
       version: ${{ steps.build-info.outputs.version }}
@@ -142,7 +143,9 @@ jobs:
             -BuildCommit $env:JANECONVERTER_BUILD_COMMIT `
             -FFmpegPath "${{ steps.ffmpeg.outputs.ffmpeg }}" `
             -FFprobePath "${{ steps.ffmpeg.outputs.ffprobe }}" `
-            -NodePath (Get-Command node.exe).Source
+            -NodePath (Get-Command node.exe).Source `
+            -CargoProfile continuous `
+            -NsisCompression bzip2
       - uses: actions/upload-artifact@v4
         with:
           name: updater-windows-x64
@@ -240,7 +243,8 @@ jobs:
             --build-commit "$JANECONVERTER_BUILD_COMMIT" \
             --ffmpeg "${{ steps.ffmpeg.outputs.ffmpeg }}" \
             --ffprobe "${{ steps.ffmpeg.outputs.ffprobe }}" \
-            --node "$(command -v node)"
+            --node "$(command -v node)" \
+            --cargo-profile continuous
       - uses: actions/upload-artifact@v4
         with:
           name: updater-linux-x86_64
@@ -349,7 +353,8 @@ jobs:
             --build-commit "$JANECONVERTER_BUILD_COMMIT" \
             --ffmpeg "${{ steps.ffmpeg.outputs.ffmpeg }}" \
             --ffprobe "${{ steps.ffmpeg.outputs.ffprobe }}" \
-            --node "$(command -v node)"
+            --node "$(command -v node)" \
+            --cargo-profile continuous
       - uses: actions/upload-artifact@v4
         with:
           name: updater-macos-${{ matrix.arch }}
@@ -359,11 +364,13 @@ jobs:
             dist/JaneConverter-continuous-macos-${{ matrix.arch }}.app.tar.gz.sig
 
   publish:
-    needs: [prepare, windows-x64, linux-x86_64, macos]
-    # A macOS runner that never gets allocated must not withhold a Windows or
-    # Linux fix. The manifest is built from whatever this run produced, and
-    # absent platforms simply are not offered by the updater.
-    if: ${{ always() && needs.prepare.result == 'success' && (needs.windows-x64.result == 'success' || needs.linux-x86_64.result == 'success' || needs.macos.result == 'success') }}
+    needs: [validate, prepare, windows-x64, linux-x86_64, macos]
+    # Packaging runs in parallel with `validate` now, so this gate is what keeps
+    # a failing test matrix out of the feed: both `validate` and `prepare` must
+    # be green. A macOS runner that never gets allocated must not withhold a
+    # Windows or Linux fix, so any single platform build is enough and absent
+    # platforms are simply not offered by the updater.
+    if: ${{ always() && needs.validate.result == 'success' && needs.prepare.result == 'success' && (needs.windows-x64.result == 'success' || needs.linux-x86_64.result == 'success' || needs.macos.result == 'success') }}
     runs-on: ubuntu-22.04
     permissions:
       contents: write

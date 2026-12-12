@@ -10,7 +10,9 @@ param(
     [switch]$UpdaterOnly,
     [switch]$SkipInstaller,
     [switch]$SkipPortable,
-    [switch]$KeepStaging
+    [switch]$KeepStaging,
+    [string]$CargoProfile = "release",
+    [string]$NsisCompression = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -50,6 +52,37 @@ function Write-Checksum {
 if ($SkipInstaller -and $SkipPortable) {
     throw "At least one of the installer or portable outputs must be enabled."
 }
+
+# The Tauri CLI (2.11.x) exposes no --profile flag and unconditionally passes
+# `--release` to cargo, so `cargo build --release --profile <name>` is rejected
+# by cargo itself. A custom profile can therefore not be selected on the Tauri
+# command line; its build-speed knobs are applied through Cargo's documented
+# CARGO_PROFILE_<NAME>_<KEY> config overrides and the artifacts stay in
+# target/release, which is exactly where Tauri bundles from. `release` (the
+# default, used by tagged releases and local builds) leaves the environment
+# completely untouched.
+$cargoProfileOverrides = @{}
+switch ($CargoProfile) {
+    "release" { }
+    "continuous" {
+        # Mirrors [profile.continuous] in desktop-ui/src-tauri/Cargo.toml.
+        $cargoProfileOverrides = [ordered]@{
+            CARGO_PROFILE_RELEASE_LTO = "false"
+            CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "16"
+        }
+    }
+    default {
+        throw "CargoProfile must be 'release' or 'continuous', not '$CargoProfile'."
+    }
+}
+$validNsisCompression = @("zlib", "bzip2", "lzma", "none")
+if ($NsisCompression -and $validNsisCompression -notcontains $NsisCompression) {
+    throw "NsisCompression must be one of $($validNsisCompression -join ', '), not '$NsisCompression'."
+}
+foreach ($name in $cargoProfileOverrides.Keys) {
+    Set-Item -Path "Env:$name" -Value $cargoProfileOverrides[$name]
+}
+
 if (-not [Environment]::Is64BitOperatingSystem -or -not [Environment]::Is64BitProcess -or $env:PROCESSOR_ARCHITECTURE -ne "AMD64") {
     throw "The consumer release build supports Windows x64 only."
 }
@@ -110,8 +143,12 @@ foreach ($artifact in @($installerOutput, "$installerOutput.sha256", $portableOu
     if (Test-Path -LiteralPath $artifact) { Remove-Item -LiteralPath $artifact -Force }
 }
 trap {
-    if (-not $KeepStaging -and (Test-Path -LiteralPath $buildRoot)) {
-        Remove-Item -LiteralPath $buildRoot -Recurse -Force -ErrorAction SilentlyContinue
+    # A trap covers the whole script scope, so it can also run for arguments
+    # rejected before the staging paths exist. Reading an unset variable under
+    # StrictMode would replace the real error message with a confusing one.
+    $staging = Get-Variable -Name buildRoot -ValueOnly -ErrorAction SilentlyContinue
+    if (-not $KeepStaging -and $staging -and (Test-Path -LiteralPath $staging)) {
+        Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue
     }
     break
 }
@@ -230,17 +267,25 @@ if ($enableUpdater) {
         }
     }) -Force
 }
+$nsisConfig = [ordered]@{
+    installMode = "currentUser"
+    installerIcon = (Join-Path $repoRoot "assets\icon.ico")
+    startMenuFolder = "JaneConverter"
+}
+# LZMA (the Tauri default) gives the smallest installer but is the slowest to
+# produce. The continuous feed is rebuilt per commit, so it opts into a faster
+# algorithm; tagged releases pass nothing and keep the LZMA default.
+if ($NsisCompression) { $nsisConfig.compression = $NsisCompression }
 $baseConfig.bundle | Add-Member -MemberType NoteProperty -Name windows -Value ([ordered]@{
-    nsis = [ordered]@{
-        installMode = "currentUser"
-        installerIcon = (Join-Path $repoRoot "assets\icon.ico")
-        startMenuFolder = "JaneConverter"
-    }
+    nsis = $nsisConfig
 }) -Force
 $tauriConfig = Join-Path $buildRoot "tauri.release.json"
 $baseConfig | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $tauriConfig -Encoding utf8
 
 Write-Host "Building the production Tauri UI..." -ForegroundColor Cyan
+# Tauri always bundles from the `release` profile directory: the continuous
+# profile is applied as CARGO_PROFILE_RELEASE_* overrides, not as a separate
+# cargo profile directory, so these paths stay correct for both profiles.
 $staleBundleDir = Join-Path $tauriTarget "release\bundle"
 if (Test-Path -LiteralPath $staleBundleDir) { Remove-Item -LiteralPath $staleBundleDir -Recurse -Force }
 $previousCargoTarget = $env:CARGO_TARGET_DIR

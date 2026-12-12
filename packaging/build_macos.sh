@@ -12,6 +12,7 @@ ENABLE_UPDATER=0
 UPDATER_ONLY=0
 UPDATER_VERSION=""
 BUILD_COMMIT="${JANECONVERTER_BUILD_COMMIT:-}"
+CARGO_PROFILE="${CARGO_PROFILE:-release}"
 signing_private_key="${TAURI_SIGNING_PRIVATE_KEY:-}"
 signing_private_key_password="${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}"
 BUILD_ROOT=""
@@ -27,6 +28,7 @@ Usage: packaging/build_macos.sh [options]
   --updater-only      build only a signed continuous updater package
   --updater-version VERSION   semver build version used by the continuous feed
   --build-commit SHA  full source commit embedded in the application
+  --cargo-profile NAME  cargo profile for the build: release|continuous (default: release)
   --keep-staging      retain the intermediate payload
 EOF
 }
@@ -41,11 +43,31 @@ while (($#)); do
     --updater-only) UPDATER_ONLY=1; ENABLE_UPDATER=1; shift ;;
     --updater-version) UPDATER_VERSION="${2:?missing value for --updater-version}"; shift 2 ;;
     --build-commit) BUILD_COMMIT="${2:?missing value for --build-commit}"; shift 2 ;;
+    --cargo-profile) CARGO_PROFILE="${2:?missing value for --cargo-profile}"; shift 2 ;;
     --keep-staging) KEEP_STAGING=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
+
+# The Tauri CLI (2.11.x) has no --profile flag and always passes `--release`
+# to cargo, which cargo refuses to combine with `--profile <name>`. The
+# continuous profile is therefore applied as Cargo's documented
+# CARGO_PROFILE_<NAME>_<KEY> config overrides, so the artifacts stay in
+# target/release/bundle where Tauri looks for them. `release` (the default)
+# leaves the environment untouched.
+case "$CARGO_PROFILE" in
+  release) ;;
+  continuous)
+    # Mirrors [profile.continuous] in desktop-ui/src-tauri/Cargo.toml.
+    export CARGO_PROFILE_RELEASE_LTO=false
+    export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+    ;;
+  *)
+    echo "Unsupported cargo profile: $CARGO_PROFILE (expected release or continuous)." >&2
+    exit 1
+    ;;
+esac
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
   echo "macOS release packages must be built natively on Darwin." >&2

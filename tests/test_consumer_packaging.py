@@ -476,3 +476,98 @@ def test_version_tool_check_mode_reports_aligned_metadata():
 
     assert result.returncode == 0, result.stdout + result.stderr
     assert f"synchronized at {__version__}" in result.stdout
+
+
+def test_continuous_cargo_profile_is_faster_than_release():
+    """Continuous updater packages trade LTO for wall time; releases do not."""
+    cargo = read("desktop-ui/src-tauri/Cargo.toml")
+
+    # The release profile that tagged releases use must stay exactly as it was.
+    release_profile = cargo.split("[profile.release]", 1)[1].split("[profile.continuous]", 1)[0]
+    assert 'lto = "thin"' in release_profile
+    assert "codegen-units = 1" in release_profile
+    assert "strip = true" in release_profile
+    assert 'panic = "abort"' in release_profile
+
+    continuous_profile = cargo.split("[profile.continuous]", 1)[1]
+    assert 'inherits = "release"' in continuous_profile
+    assert "lto = false" in continuous_profile
+    assert "codegen-units = 16" in continuous_profile
+
+
+def test_packaging_scripts_accept_a_cargo_profile_without_changing_the_default():
+    """Every new knob must default to the release behaviour tagged builds rely on."""
+    windows = read("packaging/build_consumer.ps1")
+    linux = read("packaging/build_linux.sh")
+    macos = read("packaging/build_macos.sh")
+
+    assert '[string]$CargoProfile = "release"' in windows
+    assert '[string]$NsisCompression = ""' in windows
+    # Only the algorithms Tauri's NSIS schema actually accepts.
+    assert '$validNsisCompression = @("zlib", "bzip2", "lzma", "none")' in windows
+    assert "$nsisConfig.compression = $NsisCompression" in windows
+
+    for script in (linux, macos):
+        assert 'CARGO_PROFILE="${CARGO_PROFILE:-release}"' in script
+        assert "--cargo-profile) CARGO_PROFILE=" in script
+        # The Tauri CLI has no --profile flag, so the profile is applied through
+        # Cargo's own CARGO_PROFILE_<NAME>_<KEY> overrides.
+        assert "CARGO_PROFILE_RELEASE_LTO=false" in script
+        assert "CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16" in script
+        assert "target/release/bundle" in script
+
+    # The override values must agree with the profile declared in Cargo.toml,
+    # otherwise the two definitions would silently drift apart.
+    cargo = read("desktop-ui/src-tauri/Cargo.toml")
+    continuous = cargo.split("[profile.continuous]", 1)[1]
+    assert "lto = false" in continuous
+    assert "codegen-units = 16" in continuous
+
+    release_workflow = read(".github/workflows/release.yml")
+    for flag in ("-CargoProfile", "-NsisCompression", "--cargo-profile", "CARGO_PROFILE"):
+        assert flag not in release_workflow
+
+
+def test_continuous_workflow_builds_early_but_still_gates_on_validation():
+    workflow = read(".github/workflows/continuous-updates.yml")
+
+    prepare = workflow.split("\n  prepare:", 1)[1].split("\n  windows-x64:", 1)[0]
+    # Packaging starts on push instead of after the whole test matrix.
+    assert "\n    needs:" not in prepare
+    assert "github.ref == 'refs/heads/main'" in prepare
+
+    for job in ("windows-x64:", "linux-x86_64:", "macos:"):
+        body = workflow.split(f"\n  {job}", 1)[1]
+        assert "needs: prepare" in body.split("runs-on:", 1)[0]
+
+    publish = workflow.split("\n  publish:", 1)[1]
+    assert "needs: [validate, prepare, windows-x64, linux-x86_64, macos]" in publish
+    assert "needs.validate.result == 'success'" in publish
+    assert "needs.prepare.result == 'success'" in publish
+    assert "needs.windows-x64.result == 'success' || needs.linux-x86_64.result == 'success' || needs.macos.result == 'success'" in publish
+    assert "--allow-missing-platforms" in workflow
+
+    # The speedups apply to the continuous feed only.
+    assert "-CargoProfile continuous" in workflow
+    assert "-NsisCompression bzip2" in workflow
+    assert workflow.count("--cargo-profile continuous") == 2
+
+
+def test_release_workflow_keeps_the_release_profile_and_lzma_compression():
+    release = read(".github/workflows/release.yml")
+
+    assert "build_consumer.ps1" in release
+    assert "build_linux.sh" in release
+    assert "build_macos.sh" in release
+    for continuous_only in (
+        "CargoProfile",
+        "NsisCompression",
+        "cargo-profile",
+        "continuous",
+        "bzip2",
+        "CARGO_PROFILE_RELEASE_LTO",
+    ):
+        assert continuous_only not in release
+    # LZMA stays the NSIS default, so the release script must not override it.
+    assert "compression" not in release
+
