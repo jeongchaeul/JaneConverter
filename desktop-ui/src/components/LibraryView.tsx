@@ -31,6 +31,7 @@ import { detectCategoryFromPath, formatBytes, formatElapsedMs } from "../options
 import { baseName, isInside, joinPath, parentPath, pathKey } from "../utils/paths";
 
 const HISTORY_PAGE_SIZE = 20;
+const RECENT_PAGE_SIZE = 20;
 type LibrarySection = "explorer" | "recent" | "history";
 type MediaFilter = "all" | "audio" | "video" | "image" | "metadata";
 type PreviewSetter = (update: (current: Record<string, string>) => Record<string, string>) => void;
@@ -97,6 +98,7 @@ export function LibraryView({
   const [recentPreviews, setRecentPreviews] = useState<Record<string, string>>({});
   const [section, setSection] = useState<LibrarySection>("explorer");
   const [historyPage, setHistoryPage] = useState(1);
+  const [recentPage, setRecentPage] = useState(1);
   const [historySizes, setHistorySizes] = useState<Record<string, number>>({});
   const [mediaFilter, setMediaFilter] = useState<MediaFilter>("all");
   const [loading, setLoading] = useState(false);
@@ -112,6 +114,7 @@ export function LibraryView({
 
   const [copiedSourceId, setCopiedSourceId] = useState<string | null>(null);
   const [lastClickedId, setLastClickedId] = useState<string | null>(null);
+  const requestedRecentPreviews = useRef<Set<string>>(new Set());
 
   function copySourcePath(id: string, source: string) {
     void navigator.clipboard.writeText(source);
@@ -208,11 +211,11 @@ export function LibraryView({
     const token = ++recentRefreshSequence.current;
     setRecentLoading(true);
     try {
-      const scanned = await bridge.recentConversions(libraryRoot, 100);
+      const scanned = await bridge.recentConversions(libraryRoot, 5000);
       if (token !== recentRefreshSequence.current) return;
       setRecentEntries(scanned);
       setRecentPreviews({});
-      void loadPreviews(scanned, libraryRoot, () => token === recentRefreshSequence.current, setRecentPreviews);
+      requestedRecentPreviews.current = new Set();
     } catch (error) {
       onStatus(error instanceof Error ? error.message : String(error));
     } finally {
@@ -223,6 +226,7 @@ export function LibraryView({
   useEffect(() => {
     setRoot(settings.outputDir);
     setCurrentPath(settings.outputDir);
+    setRecentPage(1);
     void refresh(settings.outputDir, settings.outputDir);
     void refreshRecent(settings.outputDir);
   }, [settings.outputDir]);
@@ -372,6 +376,22 @@ export function LibraryView({
     [history, safeHistoryPage]
   );
 
+  const totalRecentPages = Math.max(1, Math.ceil(recentEntries.length / RECENT_PAGE_SIZE));
+  const safeRecentPage = Math.min(Math.max(1, recentPage), totalRecentPages);
+  const pagedRecentEntries = useMemo(
+    () => recentEntries.slice((safeRecentPage - 1) * RECENT_PAGE_SIZE, safeRecentPage * RECENT_PAGE_SIZE),
+    [recentEntries, safeRecentPage]
+  );
+
+  useEffect(() => {
+    if (section !== "recent") return;
+    const pending = pagedRecentEntries.filter((entry) => !requestedRecentPreviews.current.has(entry.path));
+    if (!pending.length) return;
+    for (const entry of pending) requestedRecentPreviews.current.add(entry.path);
+    const token = recentRefreshSequence.current;
+    void loadPreviews(pending, root, () => token === recentRefreshSequence.current, setRecentPreviews);
+  }, [section, pagedRecentEntries, root]);
+
   const requestedHistoryIdsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
@@ -391,7 +411,7 @@ export function LibraryView({
   const confirmation = pendingActionCopy();
   const atRoot = pathKey(currentPath) === pathKey(root);
   const visibleEntries = section === "recent"
-    ? recentEntries
+    ? pagedRecentEntries
     : entries.filter((entry) => matchesMediaFilter(entry, mediaFilter));
   const visiblePreviews = section === "recent" ? recentPreviews : previews;
   const activeLoading = section === "recent" ? recentLoading : loading;
@@ -880,6 +900,38 @@ export function LibraryView({
               </motion.div>
             );
           })}
+          {section === "recent" && totalRecentPages > 1 && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/[0.08] bg-white/[0.025] px-4 py-3">
+              <div className="text-xs text-zinc-400">
+                Showing <span className="font-medium text-white">{(safeRecentPage - 1) * RECENT_PAGE_SIZE + 1}</span>–
+                <span className="font-medium text-white">{Math.min(safeRecentPage * RECENT_PAGE_SIZE, recentEntries.length)}</span> of{" "}
+                <span className="font-medium text-white">{recentEntries.length}</span> items
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={safeRecentPage <= 1}
+                  onClick={() => setRecentPage((prev) => Math.max(1, prev - 1))}
+                  className="subtle-button flex items-center gap-1 px-2.5 py-1 text-xs disabled:pointer-events-none disabled:opacity-40"
+                  aria-label="Previous recent page"
+                >
+                  <ChevronLeft className="size-3.5" /> Previous
+                </button>
+                <span className="px-2 text-xs font-mono text-zinc-300">
+                  {safeRecentPage} / {totalRecentPages}
+                </span>
+                <button
+                  type="button"
+                  disabled={safeRecentPage >= totalRecentPages}
+                  onClick={() => setRecentPage((prev) => Math.min(totalRecentPages, prev + 1))}
+                  className="subtle-button flex items-center gap-1 px-2.5 py-1 text-xs disabled:pointer-events-none disabled:opacity-40"
+                  aria-label="Next recent page"
+                >
+                  Next <ChevronRight className="size-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
           {visibleEntries.length > 500 && <div className="text-center text-[11px] text-zinc-700">Showing the first 500 items to keep the library responsive.</div>}
           {!activeLoading && visibleEntries.length > 0 && Object.keys(visiblePreviews).length === 0 && (
             <div className="flex items-center justify-center gap-2 pt-2 text-[11px] text-zinc-700">

@@ -442,6 +442,7 @@ pub fn scan(path: &str) -> Result<Vec<LibraryEntry>, String> {
 }
 
 const MAX_RECENT_DEPTH: usize = 32;
+const MAX_RECENT_LIMIT: usize = 5_000;
 
 fn collect_recent(
     path: &Path,
@@ -496,9 +497,14 @@ pub fn recent(path: &str, limit: usize) -> Result<Vec<LibraryEntry>, String> {
             .cmp(&left.0)
             .then_with(|| natural_cmp(&left.1.name, &right.1.name))
     });
+    let take = if limit == 0 {
+        MAX_RECENT_LIMIT
+    } else {
+        limit.clamp(1, MAX_RECENT_LIMIT)
+    };
     Ok(candidates
         .into_iter()
-        .take(limit.clamp(1, 200))
+        .take(take)
         .map(|(_, entry)| entry)
         .collect())
 }
@@ -1285,6 +1291,30 @@ mod tests {
         assert!(entries.iter().any(|entry| entry.name == "second.mp3"));
         assert!(entries.iter().any(|entry| entry.name == "cover.jpg"));
         fs::remove_dir_all(root).expect("clean recent test folders");
+    }
+
+    #[test]
+    fn recent_returns_more_than_two_hundred_items_when_requested() {
+        let root = std::env::temp_dir().join(format!(
+            "janec-recent-many-{}-{}",
+            crate::paths::now_stamp(),
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).expect("create bulk recent folder");
+        for index in 0..205 {
+            let name = format!("track_{index:03}.mp3");
+            fs::write(root.join(name), b"media").expect("write bulk recent media");
+        }
+
+        let limited =
+            recent(root.to_str().expect("bulk recent path"), 500).expect("scan bulk recent media");
+        assert_eq!(limited.len(), 205);
+
+        let unlimited = recent(root.to_str().expect("bulk recent path"), 0)
+            .expect("scan bulk recent media with the default limit");
+        assert_eq!(unlimited.len(), 205);
+
+        fs::remove_dir_all(root).expect("clean bulk recent folder");
     }
 
     #[test]

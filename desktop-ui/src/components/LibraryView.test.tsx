@@ -223,9 +223,91 @@ describe("Converted library", () => {
       await Promise.resolve();
     });
 
-    expect(fakeBridge.recentConversions).toHaveBeenCalledWith(settings.outputDir, 100);
+    expect(fakeBridge.recentConversions).toHaveBeenCalledWith(settings.outputDir, 5000);
     expect(container.textContent).toContain("recent.mp4");
     expect(container.textContent).toContain("D:\\JaneConverter\\converted\\Videos\\Facebook");
+
+    await act(async () => { root.unmount(); });
+    container.remove();
+  });
+
+  it("paginates recent conversions to 20 items per page", async () => {
+    const manyRecent = Array.from({ length: 25 }, (_, i) => {
+      const name = `recent_${String(i + 1).padStart(2, "0")}.mp3`;
+      return {
+        path: `D:\\JaneConverter\\converted\\${name}`,
+        name,
+        isDirectory: false,
+        isPlaylist: false,
+        mediaCount: 1,
+        totalBytes: 1024,
+        extension: "MP3",
+      };
+    });
+    fakeBridge.recentConversions.mockResolvedValue(manyRecent);
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(<LibraryView settings={settings} onSettings={vi.fn()} onStatus={vi.fn()} />);
+    });
+    await act(async () => {
+      Array.from(container.querySelectorAll("button")).find((button) => button.textContent?.trim() === "Recents")?.click();
+      await Promise.resolve();
+    });
+
+    // Page 1: recent_01.mp3 to recent_20.mp3, recent_21.mp3 must stay on page 2.
+    expect(container.textContent).toContain("recent_01.mp3");
+    expect(container.textContent).toContain("recent_20.mp3");
+    expect(container.textContent).not.toContain("recent_21.mp3");
+    expect(container.textContent).toContain("Showing 1–20 of 25 items");
+    expect(container.textContent).toContain("1 / 2");
+
+    const nextBtn = container.querySelector<HTMLButtonElement>('button[aria-label="Next recent page"]');
+    const prevBtn = container.querySelector<HTMLButtonElement>('button[aria-label="Previous recent page"]');
+    expect(nextBtn).not.toBeNull();
+    expect(prevBtn).not.toBeNull();
+    expect(prevBtn?.disabled).toBe(true);
+    expect(nextBtn?.disabled).toBe(false);
+
+    await act(async () => {
+      nextBtn?.click();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    // Page 2: recent_21.mp3 to recent_25.mp3, page 1 items are gone.
+    expect(container.textContent).toContain("recent_21.mp3");
+    expect(container.textContent).toContain("recent_25.mp3");
+    expect(container.textContent).not.toContain("recent_01.mp3");
+    expect(container.textContent).toContain("Showing 21–25 of 25 items");
+    expect(container.textContent).toContain("2 / 2");
+    expect(nextBtn?.disabled).toBe(true);
+    expect(prevBtn?.disabled).toBe(false);
+
+    // Page 2 thumbnails are requested against the active library root.
+    const thumbnailPaths = fakeBridge.getThumbnail.mock.calls.map((call) => call[1] as string);
+    expect(thumbnailPaths).toContain("D:\\JaneConverter\\converted\\recent_21.mp3");
+    expect(thumbnailPaths).toContain("D:\\JaneConverter\\converted\\recent_25.mp3");
+    expect(fakeBridge.getThumbnail).toHaveBeenCalledWith(settings.outputDir, "D:\\JaneConverter\\converted\\recent_21.mp3");
+    expect(thumbnailPaths.filter((path) => path.endsWith("recent_01.mp3"))).toHaveLength(1);
+
+    await act(async () => {
+      prevBtn?.click();
+      await Promise.resolve();
+    });
+
+    // Returning to page 1 restores the first slice without re-fetching its covers.
+    expect(container.textContent).toContain("recent_01.mp3");
+    expect(container.textContent).not.toContain("recent_21.mp3");
+    expect(container.textContent).toContain("Showing 1–20 of 25 items");
+    expect(container.textContent).toContain("1 / 2");
+    const finalThumbnailPaths = fakeBridge.getThumbnail.mock.calls.map((call) => call[1] as string);
+    expect(finalThumbnailPaths.filter((path) => path.endsWith("recent_01.mp3"))).toHaveLength(1);
 
     await act(async () => { root.unmount(); });
     container.remove();
