@@ -36,12 +36,18 @@ from .constants import (
     RW_GEOMETRY,
     RW_GEOMETRY_LIST,
     RW_MATERIAL_LIST,
+    RW_PLATFORM_D3D8,
     RW_PLATFORM_D3D9,
     RW_STRUCT,
     RW_TEX_DICTIONARY,
     RW_TEXTURE_NATIVE,
     RW_VERSION_GTASA,
     rw_version_label,
+)
+from .geometry_layout import (
+    has_surface_properties,
+    unpacked_rw_version,
+    validate_geometry_struct,
 )
 from .inspector import inspect_rw_file
 from .models import RwInspectResult
@@ -101,8 +107,17 @@ def _root_bounds(data: bytes, expected_type: int, label: str) -> tuple[int, list
 # --- DFF deep validation --------------------------------------------------
 
 
-def _validate_geometry(data: bytes, start: int, end: int) -> list[str]:
-    """Check one Geometry chunk's struct size arithmetic and triangle splits."""
+def _validate_geometry(
+    data: bytes, start: int, end: int, rw_version: int = RW_VERSION_GTASA
+) -> list[str]:
+    """Check one Geometry chunk's struct layout, morph target and splits.
+
+    The struct is re-walked in canonical RenderWare field order rather than
+    only measured, so a body written in the wrong order (which can have the
+    right byte count) is still caught: colours, UVs and triangles must sit
+    before the bounding sphere, and every triangle corner must point at a real
+    vertex.
+    """
     problems: list[str] = []
     triangles = 0
     vertices = 0
@@ -111,27 +126,13 @@ def _validate_geometry(data: bytes, start: int, end: int) -> list[str]:
     for chunk_type, data_start, data_end, _library in _iter_children(data, start, end):
         if chunk_type == RW_STRUCT and not struct_seen:
             struct_seen = True
-            if data_end - data_start < 52:
-                problems.append(
-                    "Geometry struct is shorter than its fixed 52 byte header"
-                )
-                continue
-            _flags, triangles, vertices, _morphs = struct.unpack_from(
-                "<IIII", data, data_start
+            info, struct_problems, struct_notes = validate_geometry_struct(
+                data, data_start, data_end, rw_version
             )
-            # 52 fixed bytes plus 4 colour + 8 UV + 12 position + 12 normal
-            # bytes per vertex, and 8 bytes per triangle.
-            expected = 52 + 36 * vertices + 8 * triangles
-            actual = data_end - data_start
-            if actual < expected:
-                problems.append(
-                    f"Geometry struct declares {vertices} vertices and {triangles} "
-                    f"triangles (needs {expected} bytes) but holds {actual}"
-                )
-            elif actual - expected >= 4:
-                problems.append(
-                    f"Geometry struct holds {actual - expected} unexpected trailing bytes"
-                )
+            problems.extend(struct_problems)
+            problems.extend(struct_notes)
+            triangles = info["triangles"]
+            vertices = info["vertices"]
             if vertices > MAX_VERTICES_PER_GEOMETRY:
                 problems.append(
                     f"Geometry has {vertices} vertices, above the "
@@ -160,20 +161,24 @@ def _validate_geometry(data: bytes, start: int, end: int) -> list[str]:
     return problems
 
 
-def _validate_geometry_list(data: bytes, start: int, end: int) -> list[str]:
+def _validate_geometry_list(
+    data: bytes, start: int, end: int, rw_version: int = RW_VERSION_GTASA
+) -> list[str]:
     problems: list[str] = []
     geometry_count = 0
     for chunk_type, data_start, data_end, _library in _iter_children(data, start, end):
         if chunk_type != RW_GEOMETRY:
             continue
         geometry_count += 1
-        problems.extend(_validate_geometry(data, data_start, data_end))
+        problems.extend(_validate_geometry(data, data_start, data_end, rw_version))
     if geometry_count == 0:
         problems.append("GeometryList holds no Geometry chunk")
     return problems
 
 
-def _validate_dff_stream(data: bytes) -> list[str]:
+def _validate_dff_stream(
+    data: bytes, rw_version: int = RW_VERSION_GTASA
+) -> list[str]:
     """Deep structural validation of a Clump stream."""
     if len(data) < 12:
         return ["Clump file is shorter than one chunk header"]
@@ -182,7 +187,9 @@ def _validate_dff_stream(data: bytes) -> list[str]:
     for chunk_type, data_start, data_end, _library in _iter_children(data, 12, end):
         seen.add(chunk_type)
         if chunk_type == RW_GEOMETRY_LIST:
-            problems.extend(_validate_geometry_list(data, data_start, data_end))
+            problems.extend(
+                _validate_geometry_list(data, data_start, data_end, rw_version)
+            )
         elif chunk_type == RW_MATERIAL_LIST:
             problems.append("Clump holds a MaterialList outside a Geometry")
     for required, label in (
@@ -231,7 +238,9 @@ def _validate_native_texture(
             )
         fourcc = data[data_start + 76 : data_start + 80]
         width, height = struct.unpack_from("<HH", data, data_start + 80)
-        _depth, levels = struct.unpack_from("<BB", data, data_start + 84)
+        _depth, levels, _raster_type, flags = struct.unpack_from(
+            "<BBBB", data, data_start + 84
+        )
         if width == 0 or height == 0:
             problems.append(f"{label} declares a {width}x{height} texture")
             continue
@@ -239,6 +248,16 @@ def _validate_native_texture(
             problems.append(
                 f"{label} is {width}x{height}; RenderWare requires power of two"
             )
+        if platform_id == RW_PLATFORM_D3D8:
+            # D3D8 keeps the DXT type index in this byte (0 uncompressed,
+            # 1 DXT1, 5 DXT5); DragonFF and Magic.TXD decode from it, so the
+            # RenderWare flag bitfield (0x08/0x09) yields a black texture.
+            expected_code = {b"DXT1": 1, b"DXT5": 5}.get(fourcc, 0)
+            if flags != expected_code:
+                problems.append(
+                    f"{label} D3D8 compression byte is {flags}, expected "
+                    f"{expected_code} for format {fourcc.decode('ascii', 'replace')}"
+                )
 
         cursor = data_start + 88
         level_total = 0
@@ -474,7 +493,9 @@ def verify_rw_pair(
         deep_problems: list[str] = []
         try:
             with open(dff_path, "rb") as handle:
-                deep_problems.extend(_validate_dff_stream(handle.read()))
+                deep_problems.extend(
+                    _validate_dff_stream(handle.read(), expected_version)
+                )
             with open(txd_path, "rb") as handle:
                 deep_problems.extend(
                     _validate_txd_stream(handle.read(), expected_platform)
@@ -493,6 +514,17 @@ def verify_rw_pair(
             warnings.append(
                 "deep stream validation matched the RenderWareIo chunk layout "
                 "(nesting, alignment, D3D9 header, mip byte totals)"
+            )
+            warnings.append(
+                f"Geometry struct uses the canonical RenderWare "
+                f"{unpacked_rw_version(expected_version):X} layout: "
+                + (
+                    "surface properties, "
+                    if has_surface_properties(expected_version)
+                    else ""
+                )
+                + "colours, UVs, triangles, bounding sphere, morph flags, "
+                "positions, normals"
             )
             preview_verified = binary_ok if binary else True
 

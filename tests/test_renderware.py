@@ -45,7 +45,11 @@ from janeconverter.renderware import (
 from janeconverter.renderware import blender_setup
 from janeconverter.renderware import converter as converter_module
 from janeconverter.renderware.constants import (
+    RW_GEOMETRY,
+    RW_GEOMETRY_LIST,
     RW_PLATFORM_D3D9,
+    RW_STRUCT,
+    RW_TXD_DEVICE_D3D8,
     RW_VERSION_GTA3,
     RW_VERSION_GTASA,
     RW_VERSION_GTAVC,
@@ -278,6 +282,42 @@ def assert_matches_rust_struct(payload: dict, struct_name: str, optional=("prese
 # --- 1. writer / inspector round-trip ------------------------------------
 
 
+def iter_chunks(data: bytes, start: int, end: int):
+    """Walk a RenderWare chunk list, yielding ``(type, data_start, data_end)``."""
+    pos = start
+    limit = min(end, len(data))
+    while pos + 12 <= limit:
+        chunk_type, chunk_size = struct.unpack_from("<II", data, pos)
+        data_start = pos + 12
+        data_end = data_start + chunk_size
+        if data_end > limit:
+            return
+        yield chunk_type, data_start, data_end
+        pos = (data_end + 3) & ~3
+
+
+def first_chunk(data: bytes, chunk_type: int, start: int, end: int):
+    for found_type, data_start, data_end in iter_chunks(data, start, end):
+        if found_type == chunk_type:
+            return data_start, data_end
+    raise AssertionError(f"chunk 0x{chunk_type:02X} not found")
+
+
+def geometry_struct_bounds(data: bytes):
+    """Offsets of the first Geometry Struct payload in a Clump stream."""
+    clump_end = struct.unpack_from("<I", data, 4)[0] + 12
+    geo_start, geo_end = first_chunk(data, RW_GEOMETRY_LIST, 12, clump_end)
+    geometry_start, geometry_end = first_chunk(data, RW_GEOMETRY, geo_start, geo_end)
+    return first_chunk(data, RW_STRUCT, geometry_start, geometry_end)
+
+
+def native_texture_struct_bounds(data: bytes):
+    """Offsets of the first TextureNative Struct payload in a TexDictionary."""
+    root_end = struct.unpack_from("<I", data, 4)[0] + 12
+    native_start, native_end = first_chunk(data, 0x15, 12, root_end)
+    return first_chunk(data, RW_STRUCT, native_start, native_end)
+
+
 def test_dff_roundtrip_is_gtasa_compatible(tmp_path):
     mesh = make_grid_mesh("probe", size=6)
     dff_path = str(tmp_path / "probe.dff")
@@ -305,6 +345,191 @@ def test_dff_roundtrip_is_gtasa_compatible(tmp_path):
     assert info.geometry_count == 1
     assert info.vertex_count == mesh.vertex_count
     assert info.triangle_count == mesh.triangle_count
+
+
+# --- 1b. Geometry struct byte layout -------------------------------------
+
+
+@pytest.mark.parametrize(
+    "version,legacy",
+    [
+        (RW_VERSION_GTASA, False),
+        (RW_VERSION_GTAVC, False),
+        (RW_VERSION_GTA3, True),
+    ],
+)
+def test_geometry_struct_matches_the_canonical_field_order(version, legacy):
+    """Colours, UVs and triangles come first; the morph target follows."""
+    mesh = make_grid_mesh("layout", size=4, texture_name="layout_tex")
+    data = build_dff_bytes(mesh, version)
+    start, end = geometry_struct_bounds(data)
+    vertices = mesh.vertex_count
+    triangles = mesh.triangle_count
+
+    # Exact canonical size: surface properties only exist below RenderWare 3.4.
+    fixed = 52 if legacy else 40
+    assert end - start == fixed + 36 * vertices + 8 * triangles
+
+    flags, tri_count, vert_count, morphs = struct.unpack_from("<IIII", data, start)
+    assert flags & 0x08  # RPGEOMETRYPRELIT
+    assert (tri_count, vert_count, morphs) == (triangles, vertices, 1)
+
+    cursor = start + 16
+    if legacy:
+        assert struct.unpack_from("<fff", data, cursor) == pytest.approx((1.0, 0.0, 1.0))
+        cursor += 12
+
+    # 1. prelit colours: one RGBA quad per vertex, opaque white by default.
+    colours = data[cursor : cursor + 4 * vertices]
+    assert colours == b"\xff" * (4 * vertices)
+    cursor += 4 * vertices
+
+    # 2. UVs: u, 1 - v per vertex.
+    uvs = struct.unpack_from(f"<{2 * vertices}f", data, cursor)
+    assert uvs[0:2] == pytest.approx((0.0, 1.0))
+    assert uvs[-2:] == pytest.approx((1.0, 0.0))
+    cursor += 8 * vertices
+
+    # 3. Triangles: (v1, v0, material, v2) and every index inside the mesh.
+    for index, face in enumerate(mesh.faces):
+        v0, v1, v2, material = face
+        corners = struct.unpack_from("<HHHH", data, cursor + 8 * index)
+        assert corners == (v1, v0, material, v2)
+    cursor += 8 * triangles
+
+    # 4. Morph target 0: bounding sphere, then both presence flags.
+    xs = [vertex[0] for vertex in mesh.vertices]
+    ys = [vertex[1] for vertex in mesh.vertices]
+    zs = [vertex[2] for vertex in mesh.vertices]
+    cx, cy, cz, radius = struct.unpack_from("<ffff", data, cursor)
+    assert (cx, cy, cz) == pytest.approx(
+        ((min(xs) + max(xs)) / 2, (min(ys) + max(ys)) / 2, (min(zs) + max(zs)) / 2)
+    )
+    assert radius > 0.0
+    cursor += 16
+    assert struct.unpack_from("<II", data, cursor) == (1, 1)
+    cursor += 8
+
+    # 5. Positions, then normals, element for element.
+    positions = struct.unpack_from(f"<{3 * vertices}f", data, cursor)
+    for index, vertex in enumerate(mesh.vertices):
+        assert positions[3 * index : 3 * index + 3] == pytest.approx(vertex, abs=1e-5)
+    cursor += 12 * vertices
+
+    normals = struct.unpack_from(f"<{3 * vertices}f", data, cursor)
+    for index, normal in enumerate(mesh.normals):
+        assert normals[3 * index : 3 * index + 3] == pytest.approx(normal, abs=1e-5)
+    cursor += 12 * vertices
+
+    assert cursor == end
+
+
+@pytest.mark.parametrize("mode,expected", [("RGB", 0x08), ("RGBA", 0x09)])
+def test_d3d9_txd_writes_the_renderware_compression_flags(tmp_path, mode, expected):
+    image = Image.new("RGB", (64, 64), (30, 90, 200))
+    if mode == "RGBA":
+        alpha = Image.new("L", (64, 64), 255)
+        alpha.paste(40, (0, 0, 64, 32))
+        image = image.convert("RGBA")
+        image.putalpha(alpha)
+    path = str(tmp_path / "d3d9.txd")
+    write_txd_with_budget([("d3d9_tex", image)], path, 1 << 20)
+    with open(path, "rb") as handle:
+        data = handle.read()
+    start, _end = native_texture_struct_bounds(data)
+    assert data[start + 87] == expected
+
+
+@pytest.mark.parametrize("mode,dxt_type", [("RGB", 1), ("RGBA", 5)])
+def test_d3d8_txd_writes_the_dxt_type_byte(tmp_path, mode, dxt_type):
+    """D3D8 stores 1 for DXT1 and 5 for DXT5, not the RW flag bitfield."""
+    image = Image.new("RGB", (64, 64), (30, 90, 200))
+    if mode == "RGBA":
+        alpha = Image.new("L", (64, 64), 255)
+        alpha.paste(40, (0, 0, 64, 32))
+        image = image.convert("RGBA")
+        image.putalpha(alpha)
+    path = str(tmp_path / "d3d8.txd")
+    write_txd_with_budget(
+        [("d3d8_tex", image)],
+        path,
+        1 << 20,
+        rw_version=RW_VERSION_GTA3,
+        platform_id=RW_PLATFORM_D3D8,
+        device_id=RW_TXD_DEVICE_D3D8,
+    )
+    with open(path, "rb") as handle:
+        data = handle.read()
+    start, _end = native_texture_struct_bounds(data)
+    assert struct.unpack_from("<I", data, start)[0] == RW_PLATFORM_D3D8
+    assert data[start + 87] == dxt_type
+
+
+def _reorder_struct_the_broken_way(body: bytes, vertices: int, triangles: int, legacy: bool):
+    """Rebuild a Geometry struct in the order the writer used before the fix."""
+    cursor = 16
+    header = body[:16]
+    surface = b""
+    if legacy:
+        surface = body[cursor : cursor + 12]
+        cursor += 12
+    colours = body[cursor : cursor + 4 * vertices]
+    cursor += 4 * vertices
+    uvs = body[cursor : cursor + 8 * vertices]
+    cursor += 8 * vertices
+    corners = body[cursor : cursor + 8 * triangles]
+    cursor += 8 * triangles
+    sphere_and_flags = body[cursor : cursor + 24]
+    cursor += 24
+    positions = body[cursor : cursor + 12 * vertices]
+    cursor += 12 * vertices
+    normals = body[cursor : cursor + 12 * vertices]
+    # sphere + flags moved ahead of the vertex data, triangles moved last.
+    return header + surface + sphere_and_flags + colours + uvs + positions + normals + corners
+
+
+@pytest.mark.parametrize("version,legacy", [(RW_VERSION_GTASA, False), (RW_VERSION_GTA3, True)])
+def test_verifier_rejects_the_pre_fix_geometry_order(tmp_path, monkeypatch, version, legacy):
+    mesh = make_grid_mesh("reorder", size=4, texture_name="reorder_tex")
+    dff_path = str(tmp_path / "reorder.dff")
+    txd_path = str(tmp_path / "reorder.txd")
+    budget = 3 * 1024 * 1024
+    write_dff_with_budget(mesh, dff_path, budget, rw_version=version)
+    write_txd_with_budget(
+        [("reorder_tex", Image.new("RGB", (32, 32), (5, 6, 7)))],
+        txd_path,
+        budget,
+        rw_version=version,
+        platform_id=RW_PLATFORM_D3D8,
+        device_id=RW_TXD_DEVICE_D3D8,
+    )
+
+    with open(dff_path, "rb") as handle:
+        data = bytearray(handle.read())
+    start, end = geometry_struct_bounds(data)
+    data[start:end] = _reorder_struct_the_broken_way(
+        bytes(data[start:end]), mesh.vertex_count, mesh.triangle_count, legacy
+    )
+    with open(dff_path, "wb") as handle:
+        handle.write(data)
+
+    info = inspect_rw_file(dff_path)
+    assert info.errors
+
+    monkeypatch.delenv("RENDERWARE_PREVIEW_BIN", raising=False)
+    monkeypatch.setattr(
+        "janeconverter.renderware.verifier._find_preview_binary", lambda: ""
+    )
+    verdict = verify_rw_pair(
+        dff_path,
+        txd_path,
+        budget,
+        run_preview_check=True,
+        rw_version=version,
+        platform_id=RW_PLATFORM_D3D8,
+    )
+    assert verdict["preview_verified"] is False
+    assert any("deep stream validation" in note for note in verdict["warnings"])
 
 
 def test_txd_roundtrip_platform_and_format(tmp_path):

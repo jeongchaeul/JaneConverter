@@ -22,6 +22,7 @@ from .constants import (
     RASTER_8888,
     RASTER_FORMAT_MIPMAP,
     RW_EXTENSION,
+    RW_PLATFORM_D3D8,
     RW_PLATFORM_D3D9,
     RW_RASTER_TYPE_TEXTURE,
     RW_STRUCT,
@@ -34,6 +35,12 @@ from .constants import (
     RW_VERSION_GTASA,
 )
 from .dxt import encode_dxt1_rgba, encode_dxt5_rgba, prepare_texture_mipmaps
+
+# D3D8 stores a DXT type index in the native struct's compression byte, where
+# D3D9 stores the RenderWare flag bitfield. 0 means uncompressed.
+_D3D8_DXT_TYPE_NONE = 0
+_D3D8_DXT_TYPE_DXT1 = 1
+_D3D8_DXT_TYPE_DXT5 = 5
 
 # Extensions stripped from a texture file name before it becomes an RW name.
 _STRIPPABLE_EXTENSIONS = {
@@ -122,14 +129,27 @@ def _build_texture_native(
         # advisory but keep the file looking like a stock export.
         raster_format = RASTER_888 if has_alpha else RASTER_8888
         format_field = d3d_format
-        compression_flags = RW_TEX_FLAG_COMPRESSED | (RW_TEX_FLAG_HAS_ALPHA if has_alpha else 0)
+        if platform_id == RW_PLATFORM_D3D8:
+            # The D3D8 native struct stores the DXT type index in its single
+            # "compression" byte (1 = DXT1, 5 = DXT5), not the RenderWare flag
+            # bitfield: DragonFF and Magic.TXD both read it that way, and the
+            # RW 0x08/0x09 value leaves a D3D8 texture decoding to black.
+            compression_flags = _D3D8_DXT_TYPE_DXT5 if has_alpha else _D3D8_DXT_TYPE_DXT1
+        else:
+            compression_flags = RW_TEX_FLAG_COMPRESSED | (
+                RW_TEX_FLAG_HAS_ALPHA if has_alpha else 0
+            )
     else:
         depth = 32
         for level in levels:
             payloads.append(_rgba_to_bgra(level))
         raster_format = RASTER_8888
         format_field = struct.pack("<I", D3DFMT_A8R8G8B8)
-        compression_flags = RW_TEX_FLAG_HAS_ALPHA if has_alpha else 0
+        if platform_id == RW_PLATFORM_D3D8:
+            # 0 means "not block compressed" in the D3D8 compression byte.
+            compression_flags = _D3D8_DXT_TYPE_NONE
+        else:
+            compression_flags = RW_TEX_FLAG_HAS_ALPHA if has_alpha else 0
 
     if level_count > 1:
         raster_format |= RASTER_FORMAT_MIPMAP

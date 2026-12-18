@@ -35,6 +35,7 @@ from .constants import (
     is_gtasa_version,
     rw_version_label,
 )
+from .geometry_layout import validate_geometry_struct
 from .models import RwInspectResult, RwTextureInfo
 
 _D3D_FORMAT_NAMES = {
@@ -224,7 +225,13 @@ def _parse_material_list(
 
 
 def _parse_geometry(
-    data: bytes, start: int, end: int, findings: _Findings, errors: list[str], warnings: list[str]
+    data: bytes,
+    start: int,
+    end: int,
+    findings: _Findings,
+    errors: list[str],
+    warnings: list[str],
+    rw_version: int = RW_VERSION_GTASA,
 ) -> None:
     for chunk_type, data_start, data_end, _library in _iter_chunks(data, start, end, errors):
         if chunk_type == RW_STRUCT:
@@ -242,12 +249,26 @@ def _parse_geometry(
                     f"geometry has {vertex_count} vertices, above the "
                     f"{MAX_VERTICES_PER_GEOMETRY} vertex RenderWare limit"
                 )
+            # Re-walk the body in canonical field order: a struct written with
+            # the right byte count but the wrong order parses as garbage in
+            # every loader, so measuring alone is not enough.
+            _info, problems, notes = validate_geometry_struct(
+                data, data_start, data_end, rw_version
+            )
+            errors.extend(problems)
+            warnings.extend(notes)
         elif chunk_type == RW_MATERIAL_LIST:
             _parse_material_list(data, data_start, data_end, findings, errors)
 
 
 def _parse_clump(
-    data: bytes, start: int, end: int, findings: _Findings, errors: list[str], warnings: list[str]
+    data: bytes,
+    start: int,
+    end: int,
+    findings: _Findings,
+    errors: list[str],
+    warnings: list[str],
+    rw_version: int = RW_VERSION_GTASA,
 ) -> None:
     for chunk_type, data_start, data_end, _library in _iter_chunks(data, start, end, errors):
         if chunk_type == RW_STRUCT:
@@ -266,7 +287,9 @@ def _parse_clump(
         elif chunk_type == RW_GEOMETRY_LIST:
             for sub_type, sub_start, sub_end, _lib in _iter_chunks(data, data_start, data_end, errors):
                 if sub_type == RW_GEOMETRY:
-                    _parse_geometry(data, sub_start, sub_end, findings, errors, warnings)
+                    _parse_geometry(
+                        data, sub_start, sub_end, findings, errors, warnings, rw_version
+                    )
         elif chunk_type == RW_ATOMIC:
             findings.atomic_count = max(findings.atomic_count, 1)
 
@@ -353,7 +376,7 @@ def inspect_rw_file(path: str) -> RwInspectResult:
 
     try:
         if root_type == RW_CLUMP:
-            _parse_clump(data, 12, declared, findings, errors, warnings)
+            _parse_clump(data, 12, declared, findings, errors, warnings, root_version)
             file_type = "dff"
         elif root_type == RW_TEX_DICTIONARY:
             _parse_txd(data, 12, declared, findings, errors)

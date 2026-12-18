@@ -10,11 +10,21 @@ Clump
   GeometryList
     Geometry
       Struct    (flags, tri count, vert count, morph targets = 1,
-                 surface props, bounding sphere, vertex data, triangles)
+                 [surface props, RW < 3.4 only], prelit colours, UVs,
+                 triangles, bounding sphere, has_vertices/has_normals,
+                 vertex positions, vertex normals)
       MaterialList -> Material (-> Texture), ...
       Extension -> BinMeshPLG (triangle list splits per material)
   Atomic        (frame 1 -> geometry 0, collision test | render)
   Extension     (empty)
+
+The Geometry struct body follows the canonical order every RenderWare loader
+implements (``aap/librw`` geometry.cpp, DragonFF gtaLib/dff.py, RenderWareIo
+Structs/Dff/Geometry.cs): colours, UVs and triangles first, then the morph
+target's bounding sphere, its presence flags, positions and normals. The
+legacy surface property block is only emitted below RenderWare 3.4, so the
+GTA III target (3.3) carries it and Vice City / San Andreas do not.
+:mod:`janeconverter.renderware.geometry_layout` owns that layout.
 
 Triangle corners are written as ``(v1, v0, material, v2)`` because that is the
 fixed order of the RenderWare geometry struct, not the order the mesh stores
@@ -51,6 +61,7 @@ from .constants import (
     RW_TEXTURE_FILTER_FLAGS,
     RW_VERSION_GTASA,
 )
+from .geometry_layout import has_surface_properties
 from .models import MeshData, MeshMaterial
 from .txd_writer import sanitize_rw_name
 
@@ -224,10 +235,11 @@ def _build_geometry(mesh: MeshData, rw_version: int) -> bytes:
 
     body = bytearray()
     body += struct.pack("<IIII", RPGEOMETRY_SA_STATIC, len(triangles), vertex_count, 1)
-    # Surface properties: ambient, specular, diffuse.
-    body += struct.pack("<fff", 1.0, 0.0, 1.0)
-    body += struct.pack("<ffff", cx, cy, cz, radius)
-    body += struct.pack("<II", 1, 1)  # has_vertices, has_normals
+    # Surface properties (ambient, specular, diffuse) only exist below RW 3.4;
+    # writing them for Vice City or San Andreas shifts every later field by 12
+    # bytes and no third party parser can read the vertices any more.
+    if has_surface_properties(rw_version):
+        body += struct.pack("<fff", 1.0, 0.0, 1.0)
     body += _pack_colors(colors)
 
     # RenderWare stores V from the top left, the mesh side is OpenGL style.
@@ -236,6 +248,19 @@ def _build_geometry(mesh: MeshData, rw_version: int) -> bytes:
         flat_uvs.append(u)
         flat_uvs.append(1.0 - v)
     body += _pack_floats(flat_uvs)
+
+    corners: list[int] = []
+    for v0, v1, v2, material_index in triangles:
+        # Fixed RenderWare order: vertex2, vertex1, material, vertex3.
+        corners.append(v1)
+        corners.append(v0)
+        corners.append(material_index)
+        corners.append(v2)
+    body += _pack_u16(corners)
+
+    # Morph target 0: bounding sphere, presence flags, then the vertex data.
+    body += struct.pack("<ffff", cx, cy, cz, radius)
+    body += struct.pack("<II", 1, 1)  # has_vertices, has_normals
 
     flat_positions: list[float] = []
     for x, y, z in positions:
@@ -250,15 +275,6 @@ def _build_geometry(mesh: MeshData, rw_version: int) -> bytes:
         flat_normals.append(ny)
         flat_normals.append(nz)
     body += _pack_floats(flat_normals)
-
-    cornors: list[int] = []
-    for v0, v1, v2, material_index in triangles:
-        # Fixed RenderWare order: vertex2, vertex1, material, vertex3.
-        cornors.append(v1)
-        cornors.append(v0)
-        cornors.append(material_index)
-        cornors.append(v2)
-    body += _pack_u16(cornors)
 
     parts = [
         _chunk(RW_STRUCT, bytes(body), rw_version),
