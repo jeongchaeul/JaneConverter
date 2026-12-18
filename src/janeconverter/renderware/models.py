@@ -203,6 +203,7 @@ class RwConvertResult:
     backend_used: str
     verified: bool
     preview_verified: bool
+    preset: str = "gtasa"
     warnings: list[str] = field(default_factory=list)
     error: str | None = None
 
@@ -224,6 +225,7 @@ class RwConvertResult:
             "backend_used": self.backend_used,
             "verified": self.verified,
             "preview_verified": self.preview_verified,
+            "preset": self.preset,
             "warnings": list(self.warnings),
             "error": self.error,
         }
@@ -247,6 +249,7 @@ class RwConvertResult:
             "backendUsed": self.backend_used,
             "verified": self.verified,
             "previewVerified": self.preview_verified,
+            "preset": self.preset,
             "warnings": list(self.warnings),
             "error": self.error,
         }

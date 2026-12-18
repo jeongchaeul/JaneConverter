@@ -201,6 +201,7 @@ pub fn run() {
             rw_detect_blender,
             rw_inspect,
             rw_convert,
+            rw_setup_addons,
             open_path,
             open_file,
             open_url,

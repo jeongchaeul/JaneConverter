@@ -11,6 +11,7 @@ const bridge = vi.hoisted(() => ({
   rwDetectBlender: vi.fn(),
   rwInspect: vi.fn(),
   rwConvert: vi.fn(),
+  rwSetupAddons: vi.fn(),
   openPath: vi.fn(),
   openFile: vi.fn(),
 }));
@@ -68,7 +69,7 @@ describe("RenderWareConverterView", () => {
     bridge.rwDetectBlender.mockResolvedValue(readyBlender);
   });
 
-  it("renders the 3D dropzone, budget control and RenderWare preset", async () => {
+  it("renders the 3D dropzone, budget control and target preset", async () => {
     const root = createRoot(container);
     await act(async () => {
       root.render(<RenderWareConverterView onStatus={vi.fn()} />);
@@ -79,7 +80,12 @@ describe("RenderWareConverterView", () => {
     expect(container.textContent).toContain("Drag & drop a 3D model");
     expect(container.textContent).toContain("Browse 3D model");
     expect(container.textContent).toContain("Convert to DFF / TXD");
-    expect(container.textContent).toContain("GTA San Andreas · RenderWare 3.6.0.3");
+    expect(container.textContent).toContain("3D / RenderWare Studio");
+    expect(container.textContent).toContain("GTA: San Andreas · RW 3.6.0.3");
+    expect(container.textContent).toContain("Target preset");
+    expect(container.textContent).toContain("GTA: Vice City");
+    expect(container.textContent).toContain("GTA III");
+    expect(container.textContent).toContain("Generic RenderWare 3.6");
 
     const budget = container.querySelector('input[type="number"]') as HTMLInputElement | null;
     expect(budget).not.toBeNull();
@@ -172,6 +178,7 @@ describe("RenderWareConverterView", () => {
       3.2,
       undefined,
       true,
+      "gtasa",
     );
     expect(container.textContent).toContain("RenderWare pair written");
     expect(container.textContent).toContain(".dff model");
@@ -182,6 +189,136 @@ describe("RenderWareConverterView", () => {
     expect(container.textContent).toContain("Polycount");
     expect(container.textContent).toContain("blender-mmd_tools");
     expect(container.textContent).toContain("Structure verified");
+  });
+
+  it("switches the target preset, resets the budget and forwards the preset", async () => {
+    bridge.choose3dModelFile.mockResolvedValue("D:\\Projects\\hero.pmx");
+    bridge.rwConvert.mockResolvedValue({
+      success: true,
+      inputPath: "D:\\Projects\\hero.pmx",
+      dffPath: "D:\\Projects\\converted\\hero.dff",
+      txdPath: "D:\\Projects\\converted\\hero.txd",
+      dffSizeBytes: 1932735,
+      txdSizeBytes: 1048576,
+      maxSizeBytes: 8388608,
+      withinSizeBudget: true,
+      vertexCount: 4661,
+      triangleCount: 3120,
+      textureCount: 4,
+      decimationRatio: 0.65,
+      textureMaxDim: 512,
+      backendUsed: "blender-mmd_tools",
+      preset: "rw36",
+      verified: true,
+      previewVerified: true,
+      warnings: [],
+      error: null,
+    });
+
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(<RenderWareConverterView onStatus={vi.fn()} />);
+    });
+
+    const budgetValue = () =>
+      (container.querySelector('input[type="number"]') as HTMLInputElement | null)?.value;
+    const presetButton = (label: string) =>
+      Array.from(container.querySelectorAll("button")).find((button) =>
+        button.textContent?.includes(label),
+      );
+
+    await act(async () => {
+      presetButton("GTA: Vice City")?.click();
+    });
+    expect(budgetValue()).toBe("3.2");
+    expect(presetButton("GTA: Vice City")?.getAttribute("aria-pressed")).toBe("true");
+    expect(container.textContent).toContain("GTA: Vice City · RW 3.4.0.3");
+    expect(container.textContent).toContain("RenderWare 3.4.0.3 · D3D8");
+
+    // The numeric budget stays editable after a preset switch.
+    const budgetInput = container.querySelector('input[type="number"]') as HTMLInputElement;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(
+        budgetInput,
+        "4.5",
+      );
+      budgetInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(budgetValue()).toBe("4.5");
+
+    await act(async () => {
+      presetButton("Generic RenderWare 3.6")?.click();
+    });
+    expect(budgetValue()).toBe("8");
+    expect(container.textContent).toContain("8.0 MB default");
+    expect(presetButton("Generic RenderWare 3.6")?.getAttribute("aria-pressed")).toBe("true");
+
+    const browseBtn = Array.from(container.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("Browse 3D model"),
+    );
+    await act(async () => {
+      browseBtn?.click();
+    });
+
+    const convertBtn = Array.from(container.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("Convert to DFF / TXD"),
+    );
+    await act(async () => {
+      convertBtn?.click();
+    });
+
+    expect(bridge.rwConvert).toHaveBeenCalledWith(
+      "D:\\Projects\\hero.pmx",
+      undefined,
+      8,
+      undefined,
+      true,
+      "rw36",
+    );
+    expect(container.textContent).toContain("Target: Generic RenderWare 3.6");
+  });
+
+  it("auto-installs missing Blender add-ons and refreshes the add-on chips", async () => {    bridge.rwDetectBlender.mockResolvedValue({
+      available: true,
+      path: "C:\\Program Files\\Blender Foundation\\Blender 4.2\\blender.exe",
+      version: "4.2.3 LTS",
+      mmdTools: false,
+      dragonff: false,
+    });
+    bridge.rwSetupAddons.mockResolvedValue({
+      success: true,
+      installed: ["mmd_tools", "DragonFF"],
+      errors: [],
+      message: "Add-ons installed and enabled",
+      blender: readyBlender,
+    });
+
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(<RenderWareConverterView onStatus={vi.fn()} />);
+    });
+
+    expect(container.textContent).toContain("mmd_tools missing");
+    expect(container.textContent).toContain("DragonFF missing");
+
+    const setupBtn = Array.from(container.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("Auto-setup add-ons"),
+    );
+    expect(setupBtn).toBeDefined();
+
+    await act(async () => {
+      setupBtn?.click();
+    });
+
+    expect(bridge.rwSetupAddons).toHaveBeenCalledWith(undefined);
+    expect(container.textContent).toContain("Add-ons ready");
+    expect(container.textContent).toContain("mmd_tools installed");
+    expect(container.textContent).toContain("DragonFF installed");
+    expect(
+      Array.from(container.querySelectorAll("button")).some((button) =>
+        button.textContent?.includes("Reload add-ons"),
+      ),
+    ).toBe(true);
   });
 
   it("inspects an existing DFF and renders version, compatibility and textures", async () => {

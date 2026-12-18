@@ -445,6 +445,9 @@ pub struct RwConvertResult {
     pub texture_max_dim: u32,
     #[serde(default)]
     pub backend_used: String,
+    /// Target preset that shaped the output (`gtasa`, `gtavc`, `gta3`, `rw36`).
+    #[serde(default)]
+    pub preset: String,
     #[serde(default)]
     pub verified: bool,
     #[serde(default)]
@@ -453,4 +456,20 @@ pub struct RwConvertResult {
     pub warnings: Vec<String>,
     #[serde(default)]
     pub error: Option<String>,
+}
+
+/// Outcome of an automatic Blender add-on install/reload pass for the
+/// RenderWare pipeline (mmd_tools + DragonFF).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RwAddonSetupResult {
+    pub success: bool,
+    #[serde(default)]
+    pub installed: Vec<String>,
+    #[serde(default)]
+    pub errors: Vec<String>,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default)]
+    pub blender: RwBlenderInfo,
 }

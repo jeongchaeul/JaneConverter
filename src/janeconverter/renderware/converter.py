@@ -37,10 +37,10 @@ from ..binaries import detect_blender_info, get_blender_binary, run_subprocess_b
 from ..paths import DEFAULT_CONVERTED_DIR
 from .blender_script import get_blender_script_path
 from .constants import (
-    DEFAULT_MAX_SIZE_MB,
     MAX_TEX_NAME_LEN,
     NATIVE_PARSE_EXTENSIONS,
     SUPPORTED_3D_INPUT_EXTENSIONS,
+    get_rw_preset,
 )
 from .dff_writer import write_dff_with_budget
 from .mesh_parsers import MeshParseError, parse_3d_file_native
@@ -394,16 +394,29 @@ def _default_output_dir(input_path: str) -> str:
 def convert_3d_to_renderware(
     input_path: str,
     output_dir: Optional[str] = None,
-    max_size_mb: float = DEFAULT_MAX_SIZE_MB,
+    max_size_mb: Optional[float] = None,
     blender_path: Optional[str] = None,
     verify_preview: bool = False,
     prefer_blender: bool = True,
+    preset: str = "gtasa",
 ) -> RwConvertResult:
-    """Convert a 3D asset into an installable GTA SA ``.dff`` + ``.txd`` pair.
+    """Convert a 3D asset into an installable ``.dff`` + ``.txd`` pair.
+
+    ``preset`` selects the engine target (``gtasa``, ``gtavc``, ``gta3`` or
+    ``rw36``); it fixes the RenderWare chunk stamp, the native texture platform
+    and device ids, and provides the default size budget when ``max_size_mb``
+    is not given.
 
     Never raises for an asset problem: a bad input, a missing backend, or a
     failed verification returns ``success=False`` with a populated ``error``.
     """
+    target = get_rw_preset(preset)
+    rw_version = int(target["rw_version"])
+    platform_id = int(target["platform_id"])
+    device_id = int(target["device_id"])
+    if max_size_mb is None:
+        max_size_mb = float(target["default_max_size_mb"])
+
     source = os.path.abspath(os.path.expanduser(str(input_path or "")))
     extension = os.path.splitext(source)[1].lower()
     budget_bytes = max(MIN_SIZE_BYTES, int(max(float(max_size_mb), 0.0) * 1024 * 1024))
@@ -430,6 +443,7 @@ def convert_3d_to_renderware(
             backend_used=backend,
             verified=False,
             preview_verified=False,
+            preset=str(target["id"]),
             warnings=warnings,
             error=message,
         )
@@ -490,17 +504,22 @@ def convert_3d_to_renderware(
         warnings.extend(texture_warnings)
 
         dff_size, decimation_ratio, vertex_count, triangle_count, dff_warnings = (
-            write_dff_with_budget(mesh, dff_path, budget_bytes)
+            write_dff_with_budget(mesh, dff_path, budget_bytes, rw_version)
         )
         warnings.extend(dff_warnings)
 
         txd_size, texture_ladder_dim, txd_warnings = write_txd_with_budget(
-            textures, txd_path, budget_bytes
+            textures, txd_path, budget_bytes, rw_version, platform_id, device_id
         )
         warnings.extend(txd_warnings)
 
         verdict = verify_rw_pair(
-            dff_path, txd_path, budget_bytes, run_preview_check=verify_preview
+            dff_path,
+            txd_path,
+            budget_bytes,
+            run_preview_check=verify_preview,
+            rw_version=rw_version,
+            platform_id=platform_id,
         )
         warnings.extend(verdict["warnings"])
 
@@ -534,6 +553,7 @@ def convert_3d_to_renderware(
             backend_used=backend,
             verified=bool(verdict["verified"]),
             preview_verified=bool(verdict["preview_verified"]),
+            preset=str(target["id"]),
             warnings=warnings,
             error=error,
         )

@@ -249,10 +249,19 @@ export interface RwConvertResult {
   decimationRatio: number;
   textureMaxDim: number;
   backendUsed: string;
+  preset?: string;
   verified: boolean;
   previewVerified: boolean;
   warnings: string[];
   error?: string | null;
+}
+
+export interface RwAddonSetupResult {
+  success: boolean;
+  installed: string[];
+  errors: string[];
+  message: string;
+  blender: RwBlenderInfo;
 }
 
 export interface AccessStatus {
@@ -372,7 +381,8 @@ export interface JaneBridge {
   chooseRwFile(): Promise<string | null>;
   rwDetectBlender(customPath?: string): Promise<RwBlenderInfo>;
   rwInspect(path: string): Promise<RwInspectResult>;
-  rwConvert(source: string, outputDir?: string, maxSizeMb?: number, blenderPath?: string, verifyPreview?: boolean): Promise<RwConvertResult>;
+  rwConvert(source: string, outputDir?: string, maxSizeMb?: number, blenderPath?: string, verifyPreview?: boolean, preset?: string): Promise<RwConvertResult>;
+  rwSetupAddons(customPath?: string): Promise<RwAddonSetupResult>;
   exportLogFile(content: string, defaultFilename?: string): Promise<string | null>;
   setTaskbarProgress(progress?: number, status?: "normal" | "paused" | "error" | "none" | "indeterminate"): Promise<void>;
   pathSize(path: string): Promise<number>;
@@ -560,7 +570,14 @@ const demoBridge: JaneBridge = {
       errors: [],
     };
   },
-  async rwConvert(source: string, outputDir?: string, maxSizeMb?: number, _blenderPath?: string, verifyPreview?: boolean) {
+  async rwConvert(
+    source: string,
+    outputDir?: string,
+    maxSizeMb?: number,
+    _blenderPath?: string,
+    verifyPreview?: boolean,
+    preset?: string,
+  ) {
     const stems = source.replace(/^.*[\\/]/, "").replace(/\.[^.]+$/, "") || "preview_model";
     const folder = (outputDir && outputDir.trim()) || "Project-local/converted";
     const budget = Math.round((maxSizeMb && maxSizeMb > 0 ? maxSizeMb : 3.2) * 1024 * 1024);
@@ -579,10 +596,26 @@ const demoBridge: JaneBridge = {
       decimationRatio: 0.65,
       textureMaxDim: 512,
       backendUsed: "blender-mmd_tools",
+      preset: preset || "gtasa",
       verified: true,
       previewVerified: Boolean(verifyPreview),
       warnings: [],
       error: null,
+    };
+  },
+  async rwSetupAddons() {
+    return {
+      success: true,
+      installed: ["mmd_tools", "DragonFF"],
+      errors: [],
+      message: "mmd_tools and DragonFF are installed and enabled.",
+      blender: {
+        available: true,
+        path: "C:\\Program Files\\Blender Foundation\\Blender 4.2\\blender.exe",
+        version: "4.2.3 LTS",
+        mmdTools: true,
+        dragonff: true,
+      },
     };
   },
   async exportLogFile(content: string, defaultFilename = "janeconverter-logs.txt") {
@@ -637,14 +670,24 @@ const tauriBridge: JaneBridge = {
   rwDetectBlender: (customPath?: string) =>
     invoke<RwBlenderInfo>("rw_detect_blender", { customPath: customPath ?? null }),
   rwInspect: (path: string) => invoke<RwInspectResult>("rw_inspect", { path }),
-  rwConvert: (source: string, outputDir?: string, maxSizeMb?: number, blenderPath?: string, verifyPreview?: boolean) =>
+  rwConvert: (
+    source: string,
+    outputDir?: string,
+    maxSizeMb?: number,
+    blenderPath?: string,
+    verifyPreview?: boolean,
+    preset?: string,
+  ) =>
     invoke<RwConvertResult>("rw_convert", {
       source,
       outputDir: outputDir ?? null,
       maxSizeMb: maxSizeMb ?? null,
       blenderPath: blenderPath ?? null,
+      preset: preset ?? null,
       verifyPreview: verifyPreview ?? null,
     }),
+  rwSetupAddons: (customPath?: string) =>
+    invoke<RwAddonSetupResult>("rw_setup_addons", { customPath: customPath ?? null }),
   openPath: (path) => invoke<void>("open_path", { path }),
   openFile: (path) => invoke<void>("open_file", { path }),
   openUrl: (url) => invoke<void>("open_url", { url }),

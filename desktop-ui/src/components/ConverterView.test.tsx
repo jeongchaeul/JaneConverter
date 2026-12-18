@@ -19,6 +19,10 @@ const bridge = vi.hoisted(() => ({
   cancelSocialPostPhotos: vi.fn(),
   loadPlaylist: vi.fn(),
   cancelPlaylist: vi.fn(),
+  flpDetectInstalled: vi.fn().mockResolvedValue([]),
+  flpInspect: vi.fn(),
+  chooseFlpFile: vi.fn(),
+  chooseAlsFile: vi.fn(),
 }));
 
 vi.mock("../bridge", () => ({ bridge }));
@@ -1385,6 +1389,48 @@ it("groupIndexesByPreset groups selected items by their distinct presets", () =>
 
     expect(onNavigateToProgress).not.toHaveBeenCalled();
     expect(view.container.textContent).toContain("Ephemeral Stories & Legal Agreement");
+
+    await act(async () => { view.root.unmount(); });
+    view.container.remove();
+  });
+});
+
+describe("Converter tab bar", () => {
+  it("tucks the archived DAW tools away from the primary surfaces", async () => {
+    const view = renderView();
+    const buttons = () => Array.from(view.container.querySelectorAll("button"));
+
+    const mediaTab = buttons().find((item) => item.textContent?.trim() === "Media & Streams");
+    const renderWareTab = buttons().find((item) => item.textContent?.includes("3D / RenderWare"));
+    const dawTab = buttons().find((item) => item.textContent?.includes("DAW Tools"));
+
+    expect(mediaTab).toBeDefined();
+    expect(renderWareTab).toBeDefined();
+    expect(dawTab).toBeDefined();
+
+    // Media and 3D share the primary group; DAW tools sit apart, muted, on the
+    // opposite side of the bar with an ARCHIVED marker.
+    expect(mediaTab?.parentElement).toBe(renderWareTab?.parentElement);
+    expect(dawTab?.parentElement).not.toBe(mediaTab?.parentElement);
+    expect(dawTab?.className).toContain("ml-auto");
+    expect(dawTab?.textContent).toContain("Archived");
+    expect(dawTab?.getAttribute("aria-pressed")).toBe("false");
+
+    // The old, loud "Studio DAW Tools / Producer Suite" tab is gone.
+    expect(view.container.textContent).not.toContain("Studio DAW Tools");
+    expect(view.container.textContent).not.toContain("Producer Suite");
+
+    const bodyBefore = view.container.textContent ?? "";
+    expect(bodyBefore).toContain("Media & Streams");
+
+    await act(async () => {
+      dawTab?.click();
+      // Let the lazily imported DAW view resolve inside this act pass so its
+      // mount effect does not land after the assertion.
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(dawTab?.getAttribute("aria-pressed")).toBe("true");
 
     await act(async () => { view.root.unmount(); });
     view.container.remove();

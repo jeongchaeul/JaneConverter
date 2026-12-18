@@ -521,11 +521,13 @@ def write_dff_with_budget(
     mesh: MeshData,
     output_path: str,
     max_size_bytes: int,
+    rw_version: int = RW_VERSION_GTASA,
 ) -> tuple[int, float, int, int, list[str]]:
     """Write the largest Clump that fits the vertex cap and the byte budget.
 
-    Returns ``(size_bytes, decimation_ratio, vertex_count, triangle_count,
-    warnings)`` where the ratio is the achieved vertex ratio.
+    ``rw_version`` is the chunk stamp of the target engine (SA 3.6.0.3 by
+    default). Returns ``(size_bytes, decimation_ratio, vertex_count,
+    triangle_count, warnings)`` where the ratio is the achieved vertex ratio.
     """
     if max_size_bytes <= 0:
         raise ValueError("max_size_bytes must be positive")
@@ -545,7 +547,7 @@ def write_dff_with_budget(
             f"{MAX_VERTICES_PER_GEOMETRY} vertex geometry limit"
         )
 
-    data = build_dff_bytes(current)
+    data = build_dff_bytes(current, rw_version)
     attempts = 0
     while len(data) > max_size_bytes and attempts < 12:
         # DFF size tracks the vertex and triangle counts, so scale the budget
@@ -558,7 +560,7 @@ def write_dff_with_budget(
         if len(candidate.vertices) >= len(current.vertices):
             break
         current = candidate
-        data = build_dff_bytes(current)
+        data = build_dff_bytes(current, rw_version)
         attempts += 1
 
     if len(data) > max_size_bytes:

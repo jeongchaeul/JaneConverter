@@ -1,4 +1,4 @@
-use crate::model::{RwBlenderInfo, RwConvertResult, RwInspectResult};
+use crate::model::{RwAddonSetupResult, RwBlenderInfo, RwConvertResult, RwInspectResult};
 use crate::paths::{find_python, packaged_engine, project_root};
 use rfd::FileDialog;
 use std::process::Command;
@@ -9,6 +9,9 @@ const RW_INSPECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Headless Blender start-up, import, decimation and the DFF/TXD write can run
 /// well past the 30 second engine budget, so the conversion gets its own limit.
 const RW_CONVERT_TIMEOUT: Duration = Duration::from_secs(180);
+/// Installing mmd_tools and DragonFF downloads wheels and re-parses them inside
+/// the target Blender, which is slower than a plain detection probe.
+const RW_ADDON_SETUP_TIMEOUT: Duration = Duration::from_secs(180);
 
 const RW_MODEL_EXTENSIONS: &[&str] = &[
     "pmx", "pmd", "fbx", "obj", "glb", "gltf", "dae", "stl", "ply", "blend",
@@ -101,6 +104,7 @@ fn rw_convert_args(
     output_dir: Option<&str>,
     max_size_mb: Option<f64>,
     blender_path: Option<&str>,
+    preset: Option<&str>,
     verify_preview: bool,
 ) -> Vec<String> {
     let mut args = vec![format!("--rw-convert={}", source.trim())];
@@ -117,6 +121,11 @@ fn rw_convert_args(
     if let Some(path) = blender_path {
         if !path.trim().is_empty() {
             args.push(format!("--rw-blender-path={}", path.trim()));
+        }
+    }
+    if let Some(name) = preset {
+        if !name.trim().is_empty() {
+            args.push(format!("--rw-preset={}", name.trim()));
         }
     }
     if verify_preview {
@@ -155,12 +164,34 @@ pub async fn rw_inspect(path: String) -> Result<RwInspectResult, String> {
     .await
 }
 
+/// Installs or reloads the Blender add-ons the RenderWare pipeline needs
+/// (mmd_tools for MMD sources, DragonFF for the DFF/TXD write) inside the
+/// detected or supplied Blender install.
+#[tauri::command]
+pub async fn rw_setup_addons(custom_path: Option<String>) -> Result<RwAddonSetupResult, String> {
+    let mut args = vec!["--rw-setup-addons".to_string()];
+    if let Some(ref path) = custom_path {
+        if !path.trim().is_empty() {
+            args.push(format!("--rw-blender-path={}", path.trim()));
+        }
+    }
+    run_rw_engine_json(
+        args,
+        RW_ADDON_SETUP_TIMEOUT,
+        "Could not set up the Blender add-ons for the RenderWare pipeline",
+        "RenderWare add-on setup",
+        "Could not read RenderWare add-on setup output",
+    )
+    .await
+}
+
 #[tauri::command]
 pub async fn rw_convert(
     source: String,
     output_dir: Option<String>,
     max_size_mb: Option<f64>,
     blender_path: Option<String>,
+    preset: Option<String>,
     verify_preview: Option<bool>,
 ) -> Result<RwConvertResult, String> {
     let args = rw_convert_args(
@@ -168,6 +199,7 @@ pub async fn rw_convert(
         output_dir.as_deref(),
         max_size_mb,
         blender_path.as_deref(),
+        preset.as_deref(),
         verify_preview.unwrap_or(false),
     );
     run_rw_engine_json(
@@ -191,6 +223,7 @@ mod tests {
             Some("   "),
             Some(0.0),
             Some(""),
+            Some("  "),
             false,
         );
         assert_eq!(args, vec!["--rw-convert=D:\\Models\\Hero.pmx"]);
@@ -203,6 +236,7 @@ mod tests {
             Some(" D:\\out "),
             Some(3.2),
             Some(" C:\\Program Files\\Blender\\blender.exe "),
+            Some("gtavc"),
             true,
         );
         assert_eq!(
@@ -212,7 +246,28 @@ mod tests {
                 "--rw-output-dir=D:\\out",
                 "--rw-max-size-mb=3.2",
                 "--rw-blender-path=C:\\Program Files\\Blender\\blender.exe",
+                "--rw-preset=gtavc",
                 "--rw-verify-preview",
+            ]
+        );
+    }
+
+    #[test]
+    fn convert_args_forward_the_generic_renderware_preset() {
+        let args = rw_convert_args(
+            "D:\\Models\\Hero.pmx",
+            None,
+            Some(8.0),
+            None,
+            Some("rw36"),
+            false,
+        );
+        assert_eq!(
+            args,
+            vec![
+                "--rw-convert=D:\\Models\\Hero.pmx",
+                "--rw-max-size-mb=8",
+                "--rw-preset=rw36",
             ]
         );
     }
@@ -244,14 +299,64 @@ mod tests {
     #[test]
     fn convert_result_deserializes_from_python_camel_case() {
         let parsed: RwConvertResult = serde_json::from_str(
-            r#"{"success":true,"inputPath":"hero.pmx","dffPath":"hero.dff","txdPath":"hero.txd","dffSizeBytes":1000,"txdSizeBytes":2000,"maxSizeBytes":3355443,"withinSizeBudget":true,"vertexCount":4661,"triangleCount":3120,"textureCount":4,"decimationRatio":0.65,"textureMaxDim":512,"backendUsed":"blender-mmd_tools","verified":true,"previewVerified":false,"warnings":[],"error":null}"#,
+            r#"{"success":true,"inputPath":"hero.pmx","dffPath":"hero.dff","txdPath":"hero.txd","dffSizeBytes":1000,"txdSizeBytes":2000,"maxSizeBytes":3355443,"withinSizeBudget":true,"vertexCount":4661,"triangleCount":3120,"textureCount":4,"decimationRatio":0.65,"textureMaxDim":512,"backendUsed":"blender-mmd_tools","preset":"gtavc","verified":true,"previewVerified":false,"warnings":[],"error":null}"#,
         )
         .expect("parse convert result");
         assert!(parsed.success);
         assert!(parsed.within_size_budget);
         assert_eq!(parsed.backend_used, "blender-mmd_tools");
+        assert_eq!(parsed.preset, "gtavc");
         assert_eq!(parsed.decimation_ratio, 0.65);
         assert!(parsed.error.is_none());
+    }
+
+    #[test]
+    fn convert_result_without_a_preset_still_parses() {
+        // Older engine builds never emit `preset`, so the field has to default
+        // instead of failing the whole conversion payload.
+        let parsed: RwConvertResult = serde_json::from_str(
+            r#"{"success":true,"inputPath":"hero.pmx","dffPath":"hero.dff","txdPath":"hero.txd"}"#,
+        )
+        .expect("parse convert result without preset");
+        assert!(parsed.preset.is_empty());
+        assert_eq!(parsed.dff_path, "hero.dff");
+    }
+
+    #[test]
+    fn addon_setup_result_deserializes_and_serializes_as_camel_case() {
+        let parsed: RwAddonSetupResult = serde_json::from_str(
+            r#"{"success":true,"installed":["mmd_tools","DragonFF"],"errors":[],"message":"Add-ons installed","blender":{"available":true,"path":"C:\\Blender\\blender.exe","version":"4.2.3 LTS","mmdTools":true,"dragonff":true}}"#,
+        )
+        .expect("parse add-on setup result");
+        assert!(parsed.success);
+        assert_eq!(parsed.installed, vec!["mmd_tools", "DragonFF"]);
+        assert!(parsed.errors.is_empty());
+        assert_eq!(parsed.message, "Add-ons installed");
+        assert!(parsed.blender.available);
+        assert!(parsed.blender.mmd_tools);
+        assert!(parsed.blender.dragonff);
+
+        let payload = serde_json::to_value(&parsed).expect("serialize add-on setup result");
+        assert_eq!(payload["installed"][1], "DragonFF");
+        assert_eq!(payload["blender"]["mmdTools"], true);
+        assert_eq!(payload["blender"]["dragonff"], true);
+    }
+
+    #[test]
+    fn addon_setup_result_defaults_every_optional_field() {
+        let parsed: RwAddonSetupResult =
+            serde_json::from_str(r#"{"success":false}"#).expect("parse minimal add-on result");
+        assert!(!parsed.success);
+        assert!(parsed.installed.is_empty());
+        assert!(parsed.errors.is_empty());
+        assert!(parsed.message.is_empty());
+        assert!(!parsed.blender.available);
+    }
+
+    #[test]
+    fn addon_setup_timeout_leaves_room_for_the_download() {
+        assert!(RW_ADDON_SETUP_TIMEOUT.as_secs() >= 180);
+        assert!(RW_ADDON_SETUP_TIMEOUT >= RW_CONVERT_TIMEOUT);
     }
 
     #[test]

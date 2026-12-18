@@ -40,6 +40,8 @@ from .constants import (
     RW_STRUCT,
     RW_TEX_DICTIONARY,
     RW_TEXTURE_NATIVE,
+    RW_VERSION_GTASA,
+    rw_version_label,
 )
 from .inspector import inspect_rw_file
 from .models import RwInspectResult
@@ -209,7 +211,9 @@ def _level_byte_total(fourcc: bytes, width: int, height: int) -> int | None:
     return None
 
 
-def _validate_native_texture(data: bytes, start: int, end: int, label: str) -> list[str]:
+def _validate_native_texture(
+    data: bytes, start: int, end: int, label: str, platform_id: int = RW_PLATFORM_D3D9
+) -> list[str]:
     problems: list[str] = []
     header_seen = False
     for chunk_type, data_start, data_end, _library in _iter_children(data, start, end):
@@ -221,9 +225,9 @@ def _validate_native_texture(data: bytes, start: int, end: int, label: str) -> l
             continue
 
         platform = struct.unpack_from("<I", data, data_start)[0]
-        if platform != RW_PLATFORM_D3D9:
+        if platform != platform_id:
             problems.append(
-                f"{label} platform id is {platform}, expected {RW_PLATFORM_D3D9} (D3D9)"
+                f"{label} platform id is {platform}, expected {platform_id}"
             )
         fourcc = data[data_start + 76 : data_start + 80]
         width, height = struct.unpack_from("<HH", data, data_start + 80)
@@ -269,7 +273,7 @@ def _validate_native_texture(data: bytes, start: int, end: int, label: str) -> l
     return problems
 
 
-def _validate_txd_stream(data: bytes) -> list[str]:
+def _validate_txd_stream(data: bytes, platform_id: int = RW_PLATFORM_D3D9) -> list[str]:
     """Deep structural validation of a TexDictionary stream."""
     if len(data) < 12:
         return ["TexDictionary file is shorter than one chunk header"]
@@ -286,7 +290,7 @@ def _validate_txd_stream(data: bytes) -> list[str]:
             texture_count += 1
             problems.extend(
                 _validate_native_texture(
-                    data, data_start, data_end, f"texture {texture_count - 1}"
+                    data, data_start, data_end, f"texture {texture_count - 1}", platform_id
                 )
             )
     if declared_count != texture_count:
@@ -351,8 +355,15 @@ def verify_rw_pair(
     txd_path: str,
     max_size_bytes: int,
     run_preview_check: bool = False,
+    rw_version: int | None = None,
+    platform_id: int | None = None,
 ) -> dict:
-    """Verify a converted ``.dff``/``.txd`` pair is installable in GTA SA.
+    """Verify a converted ``.dff``/``.txd`` pair is installable in the target.
+
+    ``rw_version`` is the RenderWare stamp the pair was written for and
+    ``platform_id`` the native texture platform id. Both default to the San
+    Andreas PC D3D9 target, so an unparameterised call keeps the original SA
+    gate.
 
     Returns ``{"verified": bool, "preview_verified": bool, "warnings":
     list[str], "errors": list[str], "dff_info": RwInspectResult,
@@ -361,6 +372,10 @@ def verify_rw_pair(
     """
     warnings: list[str] = []
     errors: list[str] = []
+
+    expected_version = RW_VERSION_GTASA if rw_version is None else int(rw_version)
+    expected_platform = RW_PLATFORM_D3D9 if platform_id is None else int(platform_id)
+    expected_hex = f"0x{expected_version & 0xFFFFFFFF:08X}"
 
     dff_path = str(dff_path)
     txd_path = str(txd_path)
@@ -376,7 +391,13 @@ def verify_rw_pair(
                 errors.append(f"{label}: {problem}")
         if info.size_bytes <= 0:
             errors.append(f"{label} is empty: {path}")
-        if not info.is_gtasa_compatible:
+        if info.rw_version_hex.lower() != expected_hex.lower():
+            errors.append(
+                f"{label} was written with RenderWare {info.rw_version_hex} "
+                f"({info.rw_version_label}), but the target requires {expected_hex} "
+                f"({rw_version_label(expected_version)})"
+            )
+        elif rw_version is None and not info.is_gtasa_compatible:
             errors.append(
                 f"{label} is not GTA SA compatible (version {info.rw_version_hex}, "
                 f"{info.rw_version_label})"
@@ -385,6 +406,11 @@ def verify_rw_pair(
             errors.append(
                 f"{label} is {info.size_bytes} bytes, above the {max_size_bytes} "
                 f"byte budget"
+            )
+        if info.platform_id is not None and info.platform_id != expected_platform:
+            errors.append(
+                f"{label} native texture platform is {info.platform_id}, "
+                f"but the target requires {expected_platform}"
             )
 
     if dff_info.geometry_count and dff_info.vertex_count <= 0:
@@ -418,9 +444,19 @@ def verify_rw_pair(
                 + ", ".join(unused)
             )
 
+    # The inspector flags anything that is not the SA 3.6.0.3 / D3D9 stamp.
+    # That note is noise when the caller deliberately targeted another engine.
+    def _relevant(note: str) -> bool:
+        if note.startswith("RenderWare version ") and rw_version is not None:
+            return False
+        if note.startswith("native texture platform id is") and platform_id is not None:
+            return False
+        return True
+
     for info, label in ((dff_info, "Clump"), (txd_info, "TexDictionary")):
         for note in info.warnings:
-            warnings.append(f"{label}: {note}")
+            if _relevant(note):
+                warnings.append(f"{label}: {note}")
 
     preview_verified = False
     if run_preview_check:
@@ -440,7 +476,9 @@ def verify_rw_pair(
             with open(dff_path, "rb") as handle:
                 deep_problems.extend(_validate_dff_stream(handle.read()))
             with open(txd_path, "rb") as handle:
-                deep_problems.extend(_validate_txd_stream(handle.read()))
+                deep_problems.extend(
+                    _validate_txd_stream(handle.read(), expected_platform)
+                )
         except OSError as exc:
             deep_problems.append(f"deep validation could not read the pair: {exc}")
 

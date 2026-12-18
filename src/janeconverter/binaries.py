@@ -187,6 +187,7 @@ BLENDER_MMD_ADDONS = (
 )
 BLENDER_DFF_ADDONS = (
     "io_scene_dragonff",
+    "dragonff",
     "bl_ext.blender_org.io_scene_dragonff",
     "bl_ext.user_default.io_scene_dragonff",
 )

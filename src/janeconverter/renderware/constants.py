@@ -1,23 +1,33 @@
 """
-RenderWare binary stream constants for GTA San Andreas (PC, D3D9).
+RenderWare binary stream constants for the GTA-era PC engines.
 
-Every value here is taken from the RenderWare 3.6.0.3 stream format that the
-stock San Andreas engine (1.0 US) loads, so a .dff (Clump) or .txd
-(TexDictionary) written with these constants needs no re-export step.
+Every value here comes from the RenderWare 3.x stream format the stock engines
+load, so a .dff (Clump) or .txd (TexDictionary) written with these constants
+needs no re-export step. The default stamp is San Andreas (3.6.0.3, D3D9); the
+:data:`RW_PRESETS` table carries the stamps for GTA III, Vice City and a
+generic RenderWare 3.6 target as well.
 """
 
 from __future__ import annotations
+
+from typing import Optional
 
 # Library version stamp written into every chunk header. This is the packing of
 # RW version 3.6.0.3 (major 3, minor 6, build 0, revision 3) as GTA San Andreas
 # stores it in the high 16 bits of the 32 bit stamp.
 RW_VERSION_GTASA = 0x1803FFFF
+# GTA III (RenderWare 3.3 family) stream stamp.
+RW_VERSION_GTA3 = 0x0C02FFFF
+# GTA: Vice City (RenderWare 3.4 family) stream stamp.
+RW_VERSION_GTAVC = 0x1003FFFF
 
 # RenderWare library id used for chunks that carry no version stamp (string
 # chunks, plugin chunks). Real SA assets leave these as zero.
 RW_LIBRARY_NONE = 0x00000000
 
-# Platform ids used by the native texture struct.
+# Platform ids used by the native texture struct. D3D8 covers GTA III and Vice
+# City, D3D9 covers San Andreas and later.
+RW_PLATFORM_D3D8 = 8
 RW_PLATFORM_D3D9 = 9
 
 # Default cap for a converted model pair, sized to stay well inside the
@@ -93,7 +103,9 @@ RW_TEXTURE_FILTER_FLAGS = (
 )
 # rasterType field of a native texture struct: 4 == rwRASTERTYPETEXTURE.
 RW_RASTER_TYPE_TEXTURE = 4
-# Tex dictionary device id for the PC D3D9 build.
+# Tex dictionary device id for the PC D3D8 build (GTA III / Vice City).
+RW_TXD_DEVICE_D3D8 = 1
+# Tex dictionary device id for the PC D3D9 build (San Andreas).
 RW_TXD_DEVICE_D3D9 = 2
 # D3DFMT_A8R8G8B8, written as a 32 bit fourCC stand-in for uncompressed data.
 D3DFMT_A8R8G8B8 = 21
@@ -122,12 +134,14 @@ SUPPORTED_3D_INPUT_EXTENSIONS = (
 NATIVE_PARSE_EXTENSIONS = (".obj", ".stl", ".pmx", ".pmd")
 
 # --- Version helpers ------------------------------------------------------
+# Stamp to label table. The GTA entries must agree with :data:`RW_PRESETS` so an
+# inspected file reports the same version string the conversion target does.
 RW_VERSION_LABELS = {
     0x0800FFFF: "3.0.0.3",
-    0x0C02FFFF: "3.1.0.2",
-    0x1003FFFF: "3.2.0.3",
-    0x1400FFFF: "3.4.0.3",
-    0x1803FFFF: "3.6.0.3",
+    0x0C02FFFF: "3.3.0.2",  # GTA III  (RW_VERSION_GTA3)
+    0x1003FFFF: "3.4.0.3",  # GTA: Vice City (RW_VERSION_GTAVC)
+    0x1400FFFF: "3.5.0.0",
+    0x1803FFFF: "3.6.0.3",  # GTA: San Andreas (RW_VERSION_GTASA)
     0x1C0200FF: "3.7.0.2",
 }
 
@@ -137,14 +151,74 @@ def rw_version_label(version: int) -> str:
     label = RW_VERSION_LABELS.get(version & 0xFFFFFFFF)
     if label:
         return label
-    # Fall back to decoding the packed nibbles: 0xMMMMmmmR.
-    major = (version >> 16) & 0xF
-    minor = (version >> 12) & 0xF
-    build = (version >> 8) & 0xF
-    revision = version & 0xF
-    return f"{major}.{minor}.{build}.{revision}"
+    # Fall back to decoding the packed stamp. The high 16 bits carry the minor
+    # version (bits 15-10), the build (bits 9-4) and the revision (bits 3-0);
+    # every stamp this package writes belongs to the RenderWare 3.x family.
+    high = (version >> 16) & 0xFFFF
+    minor = (high >> 10) & 0x3F
+    build = (high >> 4) & 0x3F
+    revision = high & 0xF
+    return f"3.{minor}.{build}.{revision}"
 
 
 def is_gtasa_version(version: int) -> bool:
     """True when the stamp is exactly what SA's PC D3D9 build accepts."""
     return (version & 0xFFFFFFFF) == RW_VERSION_GTASA
+
+
+# --- Target presets -------------------------------------------------------
+# One dict per engine target: the chunk stamp, the native texture platform and
+# device ids, and the default per-file byte budget the conversion should aim
+# for. ``get_rw_preset`` hands out copies so a caller can mutate freely.
+DEFAULT_RW_PRESET = "gtasa"
+
+RW_PRESETS: dict[str, dict] = {
+    "gtasa": {
+        "id": "gtasa",
+        "label": "GTA: San Andreas",
+        "rw_version": RW_VERSION_GTASA,
+        "rw_version_label": "3.6.0.3",
+        "platform_id": RW_PLATFORM_D3D9,
+        "device_id": RW_TXD_DEVICE_D3D9,
+        "default_max_size_mb": 3.2,
+    },
+    "gtavc": {
+        "id": "gtavc",
+        "label": "GTA: Vice City",
+        "rw_version": RW_VERSION_GTAVC,
+        "rw_version_label": "3.4.0.3",
+        "platform_id": RW_PLATFORM_D3D8,
+        "device_id": RW_TXD_DEVICE_D3D8,
+        "default_max_size_mb": 3.2,
+    },
+    "gta3": {
+        "id": "gta3",
+        "label": "GTA III",
+        "rw_version": RW_VERSION_GTA3,
+        "rw_version_label": "3.3.0.2",
+        "platform_id": RW_PLATFORM_D3D8,
+        "device_id": RW_TXD_DEVICE_D3D8,
+        "default_max_size_mb": 3.2,
+    },
+    "rw36": {
+        "id": "rw36",
+        "label": "Generic RenderWare 3.6",
+        "rw_version": RW_VERSION_GTASA,
+        "rw_version_label": "3.6.0.3",
+        "platform_id": RW_PLATFORM_D3D9,
+        "device_id": RW_TXD_DEVICE_D3D9,
+        "default_max_size_mb": 8.0,
+    },
+}
+
+
+def get_rw_preset(preset_id: Optional[str] = None) -> dict:
+    """Return a copy of the preset named *preset_id*.
+
+    An unknown or missing id falls back to :data:`DEFAULT_RW_PRESET` so the
+    pipeline always has a usable target, and the returned dict always carries
+    its canonical ``"id"``.
+    """
+    key = preset_id.strip().lower() if isinstance(preset_id, str) else ""
+    preset = RW_PRESETS.get(key) or RW_PRESETS[DEFAULT_RW_PRESET]
+    return dict(preset)

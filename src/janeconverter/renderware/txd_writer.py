@@ -101,6 +101,7 @@ def _build_texture_native(
     compress: bool,
     generate_mipmaps: bool,
     rw_version: int,
+    platform_id: int = RW_PLATFORM_D3D9,
 ) -> bytes:
     width, height, has_alpha, levels = prepare_texture_mipmaps(image, max_dim, generate_mipmaps)
     level_count = len(levels)
@@ -134,7 +135,7 @@ def _build_texture_native(
         raster_format |= RASTER_FORMAT_MIPMAP
 
     body = bytearray()
-    body += struct.pack("<II", RW_PLATFORM_D3D9, RW_TEXTURE_FILTER_FLAGS)
+    body += struct.pack("<II", platform_id, RW_TEXTURE_FILTER_FLAGS)
     body += _fixed_name_field(name)
     body += _fixed_name_field("")
     body += struct.pack("<I", raster_format)
@@ -162,8 +163,14 @@ def build_txd_bytes(
     compress: bool = True,
     generate_mipmaps: bool = True,
     rw_version: int = RW_VERSION_GTASA,
+    platform_id: int = RW_PLATFORM_D3D9,
+    device_id: int = RW_TXD_DEVICE_D3D9,
 ) -> bytes:
-    """Pack ``[(name, image), ...]`` into a complete SA PC TexDictionary."""
+    """Pack ``[(name, image), ...]`` into a complete PC TexDictionary.
+
+    ``rw_version``, ``platform_id`` and ``device_id`` select the target
+    engine; the defaults produce the SA PC D3D9 dictionary.
+    """
     if not textures:
         raise ValueError("a TexDictionary needs at least one texture")
     if max_dim < 1:
@@ -186,12 +193,18 @@ def build_txd_bytes(
         used_names.add(candidate.lower())
         native_chunks.append(
             _build_texture_native(
-                candidate, image, max_dim, compress, generate_mipmaps, rw_version
+                candidate,
+                image,
+                max_dim,
+                compress,
+                generate_mipmaps,
+                rw_version,
+                platform_id,
             )
         )
 
     payload = bytearray()
-    payload += _chunk(RW_STRUCT, struct.pack("<HH", len(native_chunks), RW_TXD_DEVICE_D3D9), rw_version)
+    payload += _chunk(RW_STRUCT, struct.pack("<HH", len(native_chunks), device_id), rw_version)
     for chunk in native_chunks:
         payload += chunk
     payload += _chunk(RW_EXTENSION, b"", rw_version)
@@ -224,12 +237,16 @@ def write_txd_with_budget(
     textures: list[tuple[str, Image.Image]],
     output_path: str,
     max_size_bytes: int,
+    rw_version: int = RW_VERSION_GTASA,
+    platform_id: int = RW_PLATFORM_D3D9,
+    device_id: int = RW_TXD_DEVICE_D3D9,
 ) -> tuple[int, int, list[str]]:
     """Write the largest TexDictionary that fits ``max_size_bytes``.
 
     The texture resolution ladder is walked from 1024 down to 64. The mip chain
     is only dropped while the file is within one and a bit of the budget, since
     removing it saves roughly a quarter; otherwise the ladder shrinks first.
+    ``rw_version``/``platform_id``/``device_id`` select the target engine.
     Returns ``(size_bytes, used_max_dim, warnings)``.
     """
     if max_size_bytes <= 0:
@@ -237,12 +254,23 @@ def write_txd_with_budget(
     if not textures:
         raise ValueError("a TexDictionary needs at least one texture")
 
+    def _build(max_dim: int, generate_mipmaps: bool) -> bytes:
+        return build_txd_bytes(
+            textures,
+            max_dim=max_dim,
+            compress=True,
+            generate_mipmaps=generate_mipmaps,
+            rw_version=rw_version,
+            platform_id=platform_id,
+            device_id=device_id,
+        )
+
     warnings: list[str] = []
     ladder = (1024, 512, 256, 128, 64)
     smallest: tuple[int, int, bool] | None = None
 
     for max_dim in ladder:
-        data = build_txd_bytes(textures, max_dim=max_dim, compress=True, generate_mipmaps=True)
+        data = _build(max_dim, True)
         size = len(data)
         if smallest is None or size < smallest[0]:
             smallest = (size, max_dim, True)
@@ -257,7 +285,7 @@ def write_txd_with_budget(
         # Dropping the mip chain saves about a quarter at most, so only worth
         # trying while the file is close to the budget.
         if size <= max_size_bytes * 1.35:
-            data = build_txd_bytes(textures, max_dim=max_dim, compress=True, generate_mipmaps=False)
+            data = _build(max_dim, False)
             size = len(data)
             if smallest is None or size < smallest[0]:
                 smallest = (size, max_dim, False)
@@ -272,7 +300,7 @@ def write_txd_with_budget(
 
     # Nothing fit: emit the smallest attempt so the caller still gets a file.
     size, max_dim, mipmaps = smallest if smallest is not None else (0, ladder[-1], False)
-    data = build_txd_bytes(textures, max_dim=max_dim, compress=True, generate_mipmaps=mipmaps)
+    data = _build(max_dim, mipmaps)
     _write_atomic(output_path, data)
     warnings.append(
         f"TexDictionary is {len(data)} bytes, above the {max_size_bytes} byte budget"

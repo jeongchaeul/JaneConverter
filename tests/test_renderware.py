@@ -19,13 +19,17 @@ import pytest
 from PIL import Image
 
 from janeconverter.renderware import (
+    DEFAULT_RW_PRESET,
     MeshData,
     MeshMaterial,
+    RW_PLATFORM_D3D8,
+    RW_PRESETS,
     RwConvertResult,
     build_dff_bytes,
     convert_3d_to_renderware,
     encode_dxt1_rgba,
     encode_dxt5_rgba,
+    get_rw_preset,
     inspect_rw_file,
     nearest_power_of_two,
     parse_obj_file,
@@ -38,10 +42,13 @@ from janeconverter.renderware import (
     write_dff_with_budget,
     write_txd_with_budget,
 )
+from janeconverter.renderware import blender_setup
 from janeconverter.renderware import converter as converter_module
 from janeconverter.renderware.constants import (
     RW_PLATFORM_D3D9,
+    RW_VERSION_GTA3,
     RW_VERSION_GTASA,
+    RW_VERSION_GTAVC,
     rw_version_label,
 )
 
@@ -254,6 +261,18 @@ def rust_struct_fields(struct_name: str) -> set[str]:
 def to_camel_case(name: str) -> str:
     head, *rest = name.split("_")
     return head + "".join(part.capitalize() for part in rest)
+
+
+def assert_matches_rust_struct(payload: dict, struct_name: str, optional=("preset",)) -> None:
+    """Assert *payload* covers the Rust struct, allowing engine-only extras.
+
+    ``optional`` names camelCase keys the Python engine serialises ahead of the
+    desktop bridge (the Rust model may still be catching up); every Rust field
+    must still be present in the payload.
+    """
+    rust_fields = rust_struct_fields(struct_name)
+    assert rust_fields <= set(payload), sorted(rust_fields - set(payload))
+    assert set(payload) - set(optional) <= rust_fields, sorted(set(payload) - rust_fields)
 
 
 # --- 1. writer / inspector round-trip ------------------------------------
@@ -937,14 +956,16 @@ def test_cli_rw_convert_schema(tmp_path, capsys):
         "backendUsed",
         "verified",
         "previewVerified",
+        "preset",
         "warnings",
         "error",
     }
     assert set(payload) == expected
-    assert set(payload) == rust_struct_fields("RwConvertResult")
+    assert_matches_rust_struct(payload, "RwConvertResult")
     assert payload["success"] is True
     assert payload["verified"] is True
     assert payload["withinSizeBudget"] is True
+    assert payload["preset"] == "gtasa"
     assert os.path.isfile(payload["dffPath"])
     assert os.path.isfile(payload["txdPath"])
 
@@ -1003,4 +1024,362 @@ def test_convert_result_serializes_camel_case(tmp_path):
     payload = result.to_camel_dict()
     assert payload["previewVerified"] is False
     assert payload["backendUsed"] == "native"
-    assert set(payload) == rust_struct_fields("RwConvertResult")
+    assert payload["preset"] == "gtasa"
+    assert_matches_rust_struct(payload, "RwConvertResult")
+
+
+# --- 8. target presets ----------------------------------------------------
+
+
+def test_rw_presets_table_is_complete():
+    assert DEFAULT_RW_PRESET == "gtasa"
+    assert set(RW_PRESETS) == {"gtasa", "gtavc", "gta3", "rw36"}
+
+    expected = {
+        "gtasa": ("GTA: San Andreas", RW_VERSION_GTASA, "3.6.0.3", 9, 2, 3.2),
+        "gtavc": ("GTA: Vice City", RW_VERSION_GTAVC, "3.4.0.3", 8, 1, 3.2),
+        "gta3": ("GTA III", RW_VERSION_GTA3, "3.3.0.2", 8, 1, 3.2),
+        "rw36": ("Generic RenderWare 3.6", RW_VERSION_GTASA, "3.6.0.3", 9, 2, 8.0),
+    }
+    for preset_id, (label, version, version_label, platform, device, budget) in expected.items():
+        preset = get_rw_preset(preset_id)
+        assert preset["id"] == preset_id
+        assert preset["label"] == label
+        assert preset["rw_version"] == version
+        assert preset["rw_version_label"] == version_label
+        assert preset["platform_id"] == platform
+        assert preset["device_id"] == device
+        assert preset["default_max_size_mb"] == pytest.approx(budget)
+
+
+def test_get_rw_preset_defaults_and_copies():
+    assert get_rw_preset()["id"] == "gtasa"
+    assert get_rw_preset(None)["id"] == "gtasa"
+    assert get_rw_preset("GTASA")["id"] == "gtasa"
+    assert get_rw_preset("nonsense")["id"] == "gtasa"
+
+    # A caller may mutate the returned preset without poisoning the table.
+    preset = get_rw_preset("gta3")
+    preset["platform_id"] = 99
+    assert RW_PRESETS["gta3"]["platform_id"] == RW_PLATFORM_D3D8
+
+
+def _txd_device_id(path: str) -> int:
+    with open(path, "rb") as handle:
+        data = handle.read()
+    # root chunk header (12), then the TexDictionary struct chunk header (12).
+    _count, device_id = struct.unpack_from("<HH", data, 24)
+    return device_id
+
+
+@pytest.mark.usefixtures("no_blender")
+@pytest.mark.parametrize(
+    "preset_id, version, platform, device, budget_mb",
+    [
+        ("gtasa", RW_VERSION_GTASA, RW_PLATFORM_D3D9, 2, 3.2),
+        ("gtavc", RW_VERSION_GTAVC, RW_PLATFORM_D3D8, 1, 3.2),
+        ("gta3", RW_VERSION_GTA3, RW_PLATFORM_D3D8, 1, 3.2),
+        ("rw36", RW_VERSION_GTASA, RW_PLATFORM_D3D9, 2, 8.0),
+    ],
+)
+def test_convert_with_preset_stamps_target(preset_id, version, platform, device, budget_mb, tmp_path):
+    texture = write_png(str(tmp_path / "tex.png"), 32, 32, (140, 60, 200), mode="RGB")
+    obj_path = write_obj_with_mtl(str(tmp_path), f"prop_{preset_id}", texture)
+
+    result = convert_3d_to_renderware(
+        obj_path, output_dir=str(tmp_path / "out"), preset=preset_id
+    )
+    assert result.success is True, result.error
+    assert result.preset == preset_id
+    assert result.max_size_bytes == int(budget_mb * 1024 * 1024)
+
+    dff_info = inspect_rw_file(result.dff_path)
+    txd_info = inspect_rw_file(result.txd_path)
+    assert dff_info.rw_version_hex == f"0x{version:08X}"
+    assert txd_info.rw_version_hex == f"0x{version:08X}"
+    assert txd_info.platform_id == platform
+    assert dff_info.errors == []
+    assert txd_info.errors == []
+    assert _txd_device_id(result.txd_path) == device
+    # The target version is the gate, not SA specifically.
+    assert dff_info.is_gtasa_compatible is (preset_id in ("gtasa", "rw36"))
+    assert not any("is not GTA SA compatible" in note for note in result.warnings)
+
+
+@pytest.mark.usefixtures("no_blender")
+def test_convert_unknown_preset_falls_back_to_gtasa(tmp_path):
+    texture = write_png(str(tmp_path / "tex.png"), 16, 16, (10, 90, 220), mode="RGB")
+    obj_path = write_obj_with_mtl(str(tmp_path), "fallback_preset", texture)
+    result = convert_3d_to_renderware(
+        obj_path, output_dir=str(tmp_path / "out"), preset="gtav"
+    )
+    assert result.success is True, result.error
+    assert result.preset == "gtasa"
+    assert inspect_rw_file(result.dff_path).rw_version_hex == f"0x{RW_VERSION_GTASA:08X}"
+
+
+@pytest.mark.usefixtures("no_blender")
+def test_verify_rw_pair_rejects_wrong_target_version(tmp_path):
+    texture = write_png(str(tmp_path / "tex.png"), 16, 16, (90, 10, 120), mode="RGB")
+    obj_path = write_obj_with_mtl(str(tmp_path), "mismatch", texture)
+    result = convert_3d_to_renderware(
+        obj_path, output_dir=str(tmp_path / "out"), preset="gta3"
+    )
+    assert result.success is True, result.error
+
+    # The default gate is the SA D3D9 target, so a GTA III pair must fail it.
+    verdict = verify_rw_pair(result.dff_path, result.txd_path, 3 * 1024 * 1024)
+    assert verdict["verified"] is False
+    assert any("target requires" in error for error in verdict["errors"])
+
+    accepted = verify_rw_pair(
+        result.dff_path,
+        result.txd_path,
+        3 * 1024 * 1024,
+        rw_version=RW_VERSION_GTA3,
+        platform_id=RW_PLATFORM_D3D8,
+    )
+    assert accepted["verified"] is True, accepted["errors"]
+    assert not any("is not GTA SA compatible" in note for note in accepted["warnings"])
+
+
+def test_write_txd_with_budget_accepts_platform_and_device(tmp_path):
+    txd_path = str(tmp_path / "target.txd")
+    write_txd_with_budget(
+        [("target_tex", Image.new("RGB", (16, 16), (5, 5, 5)))],
+        txd_path,
+        3 * 1024 * 1024,
+        RW_VERSION_GTAVC,
+        RW_PLATFORM_D3D8,
+        1,
+    )
+    info = inspect_rw_file(txd_path)
+    assert info.rw_version_hex == f"0x{RW_VERSION_GTAVC:08X}"
+    assert info.platform_id == RW_PLATFORM_D3D8
+    assert info.errors == []
+    assert _txd_device_id(txd_path) == 1
+
+
+def test_write_dff_with_budget_accepts_version(tmp_path):
+    dff_path = str(tmp_path / "target.dff")
+    write_dff_with_budget(make_grid_mesh("target", size=4), dff_path, 3 * 1024 * 1024, RW_VERSION_GTA3)
+    info = inspect_rw_file(dff_path)
+    assert info.rw_version_hex == f"0x{RW_VERSION_GTA3:08X}"
+    assert info.errors == []
+
+
+# --- 9. Blender add-on setup ---------------------------------------------
+
+
+def _blender_info(available: bool = True, mmd: bool = True, dragonff: bool = True) -> dict:
+    return {
+        "available": available,
+        "path": "blender" if available else "",
+        "version": "5.2.3" if available else "",
+        "addons": {"mmd_tools": mmd, "dragonff": dragonff},
+    }
+
+
+def test_setup_blender_addons_without_blender(monkeypatch):
+    monkeypatch.setattr(blender_setup, "get_blender_binary", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        blender_setup,
+        "detect_blender_info",
+        lambda *_a, **_k: _blender_info(available=False, mmd=False, dragonff=False),
+    )
+
+    payload = blender_setup.setup_blender_addons()
+    assert payload["success"] is False
+    assert payload["installed"] == []
+    assert payload["errors"] == ["Blender executable not found."]
+    assert payload["message"] == "Blender executable not found."
+    assert set(payload["blender"]) == rust_struct_fields("RwBlenderInfo")
+    assert payload["blender"]["available"] is False
+
+
+def test_setup_blender_addons_installs_both(monkeypatch, tmp_path):
+    fake_zip = tmp_path / "addon.zip"
+    fake_zip.write_bytes(b"PK\x03\x04")
+    monkeypatch.setattr(blender_setup, "get_blender_binary", lambda *_a, **_k: "blender")
+    monkeypatch.setattr(
+        blender_setup, "_prepare_addon_zip", lambda _spec, _work: str(fake_zip)
+    )
+    calls: list = []
+
+    def _runner(argv, timeout=None):
+        calls.append(list(argv))
+        report = {
+            "module": argv[-1],
+            "installed": True,
+            "enabled": True,
+            "notes": ["saved user preferences"],
+        }
+        return 0, blender_setup.ADDON_RESULT_MARKER + json.dumps(report), ""
+
+    monkeypatch.setattr(blender_setup, "run_subprocess_binary", _runner)
+    monkeypatch.setattr(blender_setup, "detect_blender_info", lambda *_a, **_k: _blender_info())
+
+    payload = blender_setup.setup_blender_addons()
+    assert payload["success"] is True, payload["errors"]
+    assert payload["installed"] == ["mmd_tools", "DragonFF"]
+    assert payload["errors"] == []
+    assert payload["blender"]["mmdTools"] is True
+    assert payload["blender"]["dragonff"] is True
+    assert [argv[-1] for argv in calls] == ["mmd_tools", "DragonFF"]
+    for argv in calls:
+        assert "--background" in argv
+        assert "--python" in argv
+        assert argv[-3] == "--"
+
+
+def test_setup_blender_addons_reports_refusals(monkeypatch, tmp_path):
+    fake_zip = tmp_path / "addon.zip"
+    fake_zip.write_bytes(b"PK\x03\x04")
+    monkeypatch.setattr(blender_setup, "get_blender_binary", lambda *_a, **_k: "blender")
+    monkeypatch.setattr(
+        blender_setup, "_prepare_addon_zip", lambda _spec, _work: str(fake_zip)
+    )
+
+    def _runner(argv, timeout=None):
+        report = {
+            "module": argv[-1],
+            "installed": False,
+            "enabled": False,
+            "notes": ["addon_enable failed: no module named DragonFF"],
+        }
+        return 0, blender_setup.ADDON_RESULT_MARKER + json.dumps(report), ""
+
+    monkeypatch.setattr(blender_setup, "run_subprocess_binary", _runner)
+    monkeypatch.setattr(
+        blender_setup,
+        "detect_blender_info",
+        lambda *_a, **_k: _blender_info(mmd=False, dragonff=False),
+    )
+
+    payload = blender_setup.setup_blender_addons(addons=("dragonff",))
+    assert payload["success"] is False
+    assert payload["installed"] == []
+    assert any("DragonFF" in error for error in payload["errors"])
+
+
+def test_setup_blender_addons_rejects_unknown_names(monkeypatch):
+    monkeypatch.setattr(blender_setup, "get_blender_binary", lambda *_a, **_k: "blender")
+    monkeypatch.setattr(blender_setup, "detect_blender_info", lambda *_a, **_k: _blender_info())
+    payload = blender_setup.setup_blender_addons(addons=("nope",))
+    assert payload["success"] is False
+    assert any("unknown add-on" in error for error in payload["errors"])
+
+
+def test_prepare_addon_zip_repacks_github_layouts(tmp_path):
+    import zipfile
+
+    mmd_source = tmp_path / "blender_mmd_tools-main.zip"
+    with zipfile.ZipFile(mmd_source, "w") as archive:
+        archive.writestr("blender_mmd_tools-main/README.md", "readme")
+        archive.writestr("blender_mmd_tools-main/mmd_tools/__init__.py", "bl_info = {}\n")
+        archive.writestr("blender_mmd_tools-main/mmd_tools/core/__init__.py", "")
+        archive.writestr(
+            "blender_mmd_tools-main/mmd_tools/blender_manifest.toml", 'id = "mmd_tools"\n'
+        )
+        archive.writestr("blender_mmd_tools-main/__pycache__/junk.pyc", "junk")
+
+    mmd_spec = {"module": "mmd_tools", "package": "mmd_tools", "urls": (mmd_source.as_uri(),)}
+    mmd_zip = blender_setup._prepare_addon_zip(mmd_spec, str(tmp_path / "work_mmd"))
+    with zipfile.ZipFile(mmd_zip) as archive:
+        names = archive.namelist()
+    assert "mmd_tools/__init__.py" in names
+    assert "mmd_tools/core/__init__.py" in names
+    assert "mmd_tools/blender_manifest.toml" in names
+    assert not any(name.startswith("blender_mmd_tools-main") for name in names)
+    assert not any("__pycache__" in name for name in names)
+
+    # DragonFF keeps the add-on at the repository root, so the archive wrapper
+    # folder itself has to become the packaged module.
+    dff_source = tmp_path / "DragonFF-master.zip"
+    with zipfile.ZipFile(dff_source, "w") as archive:
+        archive.writestr("DragonFF-master/__init__.py", "bl_info = {}\n")
+        archive.writestr("DragonFF-master/ops/__init__.py", "")
+        archive.writestr("DragonFF-master/README.md", "readme")
+
+    dff_spec = {"module": "DragonFF", "package": "DragonFF", "urls": (dff_source.as_uri(),)}
+    dff_zip = blender_setup._prepare_addon_zip(dff_spec, str(tmp_path / "work_dff"))
+    with zipfile.ZipFile(dff_zip) as archive:
+        names = archive.namelist()
+    assert "DragonFF/__init__.py" in names
+    assert "DragonFF/ops/__init__.py" in names
+    assert not any(name.startswith("DragonFF-master") for name in names)
+
+
+def test_cli_rw_setup_addons_payload(monkeypatch, capsys):
+    from janeconverter import renderware
+    from janeconverter.cli import main
+
+    expected = {
+        "success": True,
+        "installed": ["mmd_tools", "DragonFF"],
+        "errors": [],
+        "message": "Installed and enabled mmd_tools, DragonFF in blender.exe.",
+        "blender": {
+            "available": True,
+            "path": "D:\\Programs\\Blender\\blender.exe",
+            "version": "5.2.3",
+            "mmdTools": True,
+            "dragonff": True,
+        },
+    }
+    seen: dict = {}
+
+    def _fake_setup(blender_path=None, addons=("mmd_tools", "dragonff")):
+        seen["blender_path"] = blender_path
+        seen["addons"] = addons
+        return expected
+
+    monkeypatch.setattr(renderware, "setup_blender_addons", _fake_setup)
+
+    argv = sys.argv
+    try:
+        sys.argv = [
+            "janeconverter",
+            "--rw-setup-addons",
+            "--rw-blender-path",
+            "D:\\Programs\\Blender\\blender.exe",
+        ]
+        main()
+    finally:
+        sys.argv = argv
+
+    payload = json.loads(capsys.readouterr().out.strip())
+    assert payload == expected
+    assert seen["blender_path"] == "D:\\Programs\\Blender\\blender.exe"
+
+
+@pytest.mark.usefixtures("no_blender")
+def test_cli_rw_preset_selects_target(tmp_path, capsys):
+    from janeconverter.cli import main
+
+    texture = write_png(str(tmp_path / "tex.png"), 32, 32, (200, 20, 120), mode="RGB")
+    obj_path = write_obj_with_mtl(str(tmp_path), "preset_cli", texture)
+
+    argv = sys.argv
+    try:
+        sys.argv = [
+            "janeconverter",
+            "--rw-convert",
+            obj_path,
+            "--rw-output-dir",
+            str(tmp_path / "out"),
+            "--rw-preset",
+            "gta3",
+        ]
+        main()
+    finally:
+        sys.argv = argv
+
+    payload = json.loads(capsys.readouterr().out.strip())
+    assert payload["preset"] == "gta3"
+    assert payload["success"] is True, payload["error"]
+    assert payload["maxSizeBytes"] == int(3.2 * 1024 * 1024)
+    info = inspect_rw_file(payload["dffPath"])
+    assert info.rw_version_hex == f"0x{RW_VERSION_GTA3:08X}"
+    assert info.platform_id is None  # a Clump carries no native texture struct
+    assert inspect_rw_file(payload["txdPath"]).platform_id == RW_PLATFORM_D3D8

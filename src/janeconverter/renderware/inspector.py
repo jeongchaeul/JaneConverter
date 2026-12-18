@@ -22,11 +22,15 @@ from .constants import (
     RW_GEOMETRY_LIST,
     RW_MATERIAL,
     RW_MATERIAL_LIST,
+    RW_PLATFORM_D3D8,
+    RW_PLATFORM_D3D9,
     RW_STRING,
     RW_STRUCT,
     RW_TEX_DICTIONARY,
     RW_TEXTURE,
     RW_TEXTURE_NATIVE,
+    RW_TXD_DEVICE_D3D8,
+    RW_TXD_DEVICE_D3D9,
     RW_VERSION_GTASA,
     is_gtasa_version,
     rw_version_label,
@@ -170,8 +174,11 @@ def _parse_txd(data: bytes, start: int, end: int, findings: _Findings, errors: l
             count, device_id = struct.unpack_from("<HH", data, data_start)
             if count == 0:
                 errors.append("TexDictionary declares zero textures")
-            if device_id not in (0, 2):
-                errors.append(f"TexDictionary device id is {device_id}, expected 2 for PC D3D9")
+            if device_id not in (0, RW_TXD_DEVICE_D3D8, RW_TXD_DEVICE_D3D9):
+                errors.append(
+                    f"TexDictionary device id is {device_id}, expected "
+                    f"{RW_TXD_DEVICE_D3D8} (D3D8) or {RW_TXD_DEVICE_D3D9} (D3D9)"
+                )
         elif chunk_type == RW_TEXTURE_NATIVE:
             _parse_texture_native(data, data_start, data_end, findings, errors)
 
@@ -361,9 +368,13 @@ def inspect_rw_file(path: str) -> RwInspectResult:
             f"RenderWare version {rw_version_hex} ({rw_version_label(root_version)}) is not "
             f"0x{RW_VERSION_GTASA:08X} (3.6.0.3); SA may refuse the file"
         )
-    if findings.platform_id is not None and findings.platform_id != 9:
+    if findings.platform_id is not None and findings.platform_id not in (
+        RW_PLATFORM_D3D8,
+        RW_PLATFORM_D3D9,
+    ):
         warnings.append(
-            f"native texture platform id is {findings.platform_id}, expected 9 (D3D9)"
+            f"native texture platform id is {findings.platform_id}, expected "
+            f"{RW_PLATFORM_D3D8} (D3D8) or {RW_PLATFORM_D3D9} (D3D9)"
         )
     if size_bytes > DEFAULT_MAX_SIZE_BYTES:
         warnings.append(

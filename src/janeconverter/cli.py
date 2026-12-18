@@ -1671,11 +1671,21 @@ def main():
         help="Detect the headless Blender install used by the RenderWare (.dff/.txd) pipeline and output JSON",
     )
     parser.add_argument("--rw-blender-path", default=None, help="Explicit Blender executable or install folder for the RenderWare pipeline")
+    parser.add_argument(
+        "--rw-setup-addons",
+        action="store_true",
+        help="Install and enable the mmd_tools and DragonFF Blender add-ons for the RenderWare pipeline, then output JSON",
+    )
     parser.add_argument("--rw-inspect", default=None, help="Inspect a RenderWare .dff or .txd file and output JSON metadata")
-    parser.add_argument("--rw-convert", default=None, help="Convert a 3D asset (.obj .stl .pmx .pmd .fbx .glb .gltf .dae .ply .blend .x3d) to a GTA San Andreas .dff + .txd pair")
+    parser.add_argument("--rw-convert", default=None, help="Convert a 3D asset (.obj .stl .pmx .pmd .fbx .glb .gltf .dae .ply .blend .x3d) into a RenderWare .dff + .txd pair")
     parser.add_argument("--rw-output-dir", default=None, help="Optional destination folder for the converted .dff and .txd files")
-    parser.add_argument("--rw-max-size-mb", type=float, default=3.2, help="Per-file size budget in MB for the RenderWare pair (default: 3.2)")
+    parser.add_argument("--rw-max-size-mb", type=float, default=None, help="Per-file size budget in MB for the RenderWare pair (default: the preset budget, 3.2 MB, or 8.0 MB for rw36)")
     parser.add_argument("--rw-verify-preview", action="store_true", help="Deeply validate the written RenderWare stream after conversion")
+    parser.add_argument(
+        "--rw-preset",
+        default="gtasa",
+        help="Target engine preset for conversion: gtasa (GTA: San Andreas), gtavc (GTA: Vice City), gta3 (GTA III), rw36 (generic RenderWare 3.6); default: gtasa",
+    )
     parser.add_argument("--version", action="version", version=f"JaneConverter {__version__}")
 
     args = parser.parse_args()
@@ -1745,6 +1755,17 @@ def main():
             print(json.dumps({"error": str(error)}))
             sys.exit(1)
         return
+    if args.rw_setup_addons:
+        from .renderware import setup_blender_addons
+        try:
+            payload = setup_blender_addons(blender_path=args.rw_blender_path)
+            print(json.dumps(payload))
+            if not payload.get("success"):
+                sys.exit(1)
+        except Exception as error:
+            print(json.dumps({"success": False, "installed": [], "errors": [str(error)], "message": str(error), "blender": {}}))
+            sys.exit(1)
+        return
     if args.rw_inspect:
         from .renderware import inspect_rw_file
         try:
@@ -1754,14 +1775,18 @@ def main():
             sys.exit(1)
         return
     if args.rw_convert:
-        from .renderware import convert_3d_to_renderware
+        from .renderware import convert_3d_to_renderware, get_rw_preset
         try:
+            max_size_mb = args.rw_max_size_mb
+            if max_size_mb is None:
+                max_size_mb = float(get_rw_preset(args.rw_preset)["default_max_size_mb"])
             result = convert_3d_to_renderware(
                 input_path=args.rw_convert,
                 output_dir=args.rw_output_dir,
-                max_size_mb=args.rw_max_size_mb,
+                max_size_mb=max_size_mb,
                 blender_path=args.rw_blender_path,
                 verify_preview=args.rw_verify_preview,
+                preset=args.rw_preset,
             )
             print(json.dumps(result.to_camel_dict()))
             if not result.success:

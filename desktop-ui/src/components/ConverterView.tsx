@@ -1121,35 +1121,46 @@ export function ConverterView({
       </motion.div>
 
       {/* Converter Type Sub-Navigation Switcher */}
-      <div className="inline-flex items-center gap-1 rounded-xl border border-white/[0.08] bg-white/[0.025] p-1">
-        <button
-          type="button"
-          aria-pressed={converterTab === "media"}
-          onClick={() => setConverterTab("media")}
-          className={"rounded-lg px-3 py-1.5 text-xs font-medium transition-colors " + (converterTab === "media" ? "bg-white/[0.09] text-white" : "text-zinc-500 hover:text-zinc-300")}
-        >
-          Media & Streams
-        </button>
+      <div className="flex flex-wrap items-center gap-2">
+        <div className="inline-flex items-center gap-1 rounded-xl border border-white/[0.08] bg-white/[0.025] p-1">
+          <button
+            type="button"
+            aria-pressed={converterTab === "media"}
+            onClick={() => setConverterTab("media")}
+            className={"rounded-lg px-3 py-1.5 text-xs font-medium transition-colors " + (converterTab === "media" ? "bg-white/[0.09] text-white" : "text-zinc-500 hover:text-zinc-300")}
+          >
+            Media & Streams
+          </button>
+          <button
+            type="button"
+            aria-pressed={converterTab === "renderware"}
+            onClick={() => setConverterTab("renderware")}
+            className={"inline-flex items-center gap-2 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors " + (converterTab === "renderware" ? "bg-white/[0.09] text-white" : "text-zinc-500 hover:text-zinc-300")}
+          >
+            <span>3D / RenderWare</span>
+            <span className="rounded px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wider border border-cyan-500/30 bg-cyan-500/10 text-cyan-300">
+              DFF / TXD
+            </span>
+          </button>
+        </div>
+        {/* DAW tools sit on the far side of the bar and stay muted: they are
+            archived (experimental) utilities, reachable without competing with
+            the primary media and 3D surfaces. */}
         <button
           type="button"
           aria-pressed={converterTab === "flp"}
           onClick={() => setConverterTab("flp")}
-          className={"inline-flex items-center gap-2 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors " + (converterTab === "flp" ? "bg-white/[0.09] text-white" : "text-zinc-500 hover:text-zinc-300")}
+          title="FL Studio .flp downgrader and Ableton .als migrator (archived, experimental)"
+          className={
+            "ml-auto inline-flex items-center gap-2 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors " +
+            (converterTab === "flp"
+              ? "border-white/[0.12] bg-white/[0.04] text-zinc-300"
+              : "border-white/[0.06] bg-transparent text-zinc-500 hover:border-white/[0.1] hover:text-zinc-400")
+          }
         >
-          <span>Studio DAW Tools</span>
-          <span className="rounded px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wider border border-pink-500/30 bg-pink-500/10 text-pink-300">
-            Producer Suite
-          </span>
-        </button>
-        <button
-          type="button"
-          aria-pressed={converterTab === "renderware"}
-          onClick={() => setConverterTab("renderware")}
-          className={"inline-flex items-center gap-2 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors " + (converterTab === "renderware" ? "bg-white/[0.09] text-white" : "text-zinc-500 hover:text-zinc-300")}
-        >
-          <span>3D / RenderWare</span>
-          <span className="rounded px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wider border border-cyan-500/30 bg-cyan-500/10 text-cyan-300">
-            DFF / TXD
+          <span>DAW Tools</span>
+          <span className="rounded px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wider border border-white/[0.08] bg-white/[0.03] text-zinc-500">
+            Archived
           </span>
         </button>
       </div>

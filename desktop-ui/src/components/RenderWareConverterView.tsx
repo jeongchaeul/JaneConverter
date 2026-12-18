@@ -6,6 +6,7 @@ import {
   Check,
   CheckCircle2,
   Copy,
+  Download,
   FolderOpen,
   HardDrive,
   Layers,
@@ -13,9 +14,10 @@ import {
   Play,
   RefreshCw,
   Sliders,
+  Wand2,
 } from "lucide-react";
 import { motion, AnimatePresence } from "framer-motion";
-import type { RwBlenderInfo, RwConvertResult, RwInspectResult } from "../bridge";
+import type { RwAddonSetupResult, RwBlenderInfo, RwConvertResult, RwInspectResult } from "../bridge";
 import { bridge } from "../bridge";
 import {
   RENDERWARE_FILE_EXTENSIONS,
@@ -29,8 +31,58 @@ interface RenderWareConverterViewProps {
   initialFilePath?: string;
 }
 
-const DEFAULT_MAX_SIZE_MB = 3.2;
-const GTA_SA_PRESET_LABEL = "GTA San Andreas · RenderWare 3.6.0.3";
+interface RenderWarePreset {
+  id: string;
+  label: string;
+  engine: string;
+  /** Short badge text shown next to the studio title. */
+  badge: string;
+  /** Size budget in MB applied when the preset is selected. */
+  budgetMb: number;
+}
+
+const RENDERWARE_PRESETS: RenderWarePreset[] = [
+  {
+    id: "gtasa",
+    label: "GTA: San Andreas",
+    engine: "RenderWare 3.6.0.3 · D3D9",
+    badge: "GTA: San Andreas · RW 3.6.0.3",
+    budgetMb: 3.2,
+  },
+  {
+    id: "gtavc",
+    label: "GTA: Vice City",
+    engine: "RenderWare 3.4.0.3 · D3D8",
+    badge: "GTA: Vice City · RW 3.4.0.3",
+    budgetMb: 3.2,
+  },
+  {
+    id: "gta3",
+    label: "GTA III",
+    engine: "RenderWare 3.3.0.2 · D3D8",
+    badge: "GTA III · RW 3.3.0.2",
+    budgetMb: 3.2,
+  },
+  {
+    id: "rw36",
+    label: "Generic RenderWare 3.6",
+    engine: "RenderWare 3.6.0.3 · D3D9",
+    badge: "Generic RenderWare 3.6",
+    budgetMb: 8.0,
+  },
+];
+
+const DEFAULT_PRESET_ID = "gtasa";
+const DEFAULT_MAX_SIZE_MB =
+  RENDERWARE_PRESETS.find((preset) => preset.id === DEFAULT_PRESET_ID)?.budgetMb ?? 3.2;
+
+const UNKNOWN_BLENDER: RwBlenderInfo = {
+  available: false,
+  path: "",
+  version: "",
+  mmdTools: false,
+  dragonff: false,
+};
 
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
@@ -61,12 +113,15 @@ export function RenderWareConverterView({ onStatus, initialFilePath }: RenderWar
 
   // Convert 3D -> DFF/TXD
   const [modelPath, setModelPath] = useState<string>("");
+  const [presetId, setPresetId] = useState<string>(DEFAULT_PRESET_ID);
   const [maxSizeMb, setMaxSizeMb] = useState<string>(String(DEFAULT_MAX_SIZE_MB));
   const [verifyPreview, setVerifyPreview] = useState<boolean>(true);
   const [showBlenderPath, setShowBlenderPath] = useState<boolean>(false);
   const [customBlenderPath, setCustomBlenderPath] = useState<string>("");
   const [blender, setBlender] = useState<RwBlenderInfo | null>(null);
   const [detectingBlender, setDetectingBlender] = useState<boolean>(false);
+  const [settingUpAddons, setSettingUpAddons] = useState<boolean>(false);
+  const [addonSetup, setAddonSetup] = useState<RwAddonSetupResult | null>(null);
   const [converting, setConverting] = useState<boolean>(false);
   const [convertResult, setConvertResult] = useState<RwConvertResult | null>(null);
   const [convertError, setConvertError] = useState<string | null>(null);
@@ -107,13 +162,49 @@ export function RenderWareConverterView({ onStatus, initialFilePath }: RenderWar
       }
     } catch (err) {
       if (!isMountedRef.current) return;
-      setBlender({ available: false, path: "", version: "", mmdTools: false, dragonff: false });
+      setBlender(UNKNOWN_BLENDER);
       if (customPath) {
         const msg = err instanceof Error ? err.message : String(err);
         onStatus(`Blender detection failed: ${msg}`);
       }
     } finally {
       if (isMountedRef.current) setDetectingBlender(false);
+    }
+  }
+
+  // Installs or reloads mmd_tools and DragonFF inside the detected Blender, so
+  // a first-time user does not have to open Blender's preferences by hand.
+  async function handleSetupAddons() {
+    if (isMountedRef.current) {
+      setSettingUpAddons(true);
+      setAddonSetup(null);
+    }
+    try {
+      const trimmed = customBlenderPath.trim();
+      const result = await bridge.rwSetupAddons(trimmed ? trimmed : undefined);
+      if (!isMountedRef.current) return;
+      if (result.blender) setBlender(result.blender);
+      setAddonSetup(result);
+      if (result.success) {
+        onStatus(result.message || "Blender add-ons are installed and enabled.");
+      } else {
+        onStatus(
+          result.message || "The Blender add-on setup finished with errors. See the details below.",
+        );
+      }
+    } catch (err) {
+      if (!isMountedRef.current) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      setAddonSetup({
+        success: false,
+        installed: [],
+        errors: [msg],
+        message: "Add-on setup failed.",
+        blender: blender ?? UNKNOWN_BLENDER,
+      });
+      onStatus(`Blender add-on setup failed: ${msg}`);
+    } finally {
+      if (isMountedRef.current) setSettingUpAddons(false);
     }
   }
 
@@ -127,7 +218,7 @@ export function RenderWareConverterView({ onStatus, initialFilePath }: RenderWar
         if (active && isMountedRef.current) setBlender(info);
       } catch (err) {
         if (active && isMountedRef.current) {
-          setBlender({ available: false, path: "", version: "", mmdTools: false, dragonff: false });
+          setBlender(UNKNOWN_BLENDER);
           console.warn("Could not detect Blender for the RenderWare pipeline:", err);
         }
       }
@@ -266,9 +357,23 @@ export function RenderWareConverterView({ onStatus, initialFilePath }: RenderWar
     }
   }
 
+  const activePreset =
+    RENDERWARE_PRESETS.find((preset) => preset.id === presetId) ?? RENDERWARE_PRESETS[0];
+
   const parsedMaxSize = Number.parseFloat(maxSizeMb.replace(",", "."));
   const effectiveMaxSizeMb =
-    Number.isFinite(parsedMaxSize) && parsedMaxSize > 0 ? parsedMaxSize : DEFAULT_MAX_SIZE_MB;
+    Number.isFinite(parsedMaxSize) && parsedMaxSize > 0 ? parsedMaxSize : activePreset.budgetMb;
+
+  function handleSelectPreset(preset: RenderWarePreset) {
+    if (preset.id === presetId) return;
+    setPresetId(preset.id);
+    // Switching preset resets the budget to that target's default, and the
+    // number input stays editable for a one-off override.
+    setMaxSizeMb(String(preset.budgetMb));
+    setConvertResult(null);
+    setConvertError(null);
+    onStatus(`Target preset set to ${preset.badge}. Default budget ${preset.budgetMb} MB.`);
+  }
 
   async function handleConvert() {
     const clean = modelPath.trim();
@@ -288,6 +393,7 @@ export function RenderWareConverterView({ onStatus, initialFilePath }: RenderWar
         effectiveMaxSizeMb,
         customBlenderPath.trim() || undefined,
         verifyPreview,
+        activePreset.id,
       );
       if (!isMountedRef.current) return;
       setConvertResult(result);
@@ -335,6 +441,9 @@ export function RenderWareConverterView({ onStatus, initialFilePath }: RenderWar
   }
 
   const blenderReady = Boolean(blender?.available);
+  const addonsInstalled = Boolean(blender?.mmdTools && blender?.dragonff);
+  const resultPresetLabel =
+    RENDERWARE_PRESETS.find((preset) => preset.id === convertResult?.preset)?.label ?? null;
   const budgetBytes = Math.round(effectiveMaxSizeMb * 1024 * 1024);
   const totalOutputBytes = convertResult
     ? convertResult.dffSizeBytes + convertResult.txdSizeBytes
@@ -350,15 +459,17 @@ export function RenderWareConverterView({ onStatus, initialFilePath }: RenderWar
         <Box size={16} className="mt-0.5 shrink-0 text-cyan-400" />
         <div className="space-y-0.5">
           <div className="flex flex-wrap items-center gap-2">
-            <span className="font-semibold text-cyan-200">3D to RenderWare Studio</span>
+            <span className="font-semibold text-cyan-200">3D / RenderWare Studio</span>
             <span className="rounded border border-cyan-500/30 bg-cyan-500/15 px-1.5 py-0.5 text-[9px] font-medium text-cyan-300">
-              {GTA_SA_PRESET_LABEL}
+              {activePreset.badge}
             </span>
           </div>
           <p className="text-[11px] leading-relaxed text-zinc-400">
-            Converts MMD, Blender and interchange meshes into a size-budgeted <span className="text-zinc-300">.dff</span> model
-            plus <span className="text-zinc-300">.txd</span> texture dictionary, and reads existing RenderWare files back.
-            Decimation and texture packing run inside headless Blender.
+            Convert MMD, Blender and interchange 3D meshes into a size-budgeted{" "}
+            <span className="text-zinc-300">.dff</span> model plus{" "}
+            <span className="text-zinc-300">.txd</span> texture dictionary using a target preset, and
+            read existing RenderWare files back. Decimation and texture packing run inside headless
+            Blender.
           </p>
         </div>
       </div>
@@ -419,6 +530,32 @@ export function RenderWareConverterView({ onStatus, initialFilePath }: RenderWar
         </div>
 
         <div className="flex items-center gap-2">
+          {blenderReady && (
+            <button
+              type="button"
+              disabled={settingUpAddons || detectingBlender}
+              onClick={() => void handleSetupAddons()}
+              className={
+                "flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors disabled:opacity-50 " +
+                (addonsInstalled
+                  ? "border-white/[0.08] bg-white/[0.04] text-zinc-300 hover:border-white/[0.16] hover:text-white"
+                  : "border-amber-500/40 bg-amber-500/15 text-amber-200 hover:border-amber-400/60 hover:bg-amber-500/20")
+              }
+            >
+              {settingUpAddons ? (
+                <LoaderCircle size={12} className="animate-spin" />
+              ) : addonsInstalled ? (
+                <RefreshCw size={12} />
+              ) : (
+                <Wand2 size={12} />
+              )}
+              {settingUpAddons
+                ? "Setting up add-ons..."
+                : addonsInstalled
+                  ? "Reload add-ons"
+                  : "Auto-setup add-ons"}
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setShowBlenderPath((value) => !value)}
@@ -438,6 +575,45 @@ export function RenderWareConverterView({ onStatus, initialFilePath }: RenderWar
             Re-detect
           </button>
         </div>
+
+        {addonSetup && (
+          <div
+            className={
+              "w-full space-y-1.5 border-t border-white/[0.06] pt-3 text-[11px] " +
+              (addonSetup.success ? "text-emerald-200/90" : "text-rose-200/90")
+            }
+          >
+            <div className="flex items-center gap-2 font-medium">
+              {addonSetup.success ? (
+                <Download size={12} className="text-emerald-400" />
+              ) : (
+                <AlertCircle size={12} className="text-rose-400" />
+              )}
+              <span>{addonSetup.success ? "Add-ons ready" : "Add-on setup reported problems"}</span>
+              {addonSetup.message ? (
+                <span className="font-normal text-zinc-500">{addonSetup.message}</span>
+              ) : null}
+            </div>
+            {addonSetup.installed.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                {addonSetup.installed.map((name) => (
+                  <span
+                    key={name}
+                    className="inline-flex items-center gap-1 rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300"
+                  >
+                    <Check size={9} />
+                    {name}
+                  </span>
+                ))}
+              </div>
+            )}
+            {addonSetup.errors.map((error, index) => (
+              <p key={`${error}-${index}`} className="leading-relaxed">
+                {error}
+              </p>
+            ))}
+          </div>
+        )}
 
         {showBlenderPath && (
           <div className="w-full space-y-1.5 border-t border-white/[0.06] pt-3">
@@ -534,7 +710,7 @@ export function RenderWareConverterView({ onStatus, initialFilePath }: RenderWar
             <p className="mx-auto mt-1 max-w-lg break-all text-xs leading-relaxed text-zinc-500">
               {modelPath
                 ? modelPath
-                : "MMD, Blender and interchange meshes are imported through headless Blender, decimated, and packed into a GTA San Andreas compatible pair."}
+                : "MMD, Blender and interchange meshes are imported through headless Blender, decimated, and packed into a .dff + .txd pair for the selected target preset."}
             </p>
 
             <div className="mt-4 flex flex-wrap items-center justify-center gap-2.5">
@@ -568,11 +744,49 @@ export function RenderWareConverterView({ onStatus, initialFilePath }: RenderWar
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.06] pb-3">
               <div>
                 <div className="mono-label">Target output</div>
-                <h4 className="mt-1 text-sm font-semibold text-white">{GTA_SA_PRESET_LABEL}</h4>
+                <h4 className="mt-1 text-sm font-semibold text-white">{activePreset.label}</h4>
+                <p className="mt-0.5 text-[11px] text-zinc-500">{activePreset.engine}</p>
               </div>
               <span className="rounded-lg border border-cyan-500/30 bg-cyan-500/10 px-2.5 py-1 text-xs font-medium text-cyan-300">
                 .dff + .txd
               </span>
+            </div>
+
+            {/* Target preset selector */}
+            <div className="space-y-1.5">
+              <div className="flex items-center gap-1.5 text-[11px] font-medium text-zinc-400">
+                <Layers size={11} className="text-zinc-500" />
+                Target preset
+              </div>
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-4">
+                {RENDERWARE_PRESETS.map((preset) => {
+                  const selected = preset.id === activePreset.id;
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      aria-pressed={selected}
+                      data-preset={preset.id}
+                      onClick={() => handleSelectPreset(preset)}
+                      className={
+                        "rounded-xl border px-3 py-2 text-left transition-colors " +
+                        (selected
+                          ? "border-cyan-500/50 bg-cyan-500/[0.12] text-white"
+                          : "border-white/[0.08] bg-white/[0.025] text-zinc-400 hover:border-white/[0.16] hover:text-zinc-200")
+                      }
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-semibold">{preset.label}</span>
+                        {selected && <Check size={12} className="shrink-0 text-cyan-300" />}
+                      </div>
+                      <div className="mt-0.5 text-[10px] leading-relaxed text-zinc-500">{preset.engine}</div>
+                      <div className="mt-1 text-[10px] font-medium text-zinc-400">
+                        {preset.budgetMb.toFixed(1)} MB default
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
             </div>
 
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
@@ -590,7 +804,7 @@ export function RenderWareConverterView({ onStatus, initialFilePath }: RenderWar
                   className="field w-full px-3 py-1.5 text-xs font-medium"
                 />
                 <span className="text-[10px] text-zinc-500">
-                  Default 3.2 MB keeps the pair inside the SA streaming budget.
+                  Default {activePreset.budgetMb.toFixed(1)} MB for {activePreset.label}.
                 </span>
               </div>
 
@@ -685,6 +899,12 @@ export function RenderWareConverterView({ onStatus, initialFilePath }: RenderWar
                         {formatCount(convertResult.vertexCount)} vertices
                         {" · "}
                         {convertResult.textureCount} textures
+                        {resultPresetLabel ? (
+                          <>
+                            {" · "}
+                            Target: <span className="text-zinc-300">{resultPresetLabel}</span>
+                          </>
+                        ) : null}
                       </p>
                     </div>
                   </div>
@@ -889,7 +1109,7 @@ export function RenderWareConverterView({ onStatus, initialFilePath }: RenderWar
             <p className="mx-auto mt-1 max-w-lg break-all text-xs leading-relaxed text-zinc-500">
               {inspectPath
                 ? inspectPath
-                : "Reads the chunk header, RenderWare version, GTA San Andreas compatibility, polycount and every texture in a .dff or .txd."}
+                : "Reads the chunk header, RenderWare version, game compatibility, polycount and every texture in a .dff or .txd."}
             </p>
 
             <div className="mt-4 flex flex-wrap items-center justify-center gap-2.5">
