@@ -1,0 +1,278 @@
+"""
+Deterministic BC1 (DXT1) and BC3 (DXT5) block compression for GTA SA textures.
+
+San Andreas on PC expects 4x4 block compressed D3D9 textures. Pure Python is
+slow at this, so the encoder is written around three rules:
+
+* gather each 4x4 block with C level ``bytes`` slicing and ``min``/``max``
+  (no per-pixel Python loop for the endpoints),
+* pick the endpoints from the block's RGB565 bounding box,
+* choose the 2 bit indices with an integer projection onto the endpoint axis
+  instead of four distance tests per pixel.
+
+Floats are avoided entirely so the output is bit identical on every platform
+for the same input bytes.
+"""
+
+from __future__ import annotations
+
+import struct
+
+from PIL import Image
+
+_BLOCK_STRUCT = struct.Struct("<HHI")
+_ALPHA_HEAD_STRUCT = struct.Struct("<BB")
+
+# 5/6 bit to 8 bit expansion, exactly as D3D does it.
+_EXPAND5 = tuple((v << 3) | (v >> 2) for v in range(32))
+_EXPAND6 = tuple((v << 2) | (v >> 4) for v in range(64))
+# 8 bit to 5/6 bit quantisation with rounding.
+_TO5 = tuple((v * 31 + 127) // 255 for v in range(256))
+_TO6 = tuple((v * 63 + 127) // 255 for v in range(256))
+
+# Projection bucket -> DXT1 index. Bucket 0 is the low endpoint (index 1),
+# bucket 3 the high endpoint (index 0), buckets 1/2 the 1/3 and 2/3 blends
+# (indices 3 and 2 in the 4 colour palette order).
+_COLOR_INDEX = (1, 3, 2, 0)
+# Projection bucket -> DXT5 alpha index: 0 is a0, 7 is a1, 1..6 the blends
+# counted back from a1.
+_ALPHA_INDEX = (0, 7, 6, 5, 4, 3, 2, 1)
+
+
+def nearest_power_of_two(val: int, max_dim: int = 1024, min_dim: int = 16) -> int:
+    """Clamp ``val`` into ``[min_dim, max_dim]`` and snap to the nearest power of two.
+
+    The comparison is geometric (log space), so 100 snaps to 128 rather than 64.
+    A non power of two ``max_dim`` is honoured as a hard ceiling that is itself
+    reduced to the largest power of two it contains.
+    """
+    max_dim = max(int(max_dim), int(min_dim), 1)
+    # Largest power of two not exceeding max_dim.
+    ceiling = 1 << (max_dim.bit_length() - 1)
+    floor_dim = max(int(min_dim), 1)
+    floor_dim = 1 << (floor_dim.bit_length() - 1) if floor_dim > 1 else 1
+
+    value = int(val)
+    if value <= floor_dim:
+        return floor_dim
+    if value >= ceiling:
+        return ceiling
+
+    lower = 1 << (value.bit_length() - 1)
+    upper = lower << 1
+    if upper > ceiling:
+        return ceiling
+    # Geometric midpoint: pick upper when value^2 > lower*upper.
+    return lower if value * value <= lower * upper else upper
+
+
+def _pad_to_multiple_of_four(rgba: bytes, width: int, height: int) -> tuple[bytes, int, int]:
+    """Return RGBA bytes whose width and height are multiples of 4.
+
+    Edge pixels are replicated (clamp addressing), which is what the hardware
+    sampler does at the border and what keeps the block loop branch free.
+    """
+    if width % 4 == 0 and height % 4 == 0:
+        return rgba, width, height
+
+    padded_w = (width + 3) & ~3
+    padded_h = (height + 3) & ~3
+    src_stride = width * 4
+    dst_stride = padded_w * 4
+    buf = bytearray(dst_stride * padded_h)
+    for y in range(padded_h):
+        src_y = (y if y < height else height - 1) * src_stride
+        row = rgba[src_y : src_y + src_stride]
+        if padded_w != width:
+            row = row + row[-4:] * (padded_w - width)
+        base = y * dst_stride
+        buf[base : base + dst_stride] = row
+    return bytes(buf), padded_w, padded_h
+
+
+def _color_block(r0: bytes, r1: bytes, r2: bytes, r3: bytes) -> bytes:
+    """Encode one 4x4 block as an 8 byte DXT1 colour block."""
+    # Gather each channel into a contiguous 16 byte strand: 4 rows x 4 pixels.
+    rs = r0[0::4] + r1[0::4] + r2[0::4] + r3[0::4]
+    gs = r0[1::4] + r1[1::4] + r2[1::4] + r3[1::4]
+    bs = r0[2::4] + r1[2::4] + r2[2::4] + r3[2::4]
+
+    c0 = (_TO5[max(rs)] << 11) | (_TO6[max(gs)] << 5) | _TO5[max(bs)]
+    c1 = (_TO5[min(rs)] << 11) | (_TO6[min(gs)] << 5) | _TO5[min(bs)]
+    if c0 < c1:
+        c0, c1 = c1, c0
+    elif c0 == c1:
+        # Flat block: c0 == c1 selects RenderWare's 3 colour mode, where index 0
+        # is c0 exactly. Every index stays 0, so no pixel can land on the
+        # transparent index 3 and the block decodes to the precise colour.
+        return _BLOCK_STRUCT.pack(c0, c1, 0)
+
+    er0 = _EXPAND5[c0 >> 11]
+    eg0 = _EXPAND6[(c0 >> 5) & 0x3F]
+    eb0 = _EXPAND5[c0 & 0x1F]
+    er1 = _EXPAND5[c1 >> 11]
+    eg1 = _EXPAND6[(c1 >> 5) & 0x3F]
+    eb1 = _EXPAND5[c1 & 0x1F]
+
+    dr = er0 - er1
+    dg = eg0 - eg1
+    db = eb0 - eb1
+    denom = dr * dr + dg * dg + db * db
+    bits = 0
+    if denom:
+        # t = 3 * dot(p - c1, d) / |d|^2, fixed point 16.16.
+        scale = (3 << 16) // denom
+        for i in range(16):
+            t = (((rs[i] - er1) * dr + (gs[i] - eg1) * dg + (bs[i] - eb1) * db) * scale) >> 16
+            if t > 3:
+                t = 3
+            elif t < 0:
+                t = 0
+            bits |= _COLOR_INDEX[t] << (i << 1)
+    return _BLOCK_STRUCT.pack(c0, c1, bits)
+
+
+def _alpha_block(r0: bytes, r1: bytes, r2: bytes, r3: bytes) -> bytes:
+    """Encode one 4x4 block as an 8 byte DXT5 alpha block."""
+    a = r0[3::4] + r1[3::4] + r2[3::4] + r3[3::4]
+    amax = max(a)
+    amin = min(a)
+    if amax == amin:
+        # Single alpha value: a0 == a1 keeps the exact value at index 0.
+        return _ALPHA_HEAD_STRUCT.pack(amax, amax) + b"\x00\x00\x00\x00\x00\x00"
+
+    scale = (7 << 16) // (amax - amin)
+    bits = 0
+    shift = 0
+    for value in a:
+        q = (((value - amin) * scale) + 0x8000) >> 16
+        if q > 7:
+            q = 7
+        elif q < 0:
+            q = 0
+        bits |= _ALPHA_INDEX[q] << shift
+        shift += 3
+    return _ALPHA_HEAD_STRUCT.pack(amax, amin) + bits.to_bytes(6, "little")
+
+
+def _validate(rgba: bytes, width: int, height: int) -> int:
+    if width <= 0 or height <= 0:
+        raise ValueError("texture dimensions must be positive")
+    need = width * height * 4
+    if len(rgba) < need:
+        raise ValueError(f"rgba buffer too short: need {need} bytes for {width}x{height}, got {len(rgba)}")
+    return need
+
+
+def encode_dxt1_rgba(rgba_bytes: bytes, width: int, height: int) -> bytes:
+    """Compress an RGBA byte buffer to BC1/DXT1.
+
+    The block count is ``ceil(w/4) * ceil(h/4)`` and each block is 8 bytes, so
+    the result is 0.5 bytes per pixel. Alpha is ignored: pick DXT5 when the
+    source has meaningful alpha.
+    """
+    need = _validate(rgba_bytes, width, height)
+    data, pw, ph = _pad_to_multiple_of_four(bytes(rgba_bytes[:need]), width, height)
+
+    blocks_w = pw >> 2
+    stride = pw * 4
+    out = bytearray()
+    append = out.extend
+    for by in range(ph >> 2):
+        base = by * 4 * stride
+        b0 = base
+        b1 = base + stride
+        b2 = base + 2 * stride
+        b3 = base + 3 * stride
+        for bx in range(blocks_w):
+            off = bx << 4
+            append(
+                _color_block(
+                    data[b0 + off : b0 + off + 16],
+                    data[b1 + off : b1 + off + 16],
+                    data[b2 + off : b2 + off + 16],
+                    data[b3 + off : b3 + off + 16],
+                )
+            )
+    return bytes(out)
+
+
+def encode_dxt5_rgba(rgba_bytes: bytes, width: int, height: int) -> bytes:
+    """Compress an RGBA byte buffer to BC3/DXT5 (interpolated alpha + DXT1 colour).
+
+    Each block is 16 bytes: an 8 byte DXT5 alpha block followed by an 8 byte
+    DXT1 colour block, so the result is 1 byte per pixel.
+    """
+    need = _validate(rgba_bytes, width, height)
+    data, pw, ph = _pad_to_multiple_of_four(bytes(rgba_bytes[:need]), width, height)
+
+    blocks_w = pw >> 2
+    stride = pw * 4
+    out = bytearray()
+    append = out.extend
+    for by in range(ph >> 2):
+        base = by * 4 * stride
+        b0 = base
+        b1 = base + stride
+        b2 = base + 2 * stride
+        b3 = base + 3 * stride
+        for bx in range(blocks_w):
+            off = bx << 4
+            r0 = data[b0 + off : b0 + off + 16]
+            r1 = data[b1 + off : b1 + off + 16]
+            r2 = data[b2 + off : b2 + off + 16]
+            r3 = data[b3 + off : b3 + off + 16]
+            append(_alpha_block(r0, r1, r2, r3))
+            append(_color_block(r0, r1, r2, r3))
+    return bytes(out)
+
+
+def _meaningful_alpha(image: Image.Image) -> bool:
+    """True when more than ~0.5% of pixels are not effectively opaque."""
+    if "A" not in image.getbands():
+        return False
+    alpha = image.getchannel("A")
+    low, _high = alpha.getextrema()
+    if low >= 250:
+        return False
+    histogram = alpha.histogram()
+    transparent = sum(histogram[:250])
+    total = image.width * image.height
+    if total <= 0:
+        return False
+    return transparent * 200 > total
+
+
+def prepare_texture_mipmaps(
+    image: Image.Image,
+    max_dim: int,
+    generate_mipmaps: bool = True,
+) -> tuple[int, int, bool, list[bytes]]:
+    """Normalise a texture for TXD storage.
+
+    Returns ``(width, height, has_alpha, [rgba_level0, ...])`` where the
+    dimensions are powers of two no larger than ``max_dim`` and every level is
+    a tightly packed RGBA byte string.
+    """
+    if image is None:
+        raise ValueError("image is required")
+
+    converted = image.convert("RGBA")
+    target_w = nearest_power_of_two(converted.width, max_dim)
+    target_h = nearest_power_of_two(converted.height, max_dim)
+    if (target_w, target_h) != converted.size:
+        converted = converted.resize((target_w, target_h), Image.LANCZOS)
+
+    has_alpha = _meaningful_alpha(converted)
+    levels = [converted.tobytes()]
+
+    if generate_mipmaps:
+        width, height = target_w, target_h
+        current = converted
+        while width > 1 or height > 1:
+            width = max(width >> 1, 1)
+            height = max(height >> 1, 1)
+            current = current.resize((width, height), Image.LANCZOS)
+            levels.append(current.tobytes())
+
+    return target_w, target_h, has_alpha, levels

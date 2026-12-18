@@ -37,6 +37,9 @@ import {
 } from "../options";
 import { PlaylistDialog } from "./PlaylistDialog";
 const FlpConverterView = lazy(() => import("./FlpConverterView").then((m) => ({ default: m.FlpConverterView })));
+const RenderWareConverterView = lazy(() =>
+  import("./RenderWareConverterView").then((m) => ({ default: m.RenderWareConverterView })),
+);
 import { StoryTermsModal } from "./StoryTermsModal";
 import { type QueueItem, createQueueItems } from "./converter/queueUtils";
 import { ConverterQueue } from "./converter/ConverterQueue";
@@ -52,6 +55,7 @@ import {
   isPinterestNotificationRoute,
   socialPhotoPlatform,
   normalizeDroppedPath,
+  isRenderWareDropPath,
 } from "./converter/routeUtils";
 
 export { isEphemeralStoryUrl, groupIndexesByPreset };
@@ -104,9 +108,10 @@ export function ConverterView({
   onNavigateToProgress?: (source?: string) => void;
 }) {
   const [source, setSource] = useState("");
-  const [converterTab, setConverterTab] = useState<"media" | "flp">("media");
+  const [converterTab, setConverterTab] = useState<"media" | "flp" | "renderware">("media");
   const [showStoryTermsModal, setShowStoryTermsModal] = useState(false);
   const [droppedFlpPath, setDroppedFlpPath] = useState<string>("");
+  const [droppedRwPath, setDroppedRwPath] = useState<string>("");
   const [playlist, setPlaylist] = useState<PlaylistCatalog | null>(null);
   const [loadingPlaylist, setLoadingPlaylist] = useState(false);
   const [notesOpen, setNotesOpen] = useState(false);
@@ -844,8 +849,24 @@ export function ConverterView({
                   } else {
                     onStatusRef.current("Please drop a valid .flp or .als project file.");
                   }
+                } else if (converterTabRef.current === "renderware") {
+                  const renderware = event.payload.paths.find((p) => isRenderWareDropPath(p));
+                  if (renderware) {
+                    setDroppedRwPath(renderware);
+                  } else {
+                    onStatusRef.current("Please drop a 3D model or a .dff/.txd RenderWare file.");
+                  }
                 } else {
-                  void handleDroppedPathsRef.current(event.payload.paths);
+                  // 3D sources and RenderWare containers have their own tab, so a
+                  // drop of either one switches there instead of queueing media.
+                  const renderware = event.payload.paths.find((p) => isRenderWareDropPath(p));
+                  if (renderware) {
+                    setDroppedRwPath(renderware);
+                    setConverterTab("renderware");
+                    onStatusRef.current(`Opened ${renderware.replace(/^.*[\\/]/, "")} in the 3D / RenderWare tools.`);
+                  } else {
+                    void handleDroppedPathsRef.current(event.payload.paths);
+                  }
                 }
               }
             }
@@ -1120,9 +1141,24 @@ export function ConverterView({
             Producer Suite
           </span>
         </button>
+        <button
+          type="button"
+          aria-pressed={converterTab === "renderware"}
+          onClick={() => setConverterTab("renderware")}
+          className={"inline-flex items-center gap-2 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors " + (converterTab === "renderware" ? "bg-white/[0.09] text-white" : "text-zinc-500 hover:text-zinc-300")}
+        >
+          <span>3D / RenderWare</span>
+          <span className="rounded px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wider border border-cyan-500/30 bg-cyan-500/10 text-cyan-300">
+            DFF / TXD
+          </span>
+        </button>
       </div>
 
-      {converterTab === "flp" ? (
+      {converterTab === "renderware" ? (
+        <Suspense fallback={<div className="p-6 text-xs text-zinc-500">Loading 3D tools...</div>}>
+          <RenderWareConverterView onStatus={onStatus} initialFilePath={droppedRwPath} />
+        </Suspense>
+      ) : converterTab === "flp" ? (
         <Suspense fallback={<div className="p-6 text-xs text-zinc-500">Loading DAW tools...</div>}>
           <FlpConverterView onStatus={onStatus} initialFilePath={droppedFlpPath} />
         </Suspense>

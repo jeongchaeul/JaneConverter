@@ -337,3 +337,120 @@ pub struct AlsMigrationResult {
     #[serde(default)]
     pub backup_path: Option<String>,
 }
+
+/// Headless Blender environment used by the RenderWare pipeline.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RwBlenderInfo {
+    pub available: bool,
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub mmd_tools: bool,
+    #[serde(default)]
+    pub dragonff: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RwTextureInfo {
+    pub name: String,
+    #[serde(default)]
+    pub mask_name: String,
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+    #[serde(default)]
+    pub depth: u32,
+    #[serde(default)]
+    pub mipmap_count: u32,
+    #[serde(default)]
+    pub d3d_format: String,
+    #[serde(default)]
+    pub has_alpha: bool,
+    #[serde(default)]
+    pub is_power_of_two: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RwInspectResult {
+    pub path: String,
+    #[serde(default)]
+    pub file_type: String,
+    #[serde(default)]
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub rw_version_hex: String,
+    #[serde(default)]
+    pub rw_version_label: String,
+    #[serde(default)]
+    pub is_gtasa_compatible: bool,
+    #[serde(default)]
+    pub platform_id: u32,
+    #[serde(default)]
+    pub clump_count: u32,
+    #[serde(default)]
+    pub frame_count: u32,
+    #[serde(default)]
+    pub geometry_count: u32,
+    #[serde(default)]
+    pub atomic_count: u32,
+    #[serde(default)]
+    pub vertex_count: u64,
+    #[serde(default)]
+    pub triangle_count: u64,
+    #[serde(default)]
+    pub material_names: Vec<String>,
+    #[serde(default)]
+    pub texture_names: Vec<String>,
+    #[serde(default)]
+    pub textures: Vec<RwTextureInfo>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    #[serde(default)]
+    pub errors: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RwConvertResult {
+    pub success: bool,
+    #[serde(default)]
+    pub input_path: String,
+    #[serde(default)]
+    pub dff_path: String,
+    #[serde(default)]
+    pub txd_path: String,
+    #[serde(default)]
+    pub dff_size_bytes: u64,
+    #[serde(default)]
+    pub txd_size_bytes: u64,
+    #[serde(default)]
+    pub max_size_bytes: u64,
+    #[serde(default)]
+    pub within_size_budget: bool,
+    #[serde(default)]
+    pub vertex_count: u64,
+    #[serde(default)]
+    pub triangle_count: u64,
+    #[serde(default)]
+    pub texture_count: u32,
+    #[serde(default)]
+    pub decimation_ratio: f64,
+    #[serde(default)]
+    pub texture_max_dim: u32,
+    #[serde(default)]
+    pub backend_used: String,
+    #[serde(default)]
+    pub verified: bool,
+    #[serde(default)]
+    pub preview_verified: bool,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}

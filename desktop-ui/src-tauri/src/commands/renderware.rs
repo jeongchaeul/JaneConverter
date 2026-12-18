@@ -1,0 +1,262 @@
+use crate::model::{RwBlenderInfo, RwConvertResult, RwInspectResult};
+use crate::paths::{find_python, packaged_engine, project_root};
+use rfd::FileDialog;
+use std::process::Command;
+use std::time::Duration;
+
+const RW_DETECT_TIMEOUT: Duration = Duration::from_secs(30);
+const RW_INSPECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Headless Blender start-up, import, decimation and the DFF/TXD write can run
+/// well past the 30 second engine budget, so the conversion gets its own limit.
+const RW_CONVERT_TIMEOUT: Duration = Duration::from_secs(180);
+
+const RW_MODEL_EXTENSIONS: &[&str] = &[
+    "pmx", "pmd", "fbx", "obj", "glb", "gltf", "dae", "stl", "ply", "blend",
+];
+
+#[tauri::command]
+pub async fn choose_3d_model_file() -> Option<String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        FileDialog::new()
+            .set_title(
+                "Choose 3D Model (.pmx, .pmd, .fbx, .obj, .glb, .gltf, .dae, .stl, .ply, .blend)",
+            )
+            .add_filter(
+                "3D Model (*.pmx;*.pmd;*.fbx;*.obj;*.glb;*.gltf;*.dae;*.stl;*.ply;*.blend)",
+                RW_MODEL_EXTENSIONS,
+            )
+            .add_filter("MMD Model (*.pmx;*.pmd)", &["pmx", "pmd"])
+            .add_filter("Blender Scene (*.blend)", &["blend"])
+            .add_filter(
+                "Wavefront / FBX / glTF (*.obj;*.fbx;*.glb;*.gltf)",
+                &["obj", "fbx", "glb", "gltf"],
+            )
+            .pick_file()
+            .map(|path| path.display().to_string())
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+#[tauri::command]
+pub async fn choose_rw_file() -> Option<String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        FileDialog::new()
+            .set_title("Choose RenderWare file (.dff, .txd)")
+            .add_filter("RenderWare File (*.dff;*.txd)", &["dff", "txd"])
+            .add_filter("RenderWare Model (*.dff)", &["dff"])
+            .add_filter("RenderWare Texture Dictionary (*.txd)", &["txd"])
+            .pick_file()
+            .map(|path| path.display().to_string())
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+async fn run_rw_engine_json<T: serde::de::DeserializeOwned + Send + 'static>(
+    args: Vec<String>,
+    timeout: Duration,
+    run_context: &'static str,
+    exit_label: &'static str,
+    parse_context: &'static str,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let engine = find_python();
+        let mut command = Command::new(&engine);
+        if !packaged_engine(&engine) {
+            command.args(["run", "--locked", "janeconverter"]);
+        }
+        command.args(&args).current_dir(project_root());
+        let output = crate::process::bounded_output(
+            &mut command,
+            timeout,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .map_err(|error| format!("{run_context}: {error}"))?;
+        if !output.status.success() {
+            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&output.stdout) {
+                if let Some(err_msg) = val.get("error").and_then(|v| v.as_str()) {
+                    if !err_msg.trim().is_empty() {
+                        return Err(err_msg.trim().to_string());
+                    }
+                }
+            }
+            let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(if detail.is_empty() {
+                format!("{exit_label} exited with status {}.", output.status)
+            } else {
+                detail
+            });
+        }
+        serde_json::from_slice(&output.stdout).map_err(|error| format!("{parse_context}: {error}"))
+    })
+    .await
+    .map_err(|e| format!("Task execution error: {e}"))?
+}
+
+fn rw_convert_args(
+    source: &str,
+    output_dir: Option<&str>,
+    max_size_mb: Option<f64>,
+    blender_path: Option<&str>,
+    verify_preview: bool,
+) -> Vec<String> {
+    let mut args = vec![format!("--rw-convert={}", source.trim())];
+    if let Some(dir) = output_dir {
+        if !dir.trim().is_empty() {
+            args.push(format!("--rw-output-dir={}", dir.trim()));
+        }
+    }
+    if let Some(value) = max_size_mb {
+        if value.is_finite() && value > 0.0 {
+            args.push(format!("--rw-max-size-mb={value}"));
+        }
+    }
+    if let Some(path) = blender_path {
+        if !path.trim().is_empty() {
+            args.push(format!("--rw-blender-path={}", path.trim()));
+        }
+    }
+    if verify_preview {
+        args.push("--rw-verify-preview".to_string());
+    }
+    args
+}
+
+#[tauri::command]
+pub async fn rw_detect_blender(custom_path: Option<String>) -> Result<RwBlenderInfo, String> {
+    let mut args = vec!["--rw-blender-detect".to_string()];
+    if let Some(ref path) = custom_path {
+        if !path.trim().is_empty() {
+            args.push(format!("--rw-blender-path={}", path.trim()));
+        }
+    }
+    run_rw_engine_json(
+        args,
+        RW_DETECT_TIMEOUT,
+        "Could not detect Blender for the RenderWare pipeline",
+        "RenderWare Blender detector",
+        "Could not read RenderWare Blender detector output",
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn rw_inspect(path: String) -> Result<RwInspectResult, String> {
+    run_rw_engine_json(
+        vec![format!("--rw-inspect={path}")],
+        RW_INSPECT_TIMEOUT,
+        "Could not inspect RenderWare file",
+        "RenderWare inspector",
+        "Could not read RenderWare inspector output",
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn rw_convert(
+    source: String,
+    output_dir: Option<String>,
+    max_size_mb: Option<f64>,
+    blender_path: Option<String>,
+    verify_preview: Option<bool>,
+) -> Result<RwConvertResult, String> {
+    let args = rw_convert_args(
+        &source,
+        output_dir.as_deref(),
+        max_size_mb,
+        blender_path.as_deref(),
+        verify_preview.unwrap_or(false),
+    );
+    run_rw_engine_json(
+        args,
+        RW_CONVERT_TIMEOUT,
+        "Could not convert 3D model to RenderWare",
+        "RenderWare converter",
+        "Could not read RenderWare converter output",
+    )
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn convert_args_skip_blank_optionals() {
+        let args = rw_convert_args(
+            " D:\\Models\\Hero.pmx ",
+            Some("   "),
+            Some(0.0),
+            Some(""),
+            false,
+        );
+        assert_eq!(args, vec!["--rw-convert=D:\\Models\\Hero.pmx"]);
+    }
+
+    #[test]
+    fn convert_args_carry_every_explicit_flag() {
+        let args = rw_convert_args(
+            "D:\\Models\\Hero.pmx",
+            Some(" D:\\out "),
+            Some(3.2),
+            Some(" C:\\Program Files\\Blender\\blender.exe "),
+            true,
+        );
+        assert_eq!(
+            args,
+            vec![
+                "--rw-convert=D:\\Models\\Hero.pmx",
+                "--rw-output-dir=D:\\out",
+                "--rw-max-size-mb=3.2",
+                "--rw-blender-path=C:\\Program Files\\Blender\\blender.exe",
+                "--rw-verify-preview",
+            ]
+        );
+    }
+
+    #[test]
+    fn inspect_result_serializes_as_camel_case() {
+        let payload = serde_json::to_value(RwInspectResult {
+            path: "hero.dff".into(),
+            file_type: "dff".into(),
+            size_bytes: 1024,
+            rw_version_hex: "0x36003".into(),
+            rw_version_label: "RW 3.6.0.3".into(),
+            is_gtasa_compatible: true,
+            platform_id: 0,
+            clump_count: 1,
+            vertex_count: 4661,
+            triangle_count: 3120,
+            texture_names: vec!["hero".into()],
+            warnings: vec!["w".into()],
+            ..Default::default()
+        })
+        .expect("serialize inspect result");
+        assert_eq!(payload["isGtasaCompatible"], true);
+        assert_eq!(payload["rwVersionHex"], "0x36003");
+        assert_eq!(payload["textureNames"][0], "hero");
+        assert_eq!(payload["triangleCount"], 3120);
+    }
+
+    #[test]
+    fn convert_result_deserializes_from_python_camel_case() {
+        let parsed: RwConvertResult = serde_json::from_str(
+            r#"{"success":true,"inputPath":"hero.pmx","dffPath":"hero.dff","txdPath":"hero.txd","dffSizeBytes":1000,"txdSizeBytes":2000,"maxSizeBytes":3355443,"withinSizeBudget":true,"vertexCount":4661,"triangleCount":3120,"textureCount":4,"decimationRatio":0.65,"textureMaxDim":512,"backendUsed":"blender-mmd_tools","verified":true,"previewVerified":false,"warnings":[],"error":null}"#,
+        )
+        .expect("parse convert result");
+        assert!(parsed.success);
+        assert!(parsed.within_size_budget);
+        assert_eq!(parsed.backend_used, "blender-mmd_tools");
+        assert_eq!(parsed.decimation_ratio, 0.65);
+        assert!(parsed.error.is_none());
+    }
+
+    #[test]
+    fn convert_timeout_leaves_room_for_headless_blender() {
+        assert!(RW_CONVERT_TIMEOUT.as_secs() >= 180);
+        assert!(RW_CONVERT_TIMEOUT > RW_INSPECT_TIMEOUT);
+    }
+}

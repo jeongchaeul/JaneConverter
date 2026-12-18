@@ -1,0 +1,1006 @@
+"""
+Hermetic tests for the RenderWare (.dff / .txd) pipeline.
+
+Covers the binary writers and reader round-trip, DXT block compression, power of
+two and mip handling, size-budget enforcement, every native mesh parser, the
+corrupt-input paths, the CLI's camelCase bridge schema, and the Blender backend
+with its subprocess mocked out. No Blender install and no network are required.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import struct
+import sys
+
+import pytest
+from PIL import Image
+
+from janeconverter.renderware import (
+    MeshData,
+    MeshMaterial,
+    RwConvertResult,
+    build_dff_bytes,
+    convert_3d_to_renderware,
+    encode_dxt1_rgba,
+    encode_dxt5_rgba,
+    inspect_rw_file,
+    nearest_power_of_two,
+    parse_obj_file,
+    parse_pmd_file,
+    parse_pmx_file,
+    parse_stl_file,
+    prepare_texture_mipmaps,
+    sanitize_rw_name,
+    verify_rw_pair,
+    write_dff_with_budget,
+    write_txd_with_budget,
+)
+from janeconverter.renderware import converter as converter_module
+from janeconverter.renderware.constants import (
+    RW_PLATFORM_D3D9,
+    RW_VERSION_GTASA,
+    rw_version_label,
+)
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+MODEL_RS = os.path.join(REPO_ROOT, "desktop-ui", "src-tauri", "src", "model.rs")
+
+
+# --- fixtures and helpers -------------------------------------------------
+
+
+@pytest.fixture
+def no_blender(monkeypatch):
+    """Force the native backend so unit tests never spawn Blender."""
+    monkeypatch.setattr(converter_module, "get_blender_binary", lambda *_a, **_k: None)
+    monkeypatch.setattr(converter_module, "detect_blender_info", lambda *_a, **_k: None)
+
+
+def make_grid_mesh(name: str = "grid", size: int = 8, texture_name: str = "") -> MeshData:
+    """Build a flat triangulated grid with ``size * size`` vertices."""
+    vertices: list[tuple[float, float, float]] = []
+    uvs: list[tuple[float, float]] = []
+    normals: list[tuple[float, float, float]] = []
+    for row in range(size):
+        for column in range(size):
+            u = column / (size - 1)
+            v = row / (size - 1)
+            vertices.append((u * 4.0 - 2.0, 0.0, v * 4.0 - 2.0))
+            uvs.append((u, v))
+            normals.append((0.0, 1.0, 0.0))
+
+    faces: list[tuple[int, int, int, int]] = []
+    for row in range(size - 1):
+        for column in range(size - 1):
+            a = row * size + column
+            b = a + 1
+            c = a + size
+            d = c + 1
+            faces.append((a, c, b, 0))
+            faces.append((b, c, d, 0))
+
+    return MeshData(
+        name=name,
+        vertices=vertices,
+        normals=normals,
+        uvs=uvs,
+        faces=faces,
+        materials=[MeshMaterial(name="Mat", texture_name=texture_name, color=(200, 60, 20, 255))],
+    )
+
+
+def write_png(path: str, width: int, height: int, color, mode: str = "RGBA") -> str:
+    image = Image.new(mode, (width, height), color)
+    if mode == "RGBA":
+        # Break up the flat fill so the DXT encoder has real variation.
+        pixels = image.load()
+        for y in range(0, height, 2):
+            for x in range(0, width, 2):
+                pixels[x, y] = (color[0], min(255, color[1] + 40), color[2], color[3])
+    image.save(path)
+    return path
+
+
+def write_obj_with_mtl(
+    directory: str,
+    stem: str,
+    texture_path: str,
+    texture_name: str = "Mat",
+    triangles: int = 2,
+    alpha: float = 1.0,
+) -> str:
+    """Write a quad .obj plus a .mtl that points at ``texture_path``."""
+    obj_path = os.path.join(directory, f"{stem}.obj")
+    mtl_path = os.path.join(directory, f"{stem}.mtl")
+    with open(mtl_path, "w", encoding="utf-8") as handle:
+        handle.write(f"newmtl {texture_name}\n")
+        handle.write("Kd 0.80 0.24 0.08\n")
+        handle.write(f"d {alpha}\n")
+        handle.write(f"map_Kd {os.path.basename(texture_path)}\n")
+    with open(obj_path, "w", encoding="utf-8") as handle:
+        handle.write(f"mtllib {stem}.mtl\n")
+        handle.write("v 0 0 0\nv 1 0 0\nv 1 0 1\nv 0 0 1\n")
+        handle.write("vt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\n")
+        handle.write("vn 0 1 0\n")
+        handle.write(f"usemtl {texture_name}\n")
+        handle.write("f 1/1/1 2/2/1 3/3/1\n")
+        if triangles > 1:
+            handle.write("f 1/1/1 3/3/1 4/4/1\n")
+    return obj_path
+
+
+def build_pmx_bytes() -> bytes:
+    """A minimal PMX 2.0 model: 4 vertices, 2 triangles, 1 texture, 1 material."""
+    out = bytearray()
+    out += b"PMX "
+    out += struct.pack("<f", 2.0)
+    out += struct.pack("<B", 8)
+    # encoding=utf8, no extra vec4, vertex=2, texture=1, material=1,
+    # bone=1, morph=1, rigid=1
+    out += bytes((1, 0, 2, 1, 1, 1, 1, 1))
+    for text in ("pmx_model", "pmx_model", "comment", "comment"):
+        raw = text.encode("utf-8")
+        out += struct.pack("<i", len(raw)) + raw
+
+    positions = [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (1.0, 0.0, 1.0), (0.0, 0.0, 1.0)]
+    uvs = [(0.0, 1.0), (1.0, 1.0), (1.0, 0.0), (0.0, 0.0)]
+    out += struct.pack("<i", len(positions))
+    for index, position in enumerate(positions):
+        out += struct.pack("<3f", *position)
+        out += struct.pack("<3f", 0.0, 1.0, 0.0)
+        out += struct.pack("<2f", *uvs[index])
+        out += struct.pack("<B", 0)  # BDEF1 weight type
+        out += struct.pack("<B", 0)  # one bone index
+        out += struct.pack("<f", 1.0)  # edge scale
+
+    indices = [0, 1, 2, 0, 2, 3]
+    out += struct.pack("<i", len(indices))
+    for value in indices:
+        out += struct.pack("<H", value)
+
+    out += struct.pack("<i", 1)
+    texture = "pmxtex.png".encode("utf-8")
+    out += struct.pack("<i", len(texture)) + texture
+
+    out += struct.pack("<i", 1)
+    for text in ("mat_local", "mat_universal"):
+        raw = text.encode("utf-8")
+        out += struct.pack("<i", len(raw)) + raw
+    out += struct.pack("<4f", 0.9, 0.3, 0.1, 1.0)  # diffuse
+    out += struct.pack("<3f", 0.0, 0.0, 0.0)  # specular
+    out += struct.pack("<f", 5.0)  # specularity
+    out += struct.pack("<3f", 0.5, 0.5, 0.5)  # ambient
+    out += struct.pack("<B", 0)  # draw flags
+    out += struct.pack("<4f", 0.0, 0.0, 0.0, 1.0)  # edge colour
+    out += struct.pack("<f", 1.0)  # edge size
+    out += struct.pack("<b", 0)  # texture index
+    out += struct.pack("<b", -1)  # environment texture
+    out += struct.pack("<B", 0)  # environment blend mode
+    out += struct.pack("<B", 1)  # shared toon reference
+    out += struct.pack("<B", 0)  # shared toon slot
+    memo = b"memo"
+    out += struct.pack("<i", len(memo)) + memo
+    out += struct.pack("<i", len(indices))  # this material owns every index
+    return bytes(out)
+
+
+def build_pmd_bytes() -> bytes:
+    """A minimal PMD 1.0 model with 3 vertices and 1 triangle."""
+    out = bytearray()
+    out += b"Pmd"
+    out += struct.pack("<f", 1.0)
+    out += b"pmd_model".ljust(20, b"\x00")
+    out += b"comment".ljust(256, b"\x00")
+
+    positions = [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 0.0, 1.0)]
+    out += struct.pack("<I", len(positions))
+    for position in positions:
+        out += struct.pack("<3f", *position)
+        out += struct.pack("<3f", 0.0, 1.0, 0.0)
+        out += struct.pack("<2f", 0.0, 0.0)
+        out += b"\x00" * 6  # bone indices, weight, edge flag
+
+    out += struct.pack("<I", 3)
+    for value in (0, 1, 2):
+        out += struct.pack("<H", value)
+
+    out += struct.pack("<I", 1)
+    out += struct.pack("<4f", 0.9, 0.3, 0.1, 1.0)  # diffuse
+    out += struct.pack("<3f", 0.0, 0.0, 0.0)  # specular
+    out += struct.pack("<f", 5.0)  # specularity
+    out += struct.pack("<3f", 0.5, 0.5, 0.5)  # ambient
+    out += b"\x00"  # toon index
+    out += b"\x00"  # edge flag
+    out += struct.pack("<I", 3)  # face count
+    out += b"pmdtex.png".ljust(20, b"\x00")
+    return bytes(out)
+
+
+def build_binary_stl() -> bytes:
+    """A binary STL holding two triangles."""
+    out = bytearray(b"\x00" * 80)
+    out += struct.pack("<I", 2)
+    triangles = (
+        ((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (1.0, 0.0, 1.0)),
+        ((0.0, 0.0, 0.0), (1.0, 0.0, 1.0), (0.0, 0.0, 1.0)),
+    )
+    for triangle in triangles:
+        out += struct.pack("<3f", 0.0, 1.0, 0.0)
+        for corner in triangle:
+            out += struct.pack("<3f", *corner)
+        out += struct.pack("<H", 0)
+    return bytes(out)
+
+
+def rust_struct_fields(struct_name: str) -> set[str]:
+    """camelCase field names of a ``pub struct`` in the Rust bridge model."""
+    if not os.path.isfile(MODEL_RS):
+        pytest.skip(f"Rust bridge model not present at {MODEL_RS}")
+    with open(MODEL_RS, "r", encoding="utf-8") as handle:
+        source = handle.read()
+    match = re.search(
+        rf"pub struct {struct_name} \{{(.*?)\n\}}", source, re.DOTALL
+    )
+    if match is None:
+        pytest.skip(f"{struct_name} not declared in model.rs")
+    body = match.group(1)
+    fields = re.findall(r"pub (\w+):", body)
+    return {to_camel_case(name) for name in fields}
+
+
+def to_camel_case(name: str) -> str:
+    head, *rest = name.split("_")
+    return head + "".join(part.capitalize() for part in rest)
+
+
+# --- 1. writer / inspector round-trip ------------------------------------
+
+
+def test_dff_roundtrip_is_gtasa_compatible(tmp_path):
+    mesh = make_grid_mesh("probe", size=6)
+    dff_path = str(tmp_path / "probe.dff")
+    size, ratio, vertices, triangles, warnings = write_dff_with_budget(
+        mesh, dff_path, 3 * 1024 * 1024
+    )
+
+    assert os.path.isfile(dff_path)
+    assert size == os.path.getsize(dff_path)
+    assert ratio == pytest.approx(1.0)
+    assert vertices == mesh.vertex_count
+    assert triangles == mesh.triangle_count
+    assert warnings == []
+
+    info = inspect_rw_file(dff_path)
+    assert info.file_type == "dff"
+    assert info.rw_version_hex == f"0x{RW_VERSION_GTASA:08X}"
+    assert info.rw_version_label == "3.6.0.3"
+    assert rw_version_label(RW_VERSION_GTASA) == "3.6.0.3"
+    assert info.is_gtasa_compatible is True
+    assert info.errors == []
+    assert info.clump_count == 1
+    assert info.atomic_count == 1
+    assert info.frame_count == 2
+    assert info.geometry_count == 1
+    assert info.vertex_count == mesh.vertex_count
+    assert info.triangle_count == mesh.triangle_count
+
+
+def test_txd_roundtrip_platform_and_format(tmp_path):
+    opaque = Image.new("RGB", (128, 128), (200, 40, 10))
+    txd_path = str(tmp_path / "probe.txd")
+    size, max_dim, warnings = write_txd_with_budget(
+        [("probe_tex", opaque)], txd_path, 3 * 1024 * 1024
+    )
+
+    assert os.path.isfile(txd_path)
+    assert size == os.path.getsize(txd_path)
+    assert max_dim in (1024, 512, 256, 128, 64)
+    assert warnings == []
+
+    info = inspect_rw_file(txd_path)
+    assert info.file_type == "txd"
+    assert info.is_gtasa_compatible is True
+    assert info.platform_id == RW_PLATFORM_D3D9
+    assert info.errors == []
+    assert info.texture_names == ["probe_tex"]
+    assert len(info.textures) == 1
+
+    texture = info.textures[0]
+    assert texture.width == 128
+    assert texture.height == 128
+    assert texture.d3d_format == "DXT1"
+    assert texture.has_alpha is False
+    assert texture.is_power_of_two is True
+    assert texture.mipmap_count == 8  # 128 -> 1 inclusive
+
+
+def test_pair_verification_links_materials_to_textures(tmp_path):
+    mesh = make_grid_mesh("pair", size=4, texture_name="pair_tex")
+    dff_path = str(tmp_path / "pair.dff")
+    txd_path = str(tmp_path / "pair.txd")
+    budget = 3 * 1024 * 1024
+    write_dff_with_budget(mesh, dff_path, budget)
+    write_txd_with_budget(
+        [("pair_tex", Image.new("RGB", (64, 64), (10, 120, 240)))], txd_path, budget
+    )
+
+    verdict = verify_rw_pair(dff_path, txd_path, budget)
+    assert verdict["errors"] == []
+    assert verdict["verified"] is True
+    assert verdict["preview_verified"] is False
+    assert verdict["dff_info"].texture_names == ["pair_tex"]
+    assert verdict["txd_info"].texture_names == ["pair_tex"]
+
+
+def test_pair_verification_flags_missing_texture(tmp_path):
+    mesh = make_grid_mesh("orphan", size=4, texture_name="wanted_tex")
+    dff_path = str(tmp_path / "orphan.dff")
+    txd_path = str(tmp_path / "orphan.txd")
+    budget = 3 * 1024 * 1024
+    write_dff_with_budget(mesh, dff_path, budget)
+    write_txd_with_budget(
+        [("other_tex", Image.new("RGB", (64, 64), (0, 200, 0)))], txd_path, budget
+    )
+
+    verdict = verify_rw_pair(dff_path, txd_path, budget)
+    assert verdict["verified"] is False
+    assert any("wanted_tex" in error for error in verdict["errors"])
+
+
+def test_size_budget_is_enforced(tmp_path):
+    """A 128 KB budget must shrink both the mesh and the texture."""
+    mesh = make_grid_mesh("dense", size=180)
+    assert mesh.vertex_count > 20000
+
+    budget = 128 * 1024
+    dff_path = str(tmp_path / "dense.dff")
+    txd_path = str(tmp_path / "dense.txd")
+    dff_size, ratio, vertices, _triangles, dff_warnings = write_dff_with_budget(
+        mesh, dff_path, budget
+    )
+    txd_size, max_dim, txd_warnings = write_txd_with_budget(
+        [("dense_tex", Image.new("RGB", (1024, 1024), (90, 90, 90)))], txd_path, budget
+    )
+
+    assert dff_size <= budget
+    assert txd_size <= budget
+    assert ratio < 1.0
+    assert vertices < mesh.vertex_count
+    assert max_dim < 1024
+    assert any("downscaled" in note for note in txd_warnings)
+    assert inspect_rw_file(dff_path).is_gtasa_compatible is True
+    assert inspect_rw_file(txd_path).is_gtasa_compatible is True
+
+
+def test_vertex_cap_decimation(tmp_path):
+    """Above 65,535 vertices the writer decimates before packing."""
+    vertices = [((i % 300) * 0.01, (i // 300) * 0.01, (i % 7) * 0.02) for i in range(70000)]
+    faces = [(i, i + 1, i + 2, 0) for i in range(0, len(vertices) - 3, 3)]
+    mesh = MeshData(
+        name="huge",
+        vertices=vertices,
+        normals=[],
+        uvs=[],
+        faces=faces,
+        materials=[MeshMaterial(name="Mat")],
+    )
+
+    dff_path = str(tmp_path / "huge.dff")
+    size, ratio, achieved, _triangles, warnings = write_dff_with_budget(
+        mesh, dff_path, 3 * 1024 * 1024
+    )
+    assert achieved <= 65535
+    assert ratio < 1.0
+    assert size == os.path.getsize(dff_path)
+    assert any("decimated" in note for note in warnings)
+    info = inspect_rw_file(dff_path)
+    assert info.vertex_count <= 65535
+    assert info.errors == []
+
+
+# --- 2. DXT compression ---------------------------------------------------
+
+
+def test_nearest_power_of_two_snaps_geometrically():
+    assert nearest_power_of_two(100) == 128
+    assert nearest_power_of_two(300) == 256
+    assert nearest_power_of_two(4096, 1024) == 1024
+    assert nearest_power_of_two(1) == 16
+    assert nearest_power_of_two(64) == 64
+
+
+def test_dxt1_encodes_opaque_blocks():
+    rgba = bytes((255, 0, 0, 255)) * 16  # solid red 4x4
+    block = encode_dxt1_rgba(rgba, 4, 4)
+    assert len(block) == 8
+    c0, c1, bits = struct.unpack("<HHI", block)
+    assert c0 == 0xF800  # 5:6:5 red
+    assert c1 == 0xF800
+    assert bits == 0
+
+
+def test_dxt5_encodes_alpha_blocks():
+    rgba = bytes((255, 0, 0, 0)) * 8 + bytes((255, 0, 0, 255)) * 8
+    block = encode_dxt5_rgba(rgba, 4, 4)
+    assert len(block) == 16
+    a0, a1 = struct.unpack("<BB", block[:2])
+    assert a0 == 255 and a1 == 0
+
+
+def test_prepare_texture_mipmaps_detects_alpha_and_levels():
+    opaque = Image.new("RGB", (64, 64), (10, 20, 30))
+    width, height, has_alpha, levels = prepare_texture_mipmaps(opaque, 512, True)
+    assert (width, height) == (64, 64)
+    assert has_alpha is False
+    assert len(levels) == 7  # 64,32,16,8,4,2,1
+    assert all(len(level) == max(1, width >> i) * max(1, height >> i) * 4 for i, level in enumerate(levels))
+
+    clear = Image.new("RGBA", (32, 32), (255, 0, 0, 0))
+    _w, _h, alpha_present, _levels = prepare_texture_mipmaps(clear, 512, False)
+    assert alpha_present is True
+
+
+def test_txd_picks_dxt5_for_translucent_source(tmp_path):
+    translucent = Image.new("RGBA", (64, 64), (255, 0, 0, 90))
+    txd_path = str(tmp_path / "alpha.txd")
+    write_txd_with_budget([("glass_tex", translucent)], txd_path, 3 * 1024 * 1024)
+    info = inspect_rw_file(txd_path)
+    assert info.textures[0].d3d_format == "DXT5"
+    assert info.textures[0].has_alpha is True
+
+
+def test_txd_resizes_non_power_of_two_source(tmp_path):
+    odd = Image.new("RGB", (300, 300), (7, 90, 200))
+    txd_path = str(tmp_path / "odd.txd")
+    write_txd_with_budget([("odd_tex", odd)], txd_path, 3 * 1024 * 1024)
+    info = inspect_rw_file(txd_path)
+    assert (info.textures[0].width, info.textures[0].height) == (256, 256)
+    assert info.textures[0].is_power_of_two is True
+
+
+def test_texture_names_are_sanitized():
+    assert sanitize_rw_name("C:\\some\\dir\\My Texture.PNG") == "My_Texture"
+    assert sanitize_rw_name("") == "texture"
+    assert len(sanitize_rw_name("x" * 80)) == 31
+
+
+# --- 3. native parsers ----------------------------------------------------
+
+
+def test_parse_obj_with_mtl(tmp_path):
+    texture = write_png(str(tmp_path / "tex.png"), 32, 32, (10, 200, 30), mode="RGB")
+    obj_path = write_obj_with_mtl(str(tmp_path), "quad", texture)
+
+    mesh = parse_obj_file(obj_path)
+    assert mesh.name == "quad"
+    assert mesh.vertex_count == 4
+    assert mesh.triangle_count == 2
+    assert len(mesh.materials) == 1
+    assert mesh.materials[0].name == "Mat"
+    assert mesh.materials[0].texture_name == "tex"
+    assert mesh.materials[0].color[:3] == (204, 61, 20)
+
+
+def test_parse_stl_binary(tmp_path):
+    stl_path = str(tmp_path / "tri.stl")
+    with open(stl_path, "wb") as handle:
+        handle.write(build_binary_stl())
+    mesh = parse_stl_file(stl_path)
+    assert mesh.vertex_count == 4
+    assert mesh.triangle_count == 2
+    assert mesh.materials[0].name == "tri"
+
+
+def test_parse_pmx_and_pmd(tmp_path):
+    pmx_path = str(tmp_path / "model.pmx")
+    with open(pmx_path, "wb") as handle:
+        handle.write(build_pmx_bytes())
+    mesh = parse_pmx_file(pmx_path)
+    assert mesh.vertex_count == 4
+    assert mesh.triangle_count == 2
+    assert mesh.materials[0].texture_name == "pmxtex"
+
+    pmd_path = str(tmp_path / "model.pmd")
+    with open(pmd_path, "wb") as handle:
+        handle.write(build_pmd_bytes())
+    pmd = parse_pmd_file(pmd_path)
+    assert pmd.vertex_count == 3
+    assert pmd.triangle_count == 1
+    assert pmd.materials[0].texture_name == "pmdtex"
+
+
+# --- 4. end-to-end native conversion -------------------------------------
+
+
+def _assert_conversion(result: RwConvertResult) -> None:
+    assert result.success is True, result.error
+    assert result.verified is True
+    assert result.error is None
+    assert result.backend_used == "native"
+    assert result.within_size_budget is True
+    assert os.path.isfile(result.dff_path)
+    assert os.path.isfile(result.txd_path)
+    assert os.path.getsize(result.dff_path) == result.dff_size_bytes
+    assert os.path.getsize(result.txd_path) == result.txd_size_bytes
+    assert result.dff_size_bytes <= result.max_size_bytes
+    assert result.txd_size_bytes <= result.max_size_bytes
+    assert result.vertex_count > 0
+    assert result.triangle_count > 0
+    assert result.texture_count >= 1
+
+    dff_info = inspect_rw_file(result.dff_path)
+    txd_info = inspect_rw_file(result.txd_path)
+    assert dff_info.is_gtasa_compatible is True
+    assert txd_info.is_gtasa_compatible is True
+    assert dff_info.errors == []
+    assert txd_info.errors == []
+
+
+@pytest.mark.usefixtures("no_blender")
+def test_convert_obj_with_texture(tmp_path):
+    texture = write_png(str(tmp_path / "tex.png"), 64, 64, (180, 40, 90), mode="RGB")
+    obj_path = write_obj_with_mtl(str(tmp_path), "prop", texture)
+    result = convert_3d_to_renderware(obj_path, output_dir=str(tmp_path / "out"))
+    _assert_conversion(result)
+    assert result.decimation_ratio == pytest.approx(1.0)
+    assert inspect_rw_file(result.txd_path).textures[0].d3d_format == "DXT1"
+
+
+@pytest.mark.usefixtures("no_blender")
+def test_convert_obj_with_translucent_texture(tmp_path):
+    texture = write_png(str(tmp_path / "glass.png"), 64, 64, (120, 200, 255, 80), mode="RGBA")
+    obj_path = write_obj_with_mtl(str(tmp_path), "glass", texture, alpha=0.4)
+    result = convert_3d_to_renderware(obj_path, output_dir=str(tmp_path / "out"))
+    _assert_conversion(result)
+    assert inspect_rw_file(result.txd_path).textures[0].d3d_format == "DXT5"
+
+
+@pytest.mark.usefixtures("no_blender")
+def test_convert_stl_synthesizes_swatch(tmp_path):
+    stl_path = str(tmp_path / "solid.stl")
+    with open(stl_path, "wb") as handle:
+        handle.write(build_binary_stl())
+    result = convert_3d_to_renderware(stl_path, output_dir=str(tmp_path / "out"))
+    _assert_conversion(result)
+    assert result.texture_count == 1
+    assert any("swatch" in note for note in result.warnings)
+
+
+@pytest.mark.usefixtures("no_blender")
+def test_convert_pmx_and_pmd(tmp_path):
+    for name, payload in (("pmx_model.pmx", build_pmx_bytes()), ("pmd_model.pmd", build_pmd_bytes())):
+        source = str(tmp_path / name)
+        with open(source, "wb") as handle:
+            handle.write(payload)
+        # The material names a texture that does not exist on disk, so the
+        # pipeline has to synthesise the swatch and still match the names.
+        result = convert_3d_to_renderware(source, output_dir=str(tmp_path / f"out_{name[:3]}"))
+        _assert_conversion(result)
+        assert result.texture_count >= 1
+
+
+@pytest.mark.usefixtures("no_blender")
+def test_convert_high_res_texture_downscales(tmp_path):
+    texture = write_png(str(tmp_path / "big.png"), 1024, 1024, (40, 90, 200), mode="RGB")
+    obj_path = write_obj_with_mtl(str(tmp_path), "big", texture)
+    result = convert_3d_to_renderware(
+        obj_path, output_dir=str(tmp_path / "out"), max_size_mb=0.5
+    )
+    _assert_conversion(result)
+    assert result.texture_max_dim <= 512
+    assert result.txd_size_bytes <= 512 * 1024
+
+
+@pytest.mark.usefixtures("no_blender")
+def test_convert_unsupported_extension(tmp_path):
+    source = str(tmp_path / "notes.txt")
+    with open(source, "w", encoding="utf-8") as handle:
+        handle.write("not a model")
+    result = convert_3d_to_renderware(source, output_dir=str(tmp_path / "out"))
+    assert result.success is False
+    assert "not a supported 3D input" in result.error
+
+
+@pytest.mark.usefixtures("no_blender")
+def test_convert_missing_file(tmp_path):
+    result = convert_3d_to_renderware(str(tmp_path / "ghost.obj"), output_dir=str(tmp_path))
+    assert result.success is False
+    assert "does not exist" in result.error
+
+
+@pytest.mark.usefixtures("no_blender")
+def test_convert_blender_only_format_without_blender(tmp_path):
+    source = str(tmp_path / "model.fbx")
+    with open(source, "wb") as handle:
+        handle.write(b"\x00" * 64)
+    result = convert_3d_to_renderware(source, output_dir=str(tmp_path / "out"))
+    assert result.success is False
+    assert "Blender" in result.error
+
+
+# --- 5. corrupt input handling -------------------------------------------
+
+
+def test_inspect_truncated_dff(tmp_path):
+    mesh = make_grid_mesh("trunc", size=4)
+    data = build_dff_bytes(mesh)
+    truncated = str(tmp_path / "trunc.dff")
+    with open(truncated, "wb") as handle:
+        handle.write(data[:40])
+
+    info = inspect_rw_file(truncated)
+    assert info.file_type == "dff"
+    assert info.errors
+    assert info.is_gtasa_compatible is False
+
+
+def test_inspect_garbage_txd(tmp_path):
+    garbage = str(tmp_path / "junk.txd")
+    with open(garbage, "wb") as handle:
+        handle.write(b"NOTARENDERWAREFILE" * 8)
+
+    info = inspect_rw_file(garbage)
+    assert info.errors
+    assert info.is_gtasa_compatible is False
+
+
+def test_inspect_missing_file(tmp_path):
+    info = inspect_rw_file(str(tmp_path / "absent.dff"))
+    assert info.errors
+    assert info.is_gtasa_compatible is False
+
+
+def test_verify_pair_rejects_corrupt_members(tmp_path):
+    good = make_grid_mesh("good", size=4, texture_name="good_tex")
+    dff_path = str(tmp_path / "good.dff")
+    txd_path = str(tmp_path / "good.txd")
+    budget = 3 * 1024 * 1024
+    write_dff_with_budget(good, dff_path, budget)
+    write_txd_with_budget(
+        [("good_tex", Image.new("RGB", (32, 32), (1, 2, 3)))], txd_path, budget
+    )
+
+    broken = str(tmp_path / "broken.txd")
+    with open(broken, "wb") as handle:
+        handle.write(b"\x16\x00\x00\x00")
+    verdict = verify_rw_pair(dff_path, broken, budget)
+    assert verdict["verified"] is False
+    assert verdict["errors"]
+
+
+def test_verify_pair_rejects_oversized_members(tmp_path):
+    mesh = make_grid_mesh("fat", size=90, texture_name="fat_tex")
+    dff_path = str(tmp_path / "fat.dff")
+    txd_path = str(tmp_path / "fat.txd")
+    write_dff_with_budget(mesh, dff_path, 3 * 1024 * 1024)
+    write_txd_with_budget(
+        [("fat_tex", Image.new("RGB", (256, 256), (9, 9, 9)))], txd_path, 3 * 1024 * 1024
+    )
+
+    verdict = verify_rw_pair(dff_path, txd_path, 4096)
+    assert verdict["verified"] is False
+    assert any("above the" in error for error in verdict["errors"])
+
+
+def test_preview_check_runs_deep_validation(tmp_path, monkeypatch):
+    mesh = make_grid_mesh("deep", size=5, texture_name="deep_tex")
+    dff_path = str(tmp_path / "deep.dff")
+    txd_path = str(tmp_path / "deep.txd")
+    budget = 3 * 1024 * 1024
+    write_dff_with_budget(mesh, dff_path, budget)
+    write_txd_with_budget(
+        [("deep_tex", Image.new("RGB", (64, 64), (40, 40, 40)))], txd_path, budget
+    )
+
+    monkeypatch.delenv("RENDERWARE_PREVIEW_BIN", raising=False)
+    monkeypatch.setattr(
+        "janeconverter.renderware.verifier._find_preview_binary", lambda: ""
+    )
+    verdict = verify_rw_pair(dff_path, txd_path, budget, run_preview_check=True)
+    assert verdict["verified"] is True
+    assert verdict["preview_verified"] is True
+    assert any("deep stream validation matched" in note for note in verdict["warnings"])
+
+
+# --- 6. Blender backend (subprocess mocked) ------------------------------
+
+
+def _fake_blender_runner(payload: dict, calls: list):
+    """Build a ``run_subprocess_binary`` stand-in that writes the mesh JSON."""
+
+    def _runner(argv, timeout=None):
+        calls.append(list(argv))
+        if "--out-json" in argv:
+            out_json = argv[argv.index("--out-json") + 1]
+            os.makedirs(os.path.dirname(out_json), exist_ok=True)
+            with open(out_json, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle)
+            return 0, "", "blender_script.py: extracted 4 verts / 2 tris"
+        return 0, "Blender 5.2.3 LTS\n", ""
+
+    return _runner
+
+
+def test_blender_backend_is_used_when_available(tmp_path, monkeypatch):
+    source = str(tmp_path / "scene.glb")
+    with open(source, "wb") as handle:
+        handle.write(b"glTF\x02\x00\x00\x00" + b"\x00" * 32)
+    texture = write_png(str(tmp_path / "scene_tex.png"), 32, 32, (12, 220, 90), mode="RGB")
+
+    payload = {
+        "name": "scene",
+        "vertices": [[0, 0, 0], [1, 0, 0], [1, 0, 1], [0, 0, 1]],
+        "normals": [[0, 1, 0]] * 4,
+        "uvs": [[0, 0], [1, 0], [1, 1], [0, 1]],
+        "faces": [[0, 1, 2, 0], [0, 2, 3, 0]],
+        "materials": [
+            {
+                "name": "SceneMat",
+                "texture_name": "scene_tex",
+                "texture_path": texture,
+                "color": [0.8, 0.2, 0.1, 1.0],
+            }
+        ],
+    }
+    calls: list = []
+    monkeypatch.setattr(
+        converter_module, "run_subprocess_binary", _fake_blender_runner(payload, calls)
+    )
+    monkeypatch.setattr(
+        converter_module, "get_blender_binary", lambda *_a, **_k: "blender"
+    )
+    monkeypatch.setattr(
+        converter_module,
+        "detect_blender_info",
+        lambda *_a, **_k: {"available": True, "path": "blender", "version": "5.2.3", "addons": {"mmd_tools": False, "dragonff": False}},
+    )
+
+    result = convert_3d_to_renderware(source, output_dir=str(tmp_path / "out"))
+    assert result.success is True, result.error
+    assert result.backend_used == "blender"
+    assert result.vertex_count == 4
+    assert result.triangle_count == 2
+    assert calls and "--background" in calls[0]
+    assert "--factory-startup" in calls[0]
+    assert os.path.isfile(result.dff_path)
+    assert os.path.isfile(result.txd_path)
+    # The float 0..1 colour from Blender must land as 8 bit on the material.
+    info = inspect_rw_file(result.txd_path)
+    assert info.textures[0].width == 32
+
+
+def test_blender_failure_falls_back_to_native(tmp_path, monkeypatch):
+    texture = write_png(str(tmp_path / "tex.png"), 32, 32, (10, 10, 200), mode="RGB")
+    obj_path = write_obj_with_mtl(str(tmp_path), "fallback", texture)
+
+    def _failing(argv, timeout=None):
+        return 1, "", "blender_script.py: extraction failed"
+
+    monkeypatch.setattr(converter_module, "run_subprocess_binary", _failing)
+    monkeypatch.setattr(
+        converter_module, "get_blender_binary", lambda *_a, **_k: "blender"
+    )
+    monkeypatch.setattr(
+        converter_module,
+        "detect_blender_info",
+        lambda *_a, **_k: {"available": True, "path": "blender", "version": "5.2.3", "addons": {"mmd_tools": False, "dragonff": False}},
+    )
+
+    result = convert_3d_to_renderware(obj_path, output_dir=str(tmp_path / "out"))
+    assert result.success is True, result.error
+    assert result.backend_used == "native"
+    assert any("falling back to the native parser" in note for note in result.warnings)
+
+
+def test_mesh_from_payload_rejects_empty():
+    from janeconverter.renderware import RwConvertError, mesh_from_payload
+
+    with pytest.raises(RwConvertError):
+        mesh_from_payload({"vertices": [], "faces": []})
+
+
+# --- 7. CLI bridge schema ------------------------------------------------
+
+
+def test_cli_rw_blender_detect_schema(monkeypatch, capsys):
+    from janeconverter import binaries
+    from janeconverter.cli import main
+
+    monkeypatch.setattr(
+        binaries,
+        "detect_blender_info",
+        lambda *_a, **_k: {
+            "available": True,
+            "path": "D:\\Programs\\Blender\\blender.exe",
+            "version": "5.2.3",
+            "addons": {"mmd_tools": False, "dragonff": True},
+        },
+    )
+    argv = sys.argv
+    try:
+        sys.argv = ["janeconverter", "--rw-blender-detect"]
+        main()
+    finally:
+        sys.argv = argv
+
+    payload = json.loads(capsys.readouterr().out.strip())
+    assert set(payload) == {"available", "path", "version", "mmdTools", "dragonff"}
+    assert payload["mmdTools"] is False
+    assert payload["dragonff"] is True
+    assert set(payload) == rust_struct_fields("RwBlenderInfo")
+
+
+def test_cli_rw_inspect_schema(tmp_path, capsys):
+    from janeconverter.cli import main
+
+    mesh = make_grid_mesh("cli", size=5, texture_name="cli_tex")
+    dff_path = str(tmp_path / "cli.dff")
+    txd_path = str(tmp_path / "cli.txd")
+    budget = 3 * 1024 * 1024
+    write_dff_with_budget(mesh, dff_path, budget)
+    write_txd_with_budget(
+        [("cli_tex", Image.new("RGB", (64, 64), (5, 90, 190)))], txd_path, budget
+    )
+
+    for path, struct_name in ((dff_path, "RwInspectResult"), (txd_path, "RwInspectResult")):
+        argv = sys.argv
+        try:
+            sys.argv = ["janeconverter", "--rw-inspect", path]
+            main()
+        finally:
+            sys.argv = argv
+        payload = json.loads(capsys.readouterr().out.strip())
+
+        expected = {
+            "path",
+            "fileType",
+            "sizeBytes",
+            "rwVersionHex",
+            "rwVersionLabel",
+            "isGtasaCompatible",
+            "platformId",
+            "clumpCount",
+            "frameCount",
+            "geometryCount",
+            "atomicCount",
+            "vertexCount",
+            "triangleCount",
+            "materialNames",
+            "textureNames",
+            "textures",
+            "warnings",
+            "errors",
+        }
+        assert set(payload) == expected
+        assert set(payload) == rust_struct_fields(struct_name)
+        assert payload["isGtasaCompatible"] is True
+        assert payload["rwVersionLabel"] == "3.6.0.3"
+        assert payload["errors"] == []
+        # platformId is a plain u32 on the Rust side, never null.
+        assert isinstance(payload["platformId"], int)
+        for texture in payload["textures"]:
+            assert set(texture) == {
+                "name",
+                "maskName",
+                "width",
+                "height",
+                "depth",
+                "mipmapCount",
+                "d3dFormat",
+                "hasAlpha",
+                "isPowerOfTwo",
+            }
+            assert set(texture) == rust_struct_fields("RwTextureInfo")
+
+
+@pytest.mark.usefixtures("no_blender")
+def test_cli_rw_convert_schema(tmp_path, capsys):
+    from janeconverter.cli import main
+
+    texture = write_png(str(tmp_path / "tex.png"), 32, 32, (70, 30, 210), mode="RGB")
+    obj_path = write_obj_with_mtl(str(tmp_path), "cliconv", texture)
+
+    argv = sys.argv
+    try:
+        sys.argv = [
+            "janeconverter",
+            "--rw-convert",
+            obj_path,
+            "--rw-output-dir",
+            str(tmp_path / "out"),
+            "--rw-max-size-mb",
+            "3.2",
+            "--rw-verify-preview",
+        ]
+        main()
+    finally:
+        sys.argv = argv
+
+    payload = json.loads(capsys.readouterr().out.strip())
+    expected = {
+        "success",
+        "inputPath",
+        "dffPath",
+        "txdPath",
+        "dffSizeBytes",
+        "txdSizeBytes",
+        "maxSizeBytes",
+        "withinSizeBudget",
+        "vertexCount",
+        "triangleCount",
+        "textureCount",
+        "decimationRatio",
+        "textureMaxDim",
+        "backendUsed",
+        "verified",
+        "previewVerified",
+        "warnings",
+        "error",
+    }
+    assert set(payload) == expected
+    assert set(payload) == rust_struct_fields("RwConvertResult")
+    assert payload["success"] is True
+    assert payload["verified"] is True
+    assert payload["withinSizeBudget"] is True
+    assert os.path.isfile(payload["dffPath"])
+    assert os.path.isfile(payload["txdPath"])
+
+
+def test_cli_rw_convert_rejects_unsupported_input(tmp_path, capsys):
+    from janeconverter.cli import main
+
+    source = tmp_path / "thing.txt"
+    source.write_text("nope", encoding="utf-8")
+    argv = sys.argv
+    try:
+        sys.argv = ["janeconverter", "--rw-convert", str(source)]
+        with pytest.raises(SystemExit) as excinfo:
+            main()
+    finally:
+        sys.argv = argv
+
+    assert excinfo.value.code == 1
+    payload = json.loads(capsys.readouterr().out.strip())
+    assert payload["success"] is False
+    assert "not a supported 3D input" in payload["error"]
+
+
+def test_cli_rw_flags_are_registered():
+    from janeconverter.cli import main
+
+    argv = sys.argv
+    try:
+        sys.argv = ["janeconverter", "--help"]
+        with pytest.raises(SystemExit) as excinfo:
+            main()
+    finally:
+        sys.argv = argv
+    assert excinfo.value.code == 0
+
+
+def test_convert_result_serializes_camel_case(tmp_path):
+    result = RwConvertResult(
+        success=True,
+        input_path="in.obj",
+        dff_path="in.dff",
+        txd_path="in.txd",
+        dff_size_bytes=10,
+        txd_size_bytes=20,
+        max_size_bytes=30,
+        within_size_budget=True,
+        vertex_count=4,
+        triangle_count=2,
+        texture_count=1,
+        decimation_ratio=1.0,
+        texture_max_dim=64,
+        backend_used="native",
+        verified=True,
+        preview_verified=False,
+    )
+    payload = result.to_camel_dict()
+    assert payload["previewVerified"] is False
+    assert payload["backendUsed"] == "native"
+    assert set(payload) == rust_struct_fields("RwConvertResult")

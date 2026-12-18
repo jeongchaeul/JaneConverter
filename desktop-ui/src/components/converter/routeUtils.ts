@@ -15,6 +15,40 @@ export function socialPhotoPlatformLabel(platform: SocialPhotoPlatform): string 
   return SOCIAL_PHOTO_PLATFORM_LABELS[platform];
 }
 
+/** 3D source formats the RenderWare pipeline can ingest through Blender. */
+export const RENDERWARE_MODEL_EXTENSIONS = [
+  "pmx",
+  "pmd",
+  "fbx",
+  "obj",
+  "glb",
+  "gltf",
+  "dae",
+  "stl",
+  "ply",
+  "blend",
+] as const;
+
+/** RenderWare containers the inspector reads. */
+export const RENDERWARE_FILE_EXTENSIONS = ["dff", "txd"] as const;
+
+function pathExtension(value: string): string {
+  const match = /\.([a-z0-9]+)$/i.exec(value.trim());
+  return match ? match[1].toLowerCase() : "";
+}
+
+export function is3dModelPath(value: string): boolean {
+  return (RENDERWARE_MODEL_EXTENSIONS as readonly string[]).includes(pathExtension(value));
+}
+
+export function isRenderWarePath(value: string): boolean {
+  return (RENDERWARE_FILE_EXTENSIONS as readonly string[]).includes(pathExtension(value));
+}
+
+export function isRenderWareDropPath(value: string): boolean {
+  return is3dModelPath(value) || isRenderWarePath(value);
+}
+
 export function isEphemeralStoryUrl(value: string): boolean {
   try {
     const url = new URL(value.trim());

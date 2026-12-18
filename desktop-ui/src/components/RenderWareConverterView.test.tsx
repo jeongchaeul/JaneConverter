@@ -1,0 +1,252 @@
+import { act } from "react";
+import { createRoot } from "react-dom/client";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { RenderWareConverterView } from "./RenderWareConverterView";
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const bridge = vi.hoisted(() => ({
+  choose3dModelFile: vi.fn(),
+  chooseRwFile: vi.fn(),
+  rwDetectBlender: vi.fn(),
+  rwInspect: vi.fn(),
+  rwConvert: vi.fn(),
+  openPath: vi.fn(),
+  openFile: vi.fn(),
+}));
+
+vi.mock("../bridge", () => ({ bridge }));
+
+const readyBlender = {
+  available: true,
+  path: "C:\\Program Files\\Blender Foundation\\Blender 4.2\\blender.exe",
+  version: "4.2.3 LTS",
+  mmdTools: true,
+  dragonff: true,
+};
+
+const dffInspection = {
+  path: "D:\\Projects\\hero.dff",
+  fileType: "dff",
+  sizeBytes: 1932735,
+  rwVersionHex: "0x36003",
+  rwVersionLabel: "RenderWare 3.6.0.3",
+  isGtasaCompatible: true,
+  platformId: 0,
+  clumpCount: 1,
+  frameCount: 12,
+  geometryCount: 1,
+  atomicCount: 1,
+  vertexCount: 4661,
+  triangleCount: 3120,
+  materialNames: ["hero_body"],
+  textureNames: ["hero_body"],
+  textures: [
+    {
+      name: "hero_body",
+      maskName: "",
+      width: 512,
+      height: 512,
+      depth: 32,
+      mipmapCount: 9,
+      d3dFormat: "DXT1",
+      hasAlpha: false,
+      isPowerOfTwo: true,
+    },
+  ],
+  warnings: [],
+  errors: [],
+};
+
+describe("RenderWareConverterView", () => {
+  let container: HTMLDivElement;
+
+  beforeEach(() => {
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    vi.clearAllMocks();
+    bridge.rwDetectBlender.mockResolvedValue(readyBlender);
+  });
+
+  it("renders the 3D dropzone, budget control and RenderWare preset", async () => {
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(<RenderWareConverterView onStatus={vi.fn()} />);
+    });
+
+    expect(container.textContent).toContain("Convert 3D to DFF / TXD");
+    expect(container.textContent).toContain("Inspect existing DFF / TXD");
+    expect(container.textContent).toContain("Drag & drop a 3D model");
+    expect(container.textContent).toContain("Browse 3D model");
+    expect(container.textContent).toContain("Convert to DFF / TXD");
+    expect(container.textContent).toContain("GTA San Andreas · RenderWare 3.6.0.3");
+
+    const budget = container.querySelector('input[type="number"]') as HTMLInputElement | null;
+    expect(budget).not.toBeNull();
+    expect(budget?.value).toBe("3.2");
+  });
+
+  it("shows a detected Blender environment with its add-ons", async () => {
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(<RenderWareConverterView onStatus={vi.fn()} />);
+    });
+
+    expect(bridge.rwDetectBlender).toHaveBeenCalled();
+    expect(container.textContent).toContain("Blender ready");
+    expect(container.textContent).toContain("4.2.3 LTS");
+    expect(container.textContent).toContain("mmd_tools installed");
+    expect(container.textContent).toContain("DragonFF installed");
+  });
+
+  it("reports a missing Blender instead of pretending it is ready", async () => {
+    bridge.rwDetectBlender.mockResolvedValue({
+      available: false,
+      path: "",
+      version: "",
+      mmdTools: false,
+      dragonff: false,
+    });
+
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(<RenderWareConverterView onStatus={vi.fn()} />);
+    });
+
+    expect(container.textContent).toContain("Blender not detected");
+    expect(container.textContent).not.toContain("Blender ready");
+  });
+
+  it("converts a chosen 3D model and renders the DFF/TXD outcome cards", async () => {
+    bridge.choose3dModelFile.mockResolvedValue("D:\\Projects\\hero.pmx");
+    bridge.rwConvert.mockResolvedValue({
+      success: true,
+      inputPath: "D:\\Projects\\hero.pmx",
+      dffPath: "D:\\Projects\\converted\\hero.dff",
+      txdPath: "D:\\Projects\\converted\\hero.txd",
+      dffSizeBytes: 1932735,
+      txdSizeBytes: 1048576,
+      maxSizeBytes: 3355443,
+      withinSizeBudget: true,
+      vertexCount: 4661,
+      triangleCount: 3120,
+      textureCount: 4,
+      decimationRatio: 0.65,
+      textureMaxDim: 512,
+      backendUsed: "blender-mmd_tools",
+      verified: true,
+      previewVerified: true,
+      warnings: [],
+      error: null,
+    });
+
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(<RenderWareConverterView onStatus={vi.fn()} />);
+    });
+
+    const browseBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Browse 3D model"),
+    );
+    expect(browseBtn).toBeDefined();
+
+    await act(async () => {
+      browseBtn?.click();
+    });
+
+    expect(bridge.choose3dModelFile).toHaveBeenCalled();
+    expect(container.textContent).toContain("Loaded 3D model");
+
+    const convertBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Convert to DFF / TXD"),
+    );
+    expect(convertBtn).toBeDefined();
+
+    await act(async () => {
+      convertBtn?.click();
+    });
+
+    expect(bridge.rwConvert).toHaveBeenCalledWith(
+      "D:\\Projects\\hero.pmx",
+      undefined,
+      3.2,
+      undefined,
+      true,
+    );
+    expect(container.textContent).toContain("RenderWare pair written");
+    expect(container.textContent).toContain(".dff model");
+    expect(container.textContent).toContain(".txd texture dictionary");
+    expect(container.textContent).toContain("Within 3.20 MB budget");
+    expect(container.textContent).toContain("D:\\Projects\\converted\\hero.dff");
+    expect(container.textContent).toContain("D:\\Projects\\converted\\hero.txd");
+    expect(container.textContent).toContain("Polycount");
+    expect(container.textContent).toContain("blender-mmd_tools");
+    expect(container.textContent).toContain("Structure verified");
+  });
+
+  it("inspects an existing DFF and renders version, compatibility and textures", async () => {
+    bridge.chooseRwFile.mockResolvedValue("D:\\Projects\\hero.dff");
+    bridge.rwInspect.mockResolvedValue(dffInspection);
+
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(<RenderWareConverterView onStatus={vi.fn()} />);
+    });
+
+    const inspectTab = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Inspect existing DFF / TXD"),
+    );
+    expect(inspectTab).toBeDefined();
+
+    await act(async () => {
+      inspectTab?.click();
+    });
+
+    expect(container.textContent).toContain("Drag & drop a RenderWare file");
+
+    const browseBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Browse .dff / .txd"),
+    );
+    expect(browseBtn).toBeDefined();
+
+    await act(async () => {
+      browseBtn?.click();
+    });
+
+    expect(bridge.rwInspect).toHaveBeenCalledWith("D:\\Projects\\hero.dff");
+    expect(container.textContent).toContain("RenderWare inspection");
+    expect(container.textContent).toContain("RenderWare 3.6.0.3");
+    expect(container.textContent).toContain("0x36003");
+    expect(container.textContent).toContain("GTA SA compatible");
+    expect(container.textContent).toContain("Polycount");
+    expect(container.textContent).toContain("hero_body");
+    expect(container.textContent).toContain("512×512 · 32bpp");
+    expect(container.textContent).toContain("DXT1");
+  });
+
+  it("surfaces an inspection failure instead of an empty panel", async () => {
+    bridge.chooseRwFile.mockResolvedValue("D:\\Projects\\broken.txd");
+    bridge.rwInspect.mockRejectedValue(new Error("Unsupported RenderWare chunk"));
+
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(<RenderWareConverterView onStatus={vi.fn()} />);
+    });
+
+    const inspectTab = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Inspect existing DFF / TXD"),
+    );
+    await act(async () => {
+      inspectTab?.click();
+    });
+
+    const browseBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Browse .dff / .txd"),
+    );
+    await act(async () => {
+      browseBtn?.click();
+    });
+
+    expect(container.textContent).toContain("Unsupported RenderWare chunk");
+  });
+});

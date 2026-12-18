@@ -180,6 +180,7 @@ if ($engineCacheDir -and (Test-Path -LiteralPath (Join-Path $engineCacheDir "Jan
             --collect-all yt_dlp_ejs `
             --collect-submodules janeconverter.flp `
             --collect-submodules janeconverter.als `
+            --collect-submodules janeconverter.renderware `
             --hidden-import urllib.request `
             --name JaneConverterEngine `
             --paths (Join-Path $repoRoot "src") `

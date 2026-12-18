@@ -193,6 +193,68 @@ export interface InstalledFlStudio {
   executablePath: string;
 }
 
+export interface RwBlenderInfo {
+  available: boolean;
+  path: string;
+  version: string;
+  mmdTools: boolean;
+  dragonff: boolean;
+}
+
+export interface RwTextureInfo {
+  name: string;
+  maskName: string;
+  width: number;
+  height: number;
+  depth: number;
+  mipmapCount: number;
+  d3dFormat: string;
+  hasAlpha: boolean;
+  isPowerOfTwo: boolean;
+}
+
+export interface RwInspectResult {
+  path: string;
+  fileType: string;
+  sizeBytes: number;
+  rwVersionHex: string;
+  rwVersionLabel: string;
+  isGtasaCompatible: boolean;
+  platformId: number;
+  clumpCount: number;
+  frameCount: number;
+  geometryCount: number;
+  atomicCount: number;
+  vertexCount: number;
+  triangleCount: number;
+  materialNames: string[];
+  textureNames: string[];
+  textures: RwTextureInfo[];
+  warnings: string[];
+  errors: string[];
+}
+
+export interface RwConvertResult {
+  success: boolean;
+  inputPath: string;
+  dffPath: string;
+  txdPath: string;
+  dffSizeBytes: number;
+  txdSizeBytes: number;
+  maxSizeBytes: number;
+  withinSizeBudget: boolean;
+  vertexCount: number;
+  triangleCount: number;
+  textureCount: number;
+  decimationRatio: number;
+  textureMaxDim: number;
+  backendUsed: string;
+  verified: boolean;
+  previewVerified: boolean;
+  warnings: string[];
+  error?: string | null;
+}
+
 export interface AccessStatus {
   active: boolean;
   link: string;
@@ -306,6 +368,11 @@ export interface JaneBridge {
   flpDetectInstalled(): Promise<InstalledFlStudio[]>;
   flpInspect(path: string): Promise<FlpProjectInfo>;
   flpDowngrade(source: string, targetVersion: string, targetBuild?: number, outputPath?: string, overwrite?: boolean): Promise<FlpDowngradeResult>;
+  choose3dModelFile(): Promise<string | null>;
+  chooseRwFile(): Promise<string | null>;
+  rwDetectBlender(customPath?: string): Promise<RwBlenderInfo>;
+  rwInspect(path: string): Promise<RwInspectResult>;
+  rwConvert(source: string, outputDir?: string, maxSizeMb?: number, blenderPath?: string, verifyPreview?: boolean): Promise<RwConvertResult>;
   exportLogFile(content: string, defaultFilename?: string): Promise<string | null>;
   setTaskbarProgress(progress?: number, status?: "normal" | "paused" | "error" | "none" | "indeterminate"): Promise<void>;
   pathSize(path: string): Promise<number>;
@@ -448,6 +515,76 @@ const demoBridge: JaneBridge = {
       backupPath: overwrite ? `${source}.bak` : null,
     };
   },
+  async choose3dModelFile() { return null; },
+  async chooseRwFile() { return null; },
+  async rwDetectBlender() {
+    return {
+      available: true,
+      path: "C:\\Program Files\\Blender Foundation\\Blender 4.2\\blender.exe",
+      version: "4.2.3 LTS",
+      mmdTools: true,
+      dragonff: true,
+    };
+  },
+  async rwInspect(path: string) {
+    return {
+      path,
+      fileType: path.toLowerCase().endsWith(".txd") ? "txd" : "dff",
+      sizeBytes: 1245184,
+      rwVersionHex: "0x36003",
+      rwVersionLabel: "RenderWare 3.6.0.3",
+      isGtasaCompatible: true,
+      platformId: 0,
+      clumpCount: 1,
+      frameCount: 12,
+      geometryCount: 1,
+      atomicCount: 1,
+      vertexCount: 4661,
+      triangleCount: 3120,
+      materialNames: ["hero_body", "hero_face"],
+      textureNames: ["hero_body", "hero_face"],
+      textures: [
+        {
+          name: "hero_body",
+          maskName: "",
+          width: 512,
+          height: 512,
+          depth: 32,
+          mipmapCount: 9,
+          d3dFormat: "DXT1",
+          hasAlpha: false,
+          isPowerOfTwo: true,
+        },
+      ],
+      warnings: [],
+      errors: [],
+    };
+  },
+  async rwConvert(source: string, outputDir?: string, maxSizeMb?: number, _blenderPath?: string, verifyPreview?: boolean) {
+    const stems = source.replace(/^.*[\\/]/, "").replace(/\.[^.]+$/, "") || "preview_model";
+    const folder = (outputDir && outputDir.trim()) || "Project-local/converted";
+    const budget = Math.round((maxSizeMb && maxSizeMb > 0 ? maxSizeMb : 3.2) * 1024 * 1024);
+    return {
+      success: true,
+      inputPath: source,
+      dffPath: `${folder}/${stems}.dff`,
+      txdPath: `${folder}/${stems}.txd`,
+      dffSizeBytes: 1932735,
+      txdSizeBytes: 1048576,
+      maxSizeBytes: budget,
+      withinSizeBudget: true,
+      vertexCount: 4661,
+      triangleCount: 3120,
+      textureCount: 4,
+      decimationRatio: 0.65,
+      textureMaxDim: 512,
+      backendUsed: "blender-mmd_tools",
+      verified: true,
+      previewVerified: Boolean(verifyPreview),
+      warnings: [],
+      error: null,
+    };
+  },
   async exportLogFile(content: string, defaultFilename = "janeconverter-logs.txt") {
     const blob = new Blob([content], { type: "text/plain;charset=utf-8" });
     const url = URL.createObjectURL(blob);
@@ -494,6 +631,19 @@ const tauriBridge: JaneBridge = {
       targetBuild: targetBuild ?? null,
       outputPath: outputPath ?? null,
       overwrite: overwrite ?? null,
+    }),
+  choose3dModelFile: () => invoke<string | null>("choose_3d_model_file"),
+  chooseRwFile: () => invoke<string | null>("choose_rw_file"),
+  rwDetectBlender: (customPath?: string) =>
+    invoke<RwBlenderInfo>("rw_detect_blender", { customPath: customPath ?? null }),
+  rwInspect: (path: string) => invoke<RwInspectResult>("rw_inspect", { path }),
+  rwConvert: (source: string, outputDir?: string, maxSizeMb?: number, blenderPath?: string, verifyPreview?: boolean) =>
+    invoke<RwConvertResult>("rw_convert", {
+      source,
+      outputDir: outputDir ?? null,
+      maxSizeMb: maxSizeMb ?? null,
+      blenderPath: blenderPath ?? null,
+      verifyPreview: verifyPreview ?? null,
     }),
   openPath: (path) => invoke<void>("open_path", { path }),
   openFile: (path) => invoke<void>("open_file", { path }),

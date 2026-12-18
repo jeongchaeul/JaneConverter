@@ -1,0 +1,771 @@
+"""
+Pure-Python mesh parsers that need no Blender.
+
+Covered natively: Wavefront ``.obj`` (including ``.mtl`` ``map_Kd`` diffuse
+textures), binary and ASCII ``.stl``, and MMD ``.pmx`` (2.0/2.1) and ``.pmd``
+(1.0). Everything is decoded into a single triangulated :class:`MeshData`
+whose UVs follow the OpenGL convention; ``dff_writer`` flips V for the
+RenderWare stream.
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import struct
+
+from .models import MeshData, MeshMaterial
+
+
+class MeshParseError(ValueError):
+    """Raised when a mesh file cannot be decoded."""
+
+
+# --- shared helpers -------------------------------------------------------
+
+
+def compute_vertex_normals(vertices, faces) -> list[tuple[float, float, float]]:
+    """Area weighted vertex normals, accumulated from the triangle winding."""
+    accumulators = [[0.0, 0.0, 0.0] for _ in vertices]
+    for v0, v1, v2, *_rest in faces:
+        ax, ay, az = vertices[v0]
+        bx, by, bz = vertices[v1]
+        cx, cy, cz = vertices[v2]
+        ux, uy, uz = bx - ax, by - ay, bz - az
+        vx, vy, vz = cx - ax, cy - ay, cz - az
+        nx = uy * vz - uz * vy
+        ny = uz * vx - ux * vz
+        nz = ux * vy - uy * vx
+        for index in (v0, v1, v2):
+            accumulator = accumulators[index]
+            accumulator[0] += nx
+            accumulator[1] += ny
+            accumulator[2] += nz
+
+    normals: list[tuple[float, float, float]] = []
+    for nx, ny, nz in accumulators:
+        length = math.sqrt(nx * nx + ny * ny + nz * nz)
+        if length > 1e-12:
+            normals.append((nx / length, ny / length, nz / length))
+        else:
+            normals.append((0.0, 0.0, 1.0))
+    return normals
+
+
+def _planar_uvs(vertices, normals) -> list[tuple[float, float]]:
+    """Planar texture coordinates chosen per vertex from its dominant normal axis."""
+    if not vertices:
+        return []
+    xs = [v[0] for v in vertices]
+    ys = [v[1] for v in vertices]
+    zs = [v[2] for v in vertices]
+    span_x = (max(xs) - min(xs)) or 1.0
+    span_y = (max(ys) - min(ys)) or 1.0
+    span_z = (max(zs) - min(zs)) or 1.0
+    min_x, min_y, min_z = min(xs), min(ys), min(zs)
+
+    uvs: list[tuple[float, float]] = []
+    for index, (x, y, z) in enumerate(vertices):
+        nx, ny, nz = normals[index] if index < len(normals) else (0.0, 0.0, 1.0)
+        ax, ay, az = abs(nx), abs(ny), abs(nz)
+        if az >= ax and az >= ay:
+            uvs.append(((x - min_x) / span_x, (y - min_y) / span_y))
+        elif ax >= ay:
+            uvs.append(((z - min_z) / span_z, (y - min_y) / span_y))
+        else:
+            uvs.append(((x - min_x) / span_x, (z - min_z) / span_z))
+    return uvs
+
+
+def _split_object_stem(path: str) -> str:
+    return os.path.splitext(os.path.basename(path))[0] or "mesh"
+
+
+class _Cursor:
+    """Bounds checked little endian reader over a bytes buffer."""
+
+    __slots__ = ("data", "pos", "end")
+
+    def __init__(self, data: bytes, pos: int = 0, end: int | None = None) -> None:
+        self.data = data
+        self.pos = pos
+        self.end = len(data) if end is None else min(end, len(data))
+
+    def remaining(self) -> int:
+        return self.end - self.pos
+
+    def read(self, size: int) -> bytes:
+        if size < 0 or self.pos + size > self.end:
+            raise MeshParseError(
+                f"unexpected end of data at byte {self.pos} (needed {size}, "
+                f"{self.remaining()} available)"
+            )
+        start = self.pos
+        self.pos = start + size
+        return self.data[start : self.pos]
+
+    def skip(self, size: int) -> None:
+        if size < 0 or self.pos + size > self.end:
+            raise MeshParseError(f"cannot skip {size} bytes at {self.pos}")
+        self.pos += size
+
+    def u8(self) -> int:
+        return self.read(1)[0]
+
+    def u16(self) -> int:
+        return struct.unpack("<H", self.read(2))[0]
+
+    def u32(self) -> int:
+        return struct.unpack("<I", self.read(4))[0]
+
+    def i32(self) -> int:
+        return struct.unpack("<i", self.read(4))[0]
+
+    def f32(self) -> float:
+        return struct.unpack("<f", self.read(4))[0]
+
+    def f32s(self, count: int) -> tuple[float, ...]:
+        return struct.unpack(f"<{count}f", self.read(4 * count))
+
+    def index(self, size: int) -> int:
+        if size == 1:
+            return self.u8()
+        if size == 2:
+            return self.u16()
+        if size == 4:
+            return self.u32()
+        raise MeshParseError(f"unsupported index width {size}")
+
+    def signed_index(self, size: int) -> int:
+        if size == 1:
+            return struct.unpack("<b", self.read(1))[0]
+        if size == 2:
+            return struct.unpack("<h", self.read(2))[0]
+        if size == 4:
+            return self.i32()
+        raise MeshParseError(f"unsupported index width {size}")
+
+
+# --- Wavefront OBJ --------------------------------------------------------
+
+
+def _strip_quotes(token: str) -> str:
+    if len(token) >= 2 and token[0] == token[-1] and token[0] in ("'", '"'):
+        return token[1:-1]
+    return token
+
+
+def _parse_mtl(path: str) -> dict[str, dict]:
+    """Read a .mtl into ``{name: {"texture": path, "color": (r, g, b, a)}}``."""
+    materials: dict[str, dict] = {}
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
+            lines = handle.readlines()
+    except OSError:
+        return materials
+
+    current: dict | None = None
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        keyword = parts[0].lower()
+        if keyword == "newmtl" and len(parts) >= 2:
+            name = " ".join(parts[1:])
+            current = {"texture": "", "color": (255, 255, 255, 255)}
+            materials[name] = current
+        elif current is None:
+            continue
+        elif keyword in ("map_kd", "map_kd_off") and len(parts) >= 2:
+            candidate = _strip_quotes(parts[-1])
+            if candidate.lower() not in ("-clamp", "on", "off"):
+                current["texture"] = candidate
+        elif keyword == "kd" and len(parts) >= 4:
+            try:
+                red, green, blue = (float(parts[1]), float(parts[2]), float(parts[3]))
+            except ValueError:
+                continue
+            current["color"] = tuple(min(max(int(round(c * 255)), 0), 255) for c in (red, green, blue)) + (255,)
+        elif keyword == "d" and len(parts) >= 2:
+            try:
+                alpha = min(max(float(parts[1]), 0.0), 1.0)
+            except ValueError:
+                continue
+            color = current["color"]
+            current["color"] = (color[0], color[1], color[2], int(round(alpha * 255)))
+    return materials
+
+
+def parse_obj_file(path: str) -> MeshData:
+    """Parse a Wavefront .obj (with .mtl textures) into a triangulated mesh."""
+    try:
+        with open(path, "r", encoding="utf-8-sig", errors="replace") as handle:
+            lines = handle.readlines()
+    except OSError as exc:
+        raise MeshParseError(f"cannot read OBJ file: {exc}") from exc
+
+    raw_positions: list[tuple[float, float, float]] = []
+    raw_uvs: list[tuple[float, float]] = []
+    raw_normals: list[tuple[float, float, float]] = []
+
+    # Faces are collected with their material name, then resolved at the end
+    # because a .mtl may be parsed after the first usemtl.
+    raw_faces: list[
+        tuple[tuple[int, int, int], tuple[int, int, int], tuple[int, int, int], str]
+    ] = []
+    used_materials: list[str] = []
+    current_material = ""
+    mtl_libraries: list[str] = []
+    base_dir = os.path.dirname(os.path.abspath(path))
+
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line or line[0] == "#":
+            continue
+        parts = line.split()
+        keyword = parts[0]
+        if keyword == "v" and len(parts) >= 4:
+            try:
+                raw_positions.append((float(parts[1]), float(parts[2]), float(parts[3])))
+            except ValueError:
+                continue
+        elif keyword == "vt" and len(parts) >= 3:
+            try:
+                raw_uvs.append((float(parts[1]), float(parts[2])))
+            except ValueError:
+                continue
+        elif keyword == "vn" and len(parts) >= 4:
+            try:
+                raw_normals.append((float(parts[1]), float(parts[2]), float(parts[3])))
+            except ValueError:
+                continue
+        elif keyword == "f" and len(parts) >= 4:
+            corners: list[tuple[int, int, int]] = []
+            for token in parts[1:]:
+                fields = token.split("/")
+                position_index = _resolve_index(fields[0], len(raw_positions))
+                uv_index = _resolve_index(fields[1], len(raw_uvs)) if len(fields) > 1 else -1
+                normal_index = _resolve_index(fields[2], len(raw_normals)) if len(fields) > 2 else -1
+                if position_index < 0:
+                    corners = []
+                    break
+                corners.append((position_index, uv_index, normal_index))
+            if len(corners) < 3:
+                continue
+            if current_material not in used_materials:
+                used_materials.append(current_material)
+            for k in range(1, len(corners) - 1):
+                a = corners[0]
+                b = corners[k]
+                c = corners[k + 1]
+                raw_faces.append((a, b, c, current_material))  # type: ignore[arg-type]
+        elif keyword == "usemtl" and len(parts) >= 2:
+            current_material = " ".join(parts[1:])
+            if current_material not in used_materials:
+                used_materials.append(current_material)
+        elif keyword == "mtllib" and len(parts) >= 2:
+            mtl_libraries.append(_strip_quotes(" ".join(parts[1:])))
+
+    if not raw_positions or not raw_faces:
+        raise MeshParseError("OBJ contains no usable geometry")
+
+    mtl_data: dict[str, dict] = {}
+    for library in mtl_libraries:
+        candidate = library if os.path.isabs(library) else os.path.join(base_dir, library)
+        mtl_data.update(_parse_mtl(candidate))
+
+    if not used_materials:
+        used_materials.append("")
+
+    material_index_of: dict[str, int] = {}
+    materials: list[MeshMaterial] = []
+    for name in used_materials:
+        info = mtl_data.get(name, {}) if name else {}
+        texture_path = str(info.get("texture", "") or "")
+        materials.append(
+            MeshMaterial(
+                name=name or "material_0",
+                texture_name=os.path.splitext(os.path.basename(texture_path))[0] if texture_path else "",
+                texture_path=texture_path,
+                color=tuple(info.get("color", (255, 255, 255, 255))),  # type: ignore[arg-type]
+            )
+        )
+        material_index_of[name] = len(materials) - 1
+
+    # Expand the separate position/uv/normal index spaces into one vertex list.
+    vertices: list[tuple[float, float, float]] = []
+    normals: list[tuple[float, float, float]] = []
+    uvs: list[tuple[float, float]] = []
+    faces: list[tuple[int, int, int, int]] = []
+    vertex_of_key: dict[tuple[int, int, int], int] = {}
+
+    for corner_a, corner_b, corner_c, material_name in raw_faces:
+        indices: list[int] = []
+        for position_index, uv_index, normal_index in (corner_a, corner_b, corner_c):
+            key = (position_index, uv_index, normal_index)
+            existing = vertex_of_key.get(key)
+            if existing is None:
+                existing = len(vertices)
+                vertex_of_key[key] = existing
+                vertices.append(raw_positions[position_index])
+                uvs.append(raw_uvs[uv_index] if 0 <= uv_index < len(raw_uvs) else (0.0, 0.0))
+                normals.append(
+                    raw_normals[normal_index] if 0 <= normal_index < len(raw_normals) else (0.0, 0.0, 0.0)
+                )
+            indices.append(existing)
+        faces.append((indices[0], indices[1], indices[2], material_index_of.get(material_name, 0)))
+
+    if any(_is_zero_normal(normal) for normal in normals):
+        computed = compute_vertex_normals(vertices, faces)
+        normals = [
+            computed[index] if _is_zero_normal(normals[index]) else normals[index]
+            for index in range(len(normals))
+        ]
+
+    return MeshData(
+        name=_split_object_stem(path),
+        vertices=vertices,
+        normals=normals,
+        uvs=uvs,
+        faces=faces,
+        materials=materials,
+    )
+
+
+def _is_zero_normal(normal) -> bool:
+    return normal[0] == 0.0 and normal[1] == 0.0 and normal[2] == 0.0
+
+
+def _resolve_index(token: str, count: int) -> int:
+    """Resolve a 1-based or negative OBJ index into a 0-based one; -1 if invalid."""
+    if not token:
+        return -1
+    try:
+        value = int(token)
+    except ValueError:
+        return -1
+    if value > 0:
+        index = value - 1
+    elif value < 0:
+        index = count + value
+    else:
+        return -1
+    if 0 <= index < count:
+        return index
+    return -1
+
+
+# --- STL ------------------------------------------------------------------
+
+
+def parse_stl_file(path: str) -> MeshData:
+    """Parse binary or ASCII STL into a welded, normal-carrying mesh."""
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read()
+    except OSError as exc:
+        raise MeshParseError(f"cannot read STL file: {exc}") from exc
+    if len(data) < 15:
+        raise MeshParseError("STL file is too small to contain geometry")
+
+    positions: list[tuple[float, float, float]] = []
+    vertex_of_key: dict[tuple[int, int, int], int] = {}
+    faces: list[tuple[int, int, int, int]] = []
+
+    def add_vertex(coords) -> int:
+        key = (
+            int(round(coords[0] * 1e5)),
+            int(round(coords[1] * 1e5)),
+            int(round(coords[2] * 1e5)),
+        )
+        existing = vertex_of_key.get(key)
+        if existing is None:
+            existing = len(positions)
+            vertex_of_key[key] = existing
+            positions.append((float(coords[0]), float(coords[1]), float(coords[2])))
+        return existing
+
+    triangle_count = 0
+    if len(data) >= 84:
+        triangle_count = struct.unpack_from("<I", data, 80)[0]
+    is_binary = len(data) == 84 + triangle_count * 50 and triangle_count > 0
+
+    if is_binary:
+        cursor = _Cursor(data, 84)
+        for _ in range(triangle_count):
+            cursor.f32s(3)  # stored facet normal, recomputed from winding instead
+            corners = [cursor.f32s(3) for _ in range(3)]
+            cursor.skip(2)  # attribute byte count
+            indices = [add_vertex(corner) for corner in corners]
+            if len(set(indices)) == 3:
+                faces.append((indices[0], indices[1], indices[2], 0))
+    else:
+        text = data.decode("utf-8", "replace")
+        pending: list[tuple[float, float, float]] = []
+        for raw_line in text.splitlines():
+            parts = raw_line.strip().split()
+            if len(parts) >= 4 and parts[0].lower() == "vertex":
+                try:
+                    pending.append((float(parts[1]), float(parts[2]), float(parts[3])))
+                except ValueError:
+                    pending = []
+                    continue
+                if len(pending) == 3:
+                    indices = [add_vertex(corner) for corner in pending]
+                    if len(set(indices)) == 3:
+                        faces.append((indices[0], indices[1], indices[2], 0))
+                    pending = []
+
+    if not positions or not faces:
+        raise MeshParseError("STL contains no usable triangles")
+
+    normals = compute_vertex_normals(positions, faces)
+    return MeshData(
+        name=_split_object_stem(path),
+        vertices=positions,
+        normals=normals,
+        uvs=_planar_uvs(positions, normals),
+        faces=faces,
+        materials=[MeshMaterial(name=_split_object_stem(path))],
+    )
+
+
+# --- MMD PMX --------------------------------------------------------------
+
+
+def _decode_pmx_text(cursor: _Cursor, encoding: str) -> str:
+    byte_length = cursor.i32()
+    if byte_length < 0:
+        raise MeshParseError(f"negative text length {byte_length} in PMX header")
+    return cursor.read(byte_length).decode(encoding, "replace")
+
+
+def parse_pmx_file(path: str) -> MeshData:
+    """Parse MMD PMX 2.0/2.1 into a triangulated mesh with material textures."""
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read()
+    except OSError as exc:
+        raise MeshParseError(f"cannot read PMX file: {exc}") from exc
+    return parse_pmx_bytes(data, name=_split_object_stem(path))
+
+
+def parse_pmx_bytes(data: bytes, name: str = "pmx") -> MeshData:
+    cursor = _Cursor(data)
+    if cursor.read(4) != b"PMX ":
+        raise MeshParseError("not a PMX file (bad magic)")
+    version = cursor.f32()
+    if version < 1.9 or version > 2.2:
+        raise MeshParseError(f"unsupported PMX version {version:.2f}")
+
+    global_count = cursor.u8()
+    if global_count < 8:
+        raise MeshParseError(f"PMX header declares only {global_count} globals")
+    globals_raw = cursor.read(global_count)
+    encoding = "utf-16-le" if globals_raw[0] == 0 else "utf-8"
+    additional_vec4 = globals_raw[1]
+    vertex_index_size = globals_raw[2]
+    texture_index_size = globals_raw[3]
+    material_index_size = globals_raw[4]
+    bone_index_size = globals_raw[5]
+    morph_index_size = globals_raw[6]
+    rigid_index_size = globals_raw[7]
+    for width in (
+        vertex_index_size,
+        texture_index_size,
+        material_index_size,
+        bone_index_size,
+        morph_index_size,
+        rigid_index_size,
+    ):
+        if width not in (1, 2, 4):
+            raise MeshParseError(f"PMX declares an invalid index width of {width}")
+
+    _decode_pmx_text(cursor, encoding)  # model name, local
+    _decode_pmx_text(cursor, encoding)  # model name, universal
+    _decode_pmx_text(cursor, encoding)  # comment, local
+    _decode_pmx_text(cursor, encoding)  # comment, universal
+
+    vertex_count = cursor.i32()
+    if vertex_count < 0:
+        raise MeshParseError("negative PMX vertex count")
+    vertices: list[tuple[float, float, float]] = []
+    normals: list[tuple[float, float, float]] = []
+    uvs: list[tuple[float, float]] = []
+    for _ in range(vertex_count):
+        position = cursor.f32s(3)
+        normal = cursor.f32s(3)
+        uv = cursor.f32s(2)
+        if additional_vec4:
+            cursor.skip(16 * additional_vec4)
+        weight_type = cursor.u8()
+        if weight_type == 0:  # BDEF1
+            cursor.skip(bone_index_size)
+        elif weight_type == 1:  # BDEF2
+            cursor.skip(bone_index_size * 2 + 4)
+        elif weight_type == 2:  # BDEF4
+            cursor.skip(bone_index_size * 4 + 16)
+        elif weight_type == 3:  # SDEF
+            cursor.skip(bone_index_size * 2 + 4 + 36)
+        elif weight_type == 4:  # QDEF
+            cursor.skip(bone_index_size * 4 + 16)
+        else:
+            raise MeshParseError(f"unknown PMX weight type {weight_type}")
+        cursor.skip(4)  # edge scale
+        vertices.append((position[0], position[1], position[2]))
+        normals.append((normal[0], normal[1], normal[2]))
+        # PMX UV origin is top left; store OpenGL style (V up).
+        uvs.append((uv[0], 1.0 - uv[1]))
+
+    surface_count = cursor.i32()
+    if surface_count < 0:
+        raise MeshParseError("negative PMX surface count")
+    indices = [cursor.index(vertex_index_size) for _ in range(surface_count)]
+
+    texture_count = cursor.i32()
+    if texture_count < 0:
+        raise MeshParseError("negative PMX texture count")
+    texture_paths = [_decode_pmx_text(cursor, encoding) for _ in range(texture_count)]
+
+    material_count = cursor.i32()
+    if material_count < 0:
+        raise MeshParseError("negative PMX material count")
+    materials: list[MeshMaterial] = []
+    material_face_counts: list[int] = []
+    for _ in range(material_count):
+        local_name = _decode_pmx_text(cursor, encoding)
+        _decode_pmx_text(cursor, encoding)  # universal name
+        diffuse = cursor.f32s(4)
+        cursor.f32s(3)  # specular
+        cursor.f32()  # specularity
+        cursor.f32s(3)  # ambient
+        cursor.u8()  # draw flags
+        cursor.f32s(4)  # edge colour
+        cursor.f32()  # edge size
+        texture_index = cursor.signed_index(texture_index_size)
+        cursor.signed_index(texture_index_size)  # environment texture
+        cursor.u8()  # environment blend mode
+        toon_reference = cursor.u8()
+        cursor.skip(1 if toon_reference == 0 else texture_index_size)  # toon texture
+        _decode_pmx_text(cursor, encoding)  # memo
+        face_count = cursor.i32()
+
+        texture_path = ""
+        if 0 <= texture_index < len(texture_paths):
+            texture_path = texture_paths[texture_index].replace("\\", "/")
+        materials.append(
+            MeshMaterial(
+                name=local_name or f"material_{len(materials)}",
+                texture_name=(
+                    os.path.splitext(os.path.basename(texture_path))[0] if texture_path else ""
+                ),
+                texture_path=texture_path,
+                color=(
+                    int(min(max(diffuse[0], 0.0), 1.0) * 255),
+                    int(min(max(diffuse[1], 0.0), 1.0) * 255),
+                    int(min(max(diffuse[2], 0.0), 1.0) * 255),
+                    int(min(max(diffuse[3], 0.0), 1.0) * 255),
+                ),
+            )
+        )
+        material_face_counts.append(max(face_count, 0))
+
+    if not vertices or not indices:
+        raise MeshParseError("PMX contains no usable geometry")
+
+    # Map each triangle to the material whose index block it belongs to.
+    faces: list[tuple[int, int, int, int]] = []
+    index_cursor = 0
+    total_indices = len(indices)
+    for material_slot, count in enumerate(material_face_counts):
+        block = min(count, total_indices - index_cursor)
+        if block <= 0:
+            continue
+        block -= block % 3
+        for offset in range(0, block, 3):
+            a = indices[index_cursor + offset]
+            b = indices[index_cursor + offset + 1]
+            c = indices[index_cursor + offset + 2]
+            if max(a, b, c) >= len(vertices):
+                continue
+            if a == b or b == c or a == c:
+                continue
+            faces.append((a, b, c, material_slot))
+        index_cursor += block
+        if index_cursor >= total_indices:
+            break
+
+    # Any surface indices after the declared material blocks still form a mesh.
+    remaining = total_indices - index_cursor
+    remaining -= remaining % 3
+    for offset in range(0, remaining, 3):
+        a = indices[index_cursor + offset]
+        b = indices[index_cursor + offset + 1]
+        c = indices[index_cursor + offset + 2]
+        if max(a, b, c) >= len(vertices) or a == b or b == c or a == c:
+            continue
+        faces.append((a, b, c, 0))
+
+    if not faces:
+        raise MeshParseError("PMX contains no usable triangles")
+    if not materials:
+        materials = [MeshMaterial(name="material_0")]
+
+    return MeshData(
+        name=name,
+        vertices=vertices,
+        normals=normals,
+        uvs=uvs,
+        faces=faces,
+        materials=materials,
+    )
+
+
+# --- MMD PMD --------------------------------------------------------------
+
+
+def _decode_pmd_field(raw: bytes) -> str:
+    terminator = raw.find(b"\x00")
+    if terminator >= 0:
+        raw = raw[:terminator]
+    for encoding in ("cp932", "utf-8", "latin-1"):
+        try:
+            return raw.decode(encoding).strip()
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("latin-1", "replace").strip()
+
+
+def parse_pmd_file(path: str) -> MeshData:
+    """Parse MMD PMD 1.0 into a triangulated mesh."""
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read()
+    except OSError as exc:
+        raise MeshParseError(f"cannot read PMD file: {exc}") from exc
+
+    cursor = _Cursor(data)
+    if cursor.read(3) != b"Pmd":
+        raise MeshParseError("not a PMD file (bad magic)")
+    cursor.f32()  # version
+    cursor.skip(20)  # model name
+    cursor.skip(256)  # comment
+
+    vertex_count = cursor.u32()
+    if vertex_count > cursor.remaining() // 38 + 1:
+        raise MeshParseError(f"PMD vertex count {vertex_count} exceeds the file size")
+    vertices: list[tuple[float, float, float]] = []
+    normals: list[tuple[float, float, float]] = []
+    uvs: list[tuple[float, float]] = []
+    for _ in range(vertex_count):
+        position = cursor.f32s(3)
+        normal = cursor.f32s(3)
+        uv = cursor.f32s(2)
+        cursor.skip(2 + 2 + 1 + 1)  # bone indices, weight, edge flag
+        vertices.append((position[0], position[1], position[2]))
+        normals.append((normal[0], normal[1], normal[2]))
+        uvs.append((uv[0], 1.0 - uv[1]))
+
+    face_index_count = cursor.u32()
+    indices = [cursor.u16() for _ in range(face_index_count)]
+
+    material_count = cursor.u32()
+    materials: list[MeshMaterial] = []
+    material_face_counts: list[int] = []
+    for index in range(material_count):
+        diffuse = cursor.f32s(4)
+        cursor.f32s(3)  # specular
+        cursor.f32()  # specularity
+        cursor.f32s(3)  # ambient
+        cursor.skip(1)  # toon index
+        cursor.skip(1)  # edge flag
+        face_count = cursor.u32()
+        texture_path = _decode_pmd_field(cursor.read(20))
+        materials.append(
+            MeshMaterial(
+                name=f"material_{index}",
+                texture_name=(
+                    os.path.splitext(os.path.basename(texture_path))[0]
+                    if texture_path
+                    else ""
+                ),
+                texture_path=texture_path,
+                color=(
+                    int(min(max(diffuse[0], 0.0), 1.0) * 255),
+                    int(min(max(diffuse[1], 0.0), 1.0) * 255),
+                    int(min(max(diffuse[2], 0.0), 1.0) * 255),
+                    int(min(max(diffuse[3], 0.0), 1.0) * 255),
+                ),
+            )
+        )
+        material_face_counts.append(face_count)
+
+    if not vertices or not indices:
+        raise MeshParseError("PMD contains no usable geometry")
+
+    usable_indices = len(indices) - (len(indices) % 3)
+    faces: list[tuple[int, int, int, int]] = []
+    index_cursor = 0
+    for material_slot, count in enumerate(material_face_counts):
+        block = min(count, usable_indices - index_cursor)
+        if block <= 0:
+            continue
+        block -= block % 3
+        for offset in range(0, block, 3):
+            a = indices[index_cursor + offset]
+            b = indices[index_cursor + offset + 1]
+            c = indices[index_cursor + offset + 2]
+            if max(a, b, c) >= len(vertices) or a == b or b == c or a == c:
+                continue
+            faces.append((a, b, c, material_slot))
+        index_cursor += block
+        if index_cursor >= usable_indices:
+            break
+
+    remaining = usable_indices - index_cursor
+    for offset in range(0, remaining - remaining % 3, 3):
+        a = indices[index_cursor + offset]
+        b = indices[index_cursor + offset + 1]
+        c = indices[index_cursor + offset + 2]
+        if max(a, b, c) >= len(vertices) or a == b or b == c or a == c:
+            continue
+        faces.append((a, b, c, 0))
+
+    if not faces:
+        raise MeshParseError("PMD contains no usable triangles")
+    if not materials:
+        materials = [MeshMaterial(name="material_0")]
+
+    return MeshData(
+        name=_split_object_stem(path),
+        vertices=vertices,
+        normals=normals,
+        uvs=uvs,
+        faces=faces,
+        materials=materials,
+    )
+
+
+# --- dispatch -------------------------------------------------------------
+
+
+def parse_3d_file_native(path: str) -> MeshData:
+    """Parse a supported 3D file without Blender.
+
+    Raises :class:`MeshParseError` for formats that need the Blender backend
+    (``.fbx``, ``.gltf``, ``.glb``, ``.dae``, ``.blend``, ``.ply``, ``.x3d``).
+    """
+    extension = os.path.splitext(str(path))[1].lower()
+    if extension == ".obj":
+        return parse_obj_file(path)
+    if extension == ".stl":
+        return parse_stl_file(path)
+    if extension == ".pmx":
+        return parse_pmx_file(path)
+    if extension == ".pmd":
+        return parse_pmd_file(path)
+    raise MeshParseError(
+        f"{extension or '(no extension)'} needs the Blender backend; "
+        f"pure-Python parsing covers .obj, .stl, .pmx and .pmd"
+    )

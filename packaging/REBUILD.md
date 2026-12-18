@@ -40,6 +40,7 @@ uv run --locked pyinstaller --noconfirm --clean --onedir --contents-directory _i
     --collect-all yt_dlp_ejs `
     --collect-submodules janeconverter.flp `
     --collect-submodules janeconverter.als `
+    --collect-submodules janeconverter.renderware `
     --hidden-import urllib.request `
     --name JaneConverterEngine `
     --paths "src" `

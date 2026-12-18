@@ -1665,6 +1665,17 @@ def main():
     parser.add_argument("--als-target", default="11", help="Target Ableton Live version or profile (e.g. 11, 10, 9; default: 11)")
     parser.add_argument("--als-output", help="Optional destination path for migrated .als project")
     parser.add_argument("--als-overwrite", action="store_true", help="Overwrite original .als file in-place (creates .backup)")
+    parser.add_argument(
+        "--rw-blender-detect",
+        action="store_true",
+        help="Detect the headless Blender install used by the RenderWare (.dff/.txd) pipeline and output JSON",
+    )
+    parser.add_argument("--rw-blender-path", default=None, help="Explicit Blender executable or install folder for the RenderWare pipeline")
+    parser.add_argument("--rw-inspect", default=None, help="Inspect a RenderWare .dff or .txd file and output JSON metadata")
+    parser.add_argument("--rw-convert", default=None, help="Convert a 3D asset (.obj .stl .pmx .pmd .fbx .glb .gltf .dae .ply .blend .x3d) to a GTA San Andreas .dff + .txd pair")
+    parser.add_argument("--rw-output-dir", default=None, help="Optional destination folder for the converted .dff and .txd files")
+    parser.add_argument("--rw-max-size-mb", type=float, default=3.2, help="Per-file size budget in MB for the RenderWare pair (default: 3.2)")
+    parser.add_argument("--rw-verify-preview", action="store_true", help="Deeply validate the written RenderWare stream after conversion")
     parser.add_argument("--version", action="version", version=f"JaneConverter {__version__}")
 
     args = parser.parse_args()
@@ -1722,6 +1733,41 @@ def main():
             print(json.dumps(summary))
         except Exception as error:
             print(json.dumps({"error": str(error)}))
+            sys.exit(1)
+        return
+    if args.rw_blender_detect:
+        from .binaries import detect_blender_info
+        from .renderware import blender_info_payload
+        try:
+            payload = blender_info_payload(detect_blender_info(args.rw_blender_path))
+            print(json.dumps(payload))
+        except Exception as error:
+            print(json.dumps({"error": str(error)}))
+            sys.exit(1)
+        return
+    if args.rw_inspect:
+        from .renderware import inspect_rw_file
+        try:
+            print(json.dumps(inspect_rw_file(args.rw_inspect).to_camel_dict()))
+        except Exception as error:
+            print(json.dumps({"error": str(error)}))
+            sys.exit(1)
+        return
+    if args.rw_convert:
+        from .renderware import convert_3d_to_renderware
+        try:
+            result = convert_3d_to_renderware(
+                input_path=args.rw_convert,
+                output_dir=args.rw_output_dir,
+                max_size_mb=args.rw_max_size_mb,
+                blender_path=args.rw_blender_path,
+                verify_preview=args.rw_verify_preview,
+            )
+            print(json.dumps(result.to_camel_dict()))
+            if not result.success:
+                sys.exit(1)
+        except Exception as error:
+            print(json.dumps({"success": False, "error": str(error)}))
             sys.exit(1)
         return
     if args.compatibility_info:
