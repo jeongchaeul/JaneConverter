@@ -44,17 +44,27 @@ from array import array
 from .constants import (
     MAX_VERTICES_PER_GEOMETRY,
     RPATOMIC_SA_DEFAULT,
+    RPGEOMETRYLIGHT,
+    RPGEOMETRYNORMALS,
+    RPGEOMETRYPOSITIONS,
+    RPGEOMETRYTEXTURED,
     RPGEOMETRY_SA_STATIC,
     RW_ATOMIC,
     RW_BIN_MESH_PLG,
     RW_CLUMP,
     RW_EXTENSION,
+    RW_EXTRA_VERT_COLOUR,
     RW_FRAME_LIST,
     RW_FRAME_NAME,
     RW_GEOMETRY,
     RW_GEOMETRY_LIST,
+    RW_HANIM_KEYFRAME_SIZE,
+    RW_HANIM_PLG,
+    RW_HANIM_VERSION,
     RW_MATERIAL,
     RW_MATERIAL_LIST,
+    RW_RIGHT_TO_RENDER,
+    RW_SKIN_PLG,
     RW_STRUCT,
     RW_STRING,
     RW_TEXTURE,
@@ -63,7 +73,26 @@ from .constants import (
 )
 from .geometry_layout import has_surface_properties
 from .models import MeshData, MeshMaterial
+from .ped_rig import (
+    SA_BONES,
+    SA_BONE_COUNT,
+    SA_SKELETON,
+    PedRig,
+    build_sa_ped_rig,
+    compute_ped_rig,
+    serialize_inverse_bind_matrix,
+)
 from .txd_writer import sanitize_rw_name
+
+# Geometry flags used by stock SA ped skins: positions, textured, normals,
+# light and one explicit UV set (bit 16), with no prelit colour block.
+_RPGEOMETRY_SA_RIGGED = (
+    RPGEOMETRYPOSITIONS
+    | RPGEOMETRYTEXTURED
+    | RPGEOMETRYNORMALS
+    | RPGEOMETRYLIGHT
+    | (1 << 16)
+)
 
 # ASCII budget for a GTA node name before the "_mesh" suffix.
 _MAX_FRAME_NAME_LEN = 20
@@ -79,6 +108,11 @@ def _chunk(chunk_type: int, payload: bytes, library: int) -> bytes:
         + payload
         + b"\x00" * padding
     )
+
+
+def _raw_chunk(chunk_type: int, payload: bytes, library: int) -> bytes:
+    """Write a byte-packed chunk with no 4 byte padding (rigged stream layout)."""
+    return struct.pack("<III", chunk_type, len(payload), library) + payload
 
 
 def _pack_floats(values) -> bytes:
@@ -439,7 +473,7 @@ def _build_material_list(materials: list[MeshMaterial], rw_version: int) -> byte
 
 
 def _build_bin_mesh_plg(
-    triangles: list[tuple[int, int, int, int]], rw_version: int
+    triangles: list[tuple[int, int, int, int]], rw_version: int, library: int = 0
 ) -> bytes:
     """BinMeshPLG in triangle list mode, one split per material."""
     splits: dict[int, list[int]] = {}
@@ -459,7 +493,269 @@ def _build_bin_mesh_plg(
         indices = splits[material_index]
         body += struct.pack("<II", len(indices), material_index)
         body += _pack_u32(indices)
-    return _chunk(RW_BIN_MESH_PLG, bytes(body), 0)
+    return _chunk(RW_BIN_MESH_PLG, bytes(body), library)
+
+
+def _build_skin_plg(rig: PedRig, rw_version: int) -> bytes:
+    """SkinPLG 0x116 in the exact layout stock SA emmet.dff carries."""
+    used_bones = rig.used_bone_indices
+    payload = bytearray()
+    payload += struct.pack(
+        "<BBBB",
+        SA_BONE_COUNT,
+        len(used_bones),
+        rig.max_weights_per_vertex,
+        0,
+    )
+    payload += bytes(used_bones)
+    for indices_row in rig.bone_indices:
+        payload += bytes(int(bone) & 0xFF for bone in indices_row)
+    for weights_row in rig.bone_weights:
+        payload += _pack_floats(weights_row)
+    for matrix in rig.inverse_bind_matrices:
+        payload += _pack_floats(serialize_inverse_bind_matrix(matrix))
+    payload += struct.pack("<III", 0, 0, 0)  # boneLimit, numMeshes, rleSize
+    return _raw_chunk(RW_SKIN_PLG, bytes(payload), rw_version)
+
+
+def _build_rigged_geometry(mesh: MeshData, rw_version: int, rig: PedRig) -> bytes:
+    """Geometry with rigged flags (no prelit) and BinMesh/Skin/ExtraVertColour."""
+    vertex_count = len(rig.vertices)
+    if vertex_count == 0:
+        raise ValueError("mesh has no vertices")
+    if vertex_count > MAX_VERTICES_PER_GEOMETRY:
+        raise ValueError(
+            f"mesh has {vertex_count} vertices, RenderWare geometry structs hold at most "
+            f"{MAX_VERTICES_PER_GEOMETRY}"
+        )
+
+    isfinite = math.isfinite
+    verts = rig.vertices
+    for vertex in verts:
+        if not (isfinite(vertex[0]) and isfinite(vertex[1]) and isfinite(vertex[2])):
+            positions = [
+                (
+                    v[0] if isfinite(v[0]) else 0.0,
+                    v[1] if isfinite(v[1]) else 0.0,
+                    v[2] if isfinite(v[2]) else 0.0,
+                )
+                for v in verts
+            ]
+            break
+    else:
+        positions = verts
+
+    if len(rig.normals) == vertex_count:
+        raw_normals = rig.normals
+        for normal in raw_normals:
+            if not (
+                isfinite(normal[0])
+                and isfinite(normal[1])
+                and isfinite(normal[2])
+            ):
+                normals = [
+                    (
+                        n[0] if isfinite(n[0]) else 0.0,
+                        n[1] if isfinite(n[1]) else 0.0,
+                        n[2] if isfinite(n[2]) else 0.0,
+                    )
+                    for n in raw_normals
+                ]
+                break
+        else:
+            normals = raw_normals
+    else:
+        normals = []
+
+    face_material_count = max(1, len(mesh.materials))
+    triangles: list[tuple[int, int, int, int]] = []
+    append_triangle = triangles.append
+    for face in mesh.faces:
+        if len(face) < 4:
+            continue
+        v0, v1, v2, material = face[0], face[1], face[2], face[3]
+        if not (0 <= v0 < vertex_count and 0 <= v1 < vertex_count and 0 <= v2 < vertex_count):
+            continue
+        if v0 == v1 or v1 == v2 or v0 == v2:
+            continue
+        material_index = int(material)
+        if material_index < 0 or material_index >= face_material_count:
+            material_index = 0
+        append_triangle((v0, v1, v2, material_index))
+    if not triangles:
+        raise ValueError("mesh has no usable triangles")
+
+    if not normals:
+        normals = _compute_normals(positions, triangles)
+
+    if len(mesh.uvs) == vertex_count:
+        raw_uvs = mesh.uvs
+        for uv in raw_uvs:
+            if not (isfinite(uv[0]) and isfinite(uv[1])):
+                uvs = [
+                    (
+                        pair[0] if isfinite(pair[0]) else 0.0,
+                        pair[1] if isfinite(pair[1]) else 0.0,
+                    )
+                    for pair in raw_uvs
+                ]
+                break
+        else:
+            uvs = raw_uvs
+    else:
+        uvs = [(0.0, 0.0)] * vertex_count
+
+    first = positions[0]
+    min_x = max_x = first[0]
+    min_y = max_y = first[1]
+    min_z = max_z = first[2]
+    for x, y, z in positions:
+        if x < min_x:
+            min_x = x
+        elif x > max_x:
+            max_x = x
+        if y < min_y:
+            min_y = y
+        elif y > max_y:
+            max_y = y
+        if z < min_z:
+            min_z = z
+        elif z > max_z:
+            max_z = z
+    cx = (min_x + max_x) * 0.5
+    cy = (min_y + max_y) * 0.5
+    cz = (min_z + max_z) * 0.5
+    radius = 0.0
+    for x, y, z in positions:
+        dx = x - cx
+        dy = y - cy
+        dz = z - cz
+        distance = dx * dx + dy * dy + dz * dz
+        if distance > radius:
+            radius = distance
+    radius = math.sqrt(radius) if radius > 0.0 else 1e-4
+
+    body = bytearray()
+    body += struct.pack("<IIII", _RPGEOMETRY_SA_RIGGED, len(triangles), vertex_count, 1)
+    if has_surface_properties(rw_version):
+        body += struct.pack("<fff", 1.0, 0.0, 1.0)
+    # Rigged ped geometry carries no prelit colour block.
+
+    flat_uvs: list[float] = []
+    append_uv = flat_uvs.append
+    for u, v in uvs:
+        append_uv(u)
+        append_uv(1.0 - v)
+    body += _pack_floats(flat_uvs)
+
+    corners = [0] * (len(triangles) * 4)
+    offset = 0
+    for v0, v1, v2, material_index in triangles:
+        corners[offset] = v1
+        corners[offset + 1] = v0
+        corners[offset + 2] = material_index
+        corners[offset + 3] = v2
+        offset += 4
+    body += _pack_u16(corners)
+
+    body += struct.pack("<ffff", cx, cy, cz, radius)
+    body += struct.pack("<II", 1, 1)
+
+    flat_positions: list[float] = []
+    append_position = flat_positions.append
+    for x, y, z in positions:
+        append_position(x)
+        append_position(y)
+        append_position(z)
+    body += _pack_floats(flat_positions)
+
+    flat_normals: list[float] = []
+    append_normal = flat_normals.append
+    for nx, ny, nz in normals:
+        append_normal(nx)
+        append_normal(ny)
+        append_normal(nz)
+    body += _pack_floats(flat_normals)
+
+    extension = (
+        _build_bin_mesh_plg(triangles, rw_version, library=rw_version)
+        + _build_skin_plg(rig, rw_version)
+        + _raw_chunk(RW_EXTRA_VERT_COLOUR, b"\x00\x00\x00\x00", rw_version)
+    )
+    parts = [
+        _chunk(RW_STRUCT, bytes(body), rw_version),
+        _build_material_list(mesh.materials or [_DEFAULT_MATERIAL], rw_version),
+        _raw_chunk(RW_EXTENSION, extension, rw_version),
+    ]
+    return _raw_chunk(RW_GEOMETRY, b"".join(parts), rw_version)
+
+
+def _build_rigged_frame_list(rw_version: int) -> bytes:
+    """33-frame hierarchy: unnamed root plus the 32 HAnim bones."""
+    frames = bytearray()
+    # Frame 0: unnamed scene root at origin, parent -1, matflag 0x00020003.
+    frames += _pack_floats((1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0))
+    frames += struct.pack("<iI", -1, 0x00020003)
+    for index, bone in enumerate(SA_BONES):
+        local = SA_SKELETON.local_translations[index]
+        frames += _pack_floats(
+            (
+                1.0, 0.0, 0.0,
+                0.0, 1.0, 0.0,
+                0.0, 0.0, 1.0,
+                local[0], local[1], local[2],
+            )
+        )
+        frames += struct.pack("<iI", bone.parent_frame, 0x00000003)
+
+    struct_payload = struct.pack("<I", len(SA_BONES) + 1) + bytes(frames)
+    body = bytearray()
+    body += _raw_chunk(RW_STRUCT, struct_payload, rw_version)
+    # Frame 0 has an empty Extension.
+    body += _raw_chunk(RW_EXTENSION, b"", rw_version)
+    for index, bone in enumerate(SA_BONES):
+        if index == 0:
+            hanim_payload = bytearray()
+            hanim_payload += struct.pack(
+                "<IIIII",
+                RW_HANIM_VERSION,
+                0,
+                SA_BONE_COUNT,
+                0,
+                RW_HANIM_KEYFRAME_SIZE,
+            )
+            for node_index, node_bone in enumerate(SA_BONES):
+                hanim_payload += struct.pack(
+                    "<iii",
+                    node_bone.bone_id,
+                    node_index,
+                    node_bone.hanim_flags,
+                )
+            hanim_chunk = _raw_chunk(RW_HANIM_PLG, bytes(hanim_payload), rw_version)
+        else:
+            hanim_chunk = _raw_chunk(
+                RW_HANIM_PLG,
+                struct.pack("<III", RW_HANIM_VERSION, bone.bone_id, 0),
+                rw_version,
+            )
+        frame_name_chunk = _raw_chunk(
+            RW_FRAME_NAME, bone.name.encode("ascii", "replace"), rw_version
+        )
+        body += _raw_chunk(
+            RW_EXTENSION, hanim_chunk + frame_name_chunk, rw_version
+        )
+    return _raw_chunk(RW_FRAME_LIST, bytes(body), rw_version)
+
+
+def _build_rigged_atomic(rw_version: int) -> bytes:
+    struct_chunk = _raw_chunk(
+        RW_STRUCT, struct.pack("<IIII", 0, 0, RPATOMIC_SA_DEFAULT, 0), rw_version
+    )
+    right_to_render = _raw_chunk(
+        RW_RIGHT_TO_RENDER, struct.pack("<II", RW_SKIN_PLG, 1), rw_version
+    )
+    extension = _raw_chunk(RW_EXTENSION, right_to_render, rw_version)
+    return _raw_chunk(RW_ATOMIC, struct_chunk + extension, rw_version)
 
 
 def _build_frame_list(frame_names: list[str], rw_version: int) -> bytes:
@@ -504,7 +800,9 @@ def _material_total_size(material: MeshMaterial) -> int:
     return total
 
 
-def estimate_dff_size_bytes(mesh: MeshData, rw_version: int = RW_VERSION_GTASA) -> int:
+def estimate_dff_size_bytes(
+    mesh: MeshData, rw_version: int = RW_VERSION_GTASA, rigged: bool = False
+) -> int:
     """Return the exact byte length ``build_dff_bytes`` produces for ``mesh``.
 
     Linear in the mesh counts (vertices, triangles, materials, frame names and
@@ -542,15 +840,53 @@ def estimate_dff_size_bytes(mesh: MeshData, rw_version: int = RW_VERSION_GTASA) 
     if triangle_count == 0:
         raise ValueError("mesh has no usable triangles")
 
-    # Geometry struct chunk: header + fixed body + surface properties (RW < 3.4)
-    # + colours, UVs, triangles, morph target and vertices.
-    geometry_struct = 12 + 40 + (12 if has_surface_properties(rw_version) else 0)
-    geometry_struct += 36 * vertex_count + 8 * triangle_count
-
     materials = mesh.materials or [_DEFAULT_MATERIAL]
     material_list = 28 + 4 * len(materials)
     for material in materials:
         material_list += _material_total_size(material)
+
+    if rigged:
+        rig = compute_ped_rig(mesh)
+        used_count = len(rig.used_bone_indices)
+        # Rigged Geometry struct: header + surface props (legacy only) +
+        # UVs + triangles + sphere + morph flags + positions + normals.
+        # No prelit block, so vertices cost 32 bytes (UV + pos + normal).
+        geometry_struct = 12 + 40 + (12 if has_surface_properties(rw_version) else 0)
+        geometry_struct += 32 * vertex_count + 8 * triangle_count
+
+        bin_mesh = 12 + (12 + 8 * len(split_materials) + 12 * triangle_count)
+        skin_payload = (
+            4
+            + used_count
+            + 4 * vertex_count
+            + 16 * vertex_count
+            + SA_BONE_COUNT * 64
+            + 12
+        )
+        skin_chunk = 12 + skin_payload
+        extra_vert_colour = 12 + 4
+        geometry_extension = 12 + bin_mesh + skin_chunk + extra_vert_colour
+        geometry = 12 + geometry_struct + material_list + geometry_extension
+        geometry_list = 28 + geometry
+
+        frame_struct = 12 + 4 + 33 * 56
+        frame_extensions = 12  # frame 0 empty extension
+        root_hanim = 12 + 20 + SA_BONE_COUNT * 12
+        frame_extensions += 12 + root_hanim + (12 + len(SA_BONES[0].name.encode("ascii")))
+        for bone in SA_BONES[1:]:
+            hanim = 12 + 12
+            frame_name = 12 + len(bone.name.encode("ascii"))
+            frame_extensions += 12 + hanim + frame_name
+        frame_list = 12 + frame_struct + frame_extensions
+
+        atomic = 12 + (12 + 16) + (12 + (12 + 8))
+        payload = 24 + frame_list + geometry_list + atomic + 12
+        return 12 + payload
+
+    # Geometry struct chunk: header + fixed body + surface properties (RW < 3.4)
+    # + colours, UVs, triangles, morph target and vertices.
+    geometry_struct = 12 + 40 + (12 if has_surface_properties(rw_version) else 0)
+    geometry_struct += 36 * vertex_count + 8 * triangle_count
 
     # BinMeshPLG chunk plus the Geometry extension chunk that wraps it.
     bin_mesh = 24 + 8 * len(split_materials) + 12 * triangle_count
@@ -569,10 +905,28 @@ def estimate_dff_size_bytes(mesh: MeshData, rw_version: int = RW_VERSION_GTASA) 
     return 12 + payload
 
 
-def build_dff_bytes(mesh: MeshData, rw_version: int = RW_VERSION_GTASA) -> bytes:
+def build_dff_bytes(
+    mesh: MeshData, rw_version: int = RW_VERSION_GTASA, rigged: bool = False
+) -> bytes:
     """Pack a single mesh into a complete SA PC Clump."""
     if mesh is None:
         raise ValueError("mesh is required")
+
+    if rigged:
+        rig = build_sa_ped_rig(mesh)
+        geometry_list = _raw_chunk(
+            RW_GEOMETRY_LIST,
+            _raw_chunk(RW_STRUCT, struct.pack("<I", 1), rw_version)
+            + _build_rigged_geometry(mesh, rw_version, rig),
+            rw_version,
+        )
+        payload = bytearray()
+        payload += _raw_chunk(RW_STRUCT, struct.pack("<III", 1, 0, 0), rw_version)
+        payload += _build_rigged_frame_list(rw_version)
+        payload += geometry_list
+        payload += _build_rigged_atomic(rw_version)
+        payload += _raw_chunk(RW_EXTENSION, b"", rw_version)
+        return _raw_chunk(RW_CLUMP, bytes(payload), rw_version)
 
     geometry_list = _chunk(
         RW_GEOMETRY_LIST,
@@ -709,6 +1063,22 @@ def decimate_mesh_simple(mesh: MeshData, ratio: float) -> MeshData:
         else None
     )
     colors = [(0, 0, 0, 255)] * new_count if source_colors is not None else None
+    source_bone_indices = (
+        mesh.bone_indices
+        if mesh.bone_indices and len(mesh.bone_indices) == len(verts)
+        else None
+    )
+    source_bone_weights = (
+        mesh.bone_weights
+        if mesh.bone_weights and len(mesh.bone_weights) == len(verts)
+        else None
+    )
+    new_bone_indices = (
+        [None] * new_count if source_bone_indices is not None else None
+    )
+    new_bone_weights = (
+        [None] * new_count if source_bone_weights is not None else None
+    )
 
     for old_index, new_index in enumerate(new_indices):
         if filled[new_index]:
@@ -721,6 +1091,10 @@ def decimate_mesh_simple(mesh: MeshData, ratio: float) -> MeshData:
             new_uvs[new_index] = source_uvs[old_index]
         if colors is not None:
             colors[new_index] = source_colors[old_index]
+        if new_bone_indices is not None:
+            new_bone_indices[new_index] = source_bone_indices[old_index]
+        if new_bone_weights is not None:
+            new_bone_weights[new_index] = source_bone_weights[old_index]
 
     old_count = len(new_indices)
     seen: set[tuple[int, int, int, int]] = set()
@@ -754,6 +1128,18 @@ def decimate_mesh_simple(mesh: MeshData, ratio: float) -> MeshData:
         faces=new_faces,
         materials=list(mesh.materials),
         vertex_colors=colors,
+        bone_names=list(mesh.bone_names) if mesh.bone_names is not None else None,
+        bone_alt_names=(
+            list(mesh.bone_alt_names) if mesh.bone_alt_names is not None else None
+        ),
+        bone_parents=(
+            list(mesh.bone_parents) if mesh.bone_parents is not None else None
+        ),
+        bone_positions=(
+            list(mesh.bone_positions) if mesh.bone_positions is not None else None
+        ),
+        bone_indices=new_bone_indices,
+        bone_weights=new_bone_weights,
     )
 
 
@@ -783,6 +1169,7 @@ def write_dff_with_budget(
     output_path: str,
     max_size_bytes: int,
     rw_version: int = RW_VERSION_GTASA,
+    rigged: bool = False,
 ) -> tuple[int, float, int, int, list[str]]:
     """Write the largest Clump that fits the vertex cap and the byte budget.
 
@@ -808,8 +1195,18 @@ def write_dff_with_budget(
             f"{MAX_VERTICES_PER_GEOMETRY} vertex geometry limit"
         )
 
-    estimated = estimate_dff_size_bytes(current, rw_version)
-    data = build_dff_bytes(current, rw_version) if estimated <= max_size_bytes else None
+    def _estimate(candidate: MeshData) -> int:
+        if rigged:
+            return estimate_dff_size_bytes(candidate, rw_version, rigged=True)
+        return estimate_dff_size_bytes(candidate, rw_version)
+
+    def _build(candidate: MeshData) -> bytes:
+        if rigged:
+            return build_dff_bytes(candidate, rw_version, rigged=True)
+        return build_dff_bytes(candidate, rw_version)
+
+    estimated = _estimate(current)
+    data = _build(current) if estimated <= max_size_bytes else None
     attempts = 0
     while (
         (len(data) if data is not None else estimated) > max_size_bytes
@@ -829,14 +1226,14 @@ def write_dff_with_budget(
             break
         current = candidate
         attempts += 1
-        estimated = estimate_dff_size_bytes(current, rw_version)
+        estimated = _estimate(current)
         if estimated <= max_size_bytes:
-            data = build_dff_bytes(current, rw_version)
+            data = _build(current)
         else:
             data = None
 
     if data is None:
-        data = build_dff_bytes(current, rw_version)
+        data = _build(current)
 
     if len(data) > max_size_bytes:
         warnings.append(

@@ -402,10 +402,11 @@ def convert_3d_to_renderware(
 ) -> RwConvertResult:
     """Convert a 3D asset into an installable ``.dff`` + ``.txd`` pair.
 
-    ``preset`` selects the engine target (``gtasa``, ``gtavc``, ``gta3`` or
-    ``rw36``); it fixes the RenderWare chunk stamp, the native texture platform
-    and device ids, and provides the default size budget when ``max_size_mb``
-    is not given.
+    ``preset`` selects the engine target (``gtasa``, ``gtavc``, ``gta3``,
+    ``samp_skin`` or ``rw36``); it fixes the RenderWare chunk stamp, the native
+    texture platform and device ids, and provides the default size budget when
+    ``max_size_mb`` is not given. ``samp_skin`` also enables the rigged
+    33-frame HAnimPLG / SkinPLG ped writer.
 
     Never raises for an asset problem: a bad input, a missing backend, or a
     failed verification returns ``success=False`` with a populated ``error``.
@@ -414,6 +415,7 @@ def convert_3d_to_renderware(
     rw_version = int(target["rw_version"])
     platform_id = int(target["platform_id"])
     device_id = int(target["device_id"])
+    rigged = bool(target.get("rigged", False))
     if max_size_mb is None:
         max_size_mb = float(target["default_max_size_mb"])
 
@@ -514,7 +516,9 @@ def convert_3d_to_renderware(
             ),
         )
         dff_size, decimation_ratio, vertex_count, triangle_count, dff_warnings = (
-            write_dff_with_budget(mesh, dff_path, dff_cap, rw_version)
+            write_dff_with_budget(
+                mesh, dff_path, dff_cap, rw_version, rigged=rigged
+            )
         )
         warnings.extend(dff_warnings)
 

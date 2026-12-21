@@ -86,6 +86,7 @@ describe("RenderWareConverterView", () => {
     expect(container.textContent).toContain("GTA: Vice City");
     expect(container.textContent).toContain("GTA III");
     expect(container.textContent).toContain("Generic RenderWare 3.6");
+    expect(container.textContent).toContain("GTA SA / SA-MP Ped Skin");
 
     const budget = container.querySelector('input[type="number"]') as HTMLInputElement | null;
     expect(budget).not.toBeNull();
@@ -276,6 +277,70 @@ describe("RenderWareConverterView", () => {
       "rw36",
     );
     expect(container.textContent).toContain("Target: Generic RenderWare 3.6");
+  });
+
+  it("selects the samp_skin preset with its 2.0 MB budget and forwards it", async () => {
+    bridge.choose3dModelFile.mockResolvedValue("D:\\Projects\\ped.pmx");
+    bridge.rwConvert.mockResolvedValue({
+      success: true,
+      inputPath: "D:\\Projects\\ped.pmx",
+      dffPath: "D:\\Projects\\converted\\ped.dff",
+      txdPath: "D:\\Projects\\converted\\ped.txd",
+      dffSizeBytes: 512000,
+      txdSizeBytes: 256000,
+      maxSizeBytes: 2097152,
+      withinSizeBudget: true,
+      vertexCount: 1200,
+      triangleCount: 900,
+      textureCount: 1,
+      decimationRatio: 1.0,
+      textureMaxDim: 256,
+      backendUsed: "native",
+      preset: "samp_skin",
+      verified: true,
+      previewVerified: true,
+      warnings: [],
+      error: null,
+    });
+
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(<RenderWareConverterView onStatus={vi.fn()} />);
+    });
+
+    const presetButton = Array.from(container.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("GTA SA / SA-MP Ped Skin"),
+    );
+    expect(presetButton).toBeDefined();
+    await act(async () => {
+      presetButton?.click();
+    });
+    expect(presetButton?.getAttribute("aria-pressed")).toBe("true");
+    expect(container.textContent).toContain("RenderWare 3.6.0.3 · D3D9 · Rigged");
+    expect(container.textContent).toContain("2.0 MB default");
+    const budget = container.querySelector('input[type="number"]') as HTMLInputElement | null;
+    expect(budget?.value).toBe("2");
+
+    const browseBtn = Array.from(container.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("Browse 3D model"),
+    );
+    await act(async () => {
+      browseBtn?.click();
+    });
+    const convertBtn = Array.from(container.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("Convert to DFF / TXD"),
+    );
+    await act(async () => {
+      convertBtn?.click();
+    });
+    expect(bridge.rwConvert).toHaveBeenCalledWith(
+      "D:\\Projects\\ped.pmx",
+      undefined,
+      2,
+      undefined,
+      true,
+      "samp_skin",
+    );
   });
 
   it("auto-installs missing Blender add-ons and refreshes the add-on chips", async () => {    bridge.rwDetectBlender.mockResolvedValue({

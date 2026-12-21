@@ -45,6 +45,13 @@ class MeshData:
     faces: list[tuple[int, int, int, int]]
     materials: list[MeshMaterial]
     vertex_colors: list[tuple[int, int, int, int]] | None = None
+    # Optional PMX/MMD skinning data carried into the rigged ped writer.
+    bone_names: list[str] | None = None
+    bone_alt_names: list[str] | None = None
+    bone_parents: list[int] | None = None
+    bone_positions: list[tuple[float, float, float]] | None = None
+    bone_indices: list[tuple[int, int, int, int]] | None = None
+    bone_weights: list[tuple[float, float, float, float]] | None = None
 
     @property
     def triangle_count(self) -> int:

@@ -37,6 +37,7 @@ from janeconverter.renderware import (
     nearest_power_of_two,
     parse_obj_file,
     parse_pmd_file,
+    parse_pmx_bytes,
     parse_pmx_file,
     parse_stl_file,
     prepare_texture_mipmaps,
@@ -57,15 +58,22 @@ from janeconverter.renderware.constants import (
     RPGEOMETRYTEXTURED2,
     RPGEOMETRY_SA_STATIC,
     RW_ATOMIC,
+    RW_BIN_MESH_PLG,
     RW_CLUMP,
     RW_EXTENSION,
+    RW_EXTRA_VERT_COLOUR,
     RW_FRAME_LIST,
     RW_FRAME_NAME,
     RW_GEOMETRY,
     RW_GEOMETRY_LIST,
+    RW_HANIM_KEYFRAME_SIZE,
+    RW_HANIM_PLG,
+    RW_HANIM_VERSION,
     RW_MATERIAL,
     RW_MATERIAL_LIST,
     RW_PLATFORM_D3D9,
+    RW_RIGHT_TO_RENDER,
+    RW_SKIN_PLG,
     RW_STRING,
     RW_STRUCT,
     RW_TEXTURE,
@@ -80,6 +88,15 @@ from janeconverter.renderware.constants import (
 from janeconverter.renderware.geometry_layout import (
     geometry_uv_set_count,
     has_surface_properties,
+)
+from janeconverter.renderware.ped_rig import (
+    SA_BONES,
+    SA_BONE_COUNT,
+    SA_SKELETON,
+    build_sa_ped_rig,
+    compute_ped_rig,
+    map_pmx_bones_to_sa,
+    matmul4,
 )
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -2291,13 +2308,14 @@ def test_convert_result_serializes_camel_case(tmp_path):
 
 def test_rw_presets_table_is_complete():
     assert DEFAULT_RW_PRESET == "gtasa"
-    assert set(RW_PRESETS) == {"gtasa", "gtavc", "gta3", "rw36"}
+    assert set(RW_PRESETS) == {"gtasa", "gtavc", "gta3", "rw36", "samp_skin"}
 
     expected = {
         "gtasa": ("GTA: San Andreas", RW_VERSION_GTASA, "3.6.0.3", 9, 2, 3.2),
         "gtavc": ("GTA: Vice City", RW_VERSION_GTAVC, "3.4.0.3", 8, 1, 3.2),
         "gta3": ("GTA III", RW_VERSION_GTA3, "3.3.0.2", 8, 1, 3.2),
         "rw36": ("Generic RenderWare 3.6", RW_VERSION_GTASA, "3.6.0.3", 9, 2, 8.0),
+        "samp_skin": ("GTA SA / SA-MP Ped Skin", RW_VERSION_GTASA, "3.6.0.3", 9, 2, 2.0),
     }
     for preset_id, (label, version, version_label, platform, device, budget) in expected.items():
         preset = get_rw_preset(preset_id)
@@ -2308,6 +2326,10 @@ def test_rw_presets_table_is_complete():
         assert preset["platform_id"] == platform
         assert preset["device_id"] == device
         assert preset["default_max_size_mb"] == pytest.approx(budget)
+        if preset_id == "samp_skin":
+            assert preset["rigged"] is True
+        else:
+            assert not preset.get("rigged")
 
 
 def test_get_rw_preset_defaults_and_copies():
@@ -2641,3 +2663,750 @@ def test_cli_rw_preset_selects_target(tmp_path, capsys):
     assert info.rw_version_hex == f"0x{RW_VERSION_GTA3:08X}"
     assert info.platform_id is None  # a Clump carries no native texture struct
     assert inspect_rw_file(payload["txdPath"]).platform_id == RW_PLATFORM_D3D8
+
+
+# --- 10. GTA SA / SA-MP rigged ped skin ----------------------------------
+
+
+def build_pmx_rigged_bytes() -> bytes:
+    """Minimal PMX 2.0 with BDEF1/2/4/SDEF/QDEF weights and a JP/EN bone table."""
+    out = bytearray()
+    out += b"PMX "
+    out += struct.pack("<f", 2.0)
+    out += struct.pack("<B", 8)
+    # utf8, no extra vec4, vertex=1, texture=1, material=1,
+    # bone=1, morph=1, rigid=1
+    out += bytes((1, 0, 1, 1, 1, 1, 1, 1))
+    for text in ("rigged_ped", "rigged_ped", "comment", "comment"):
+        raw = text.encode("utf-8")
+        out += struct.pack("<i", len(raw)) + raw
+
+    def add_vertex(position, uv, weight_type, payload):
+        out.extend(struct.pack("<3f", *position))
+        out.extend(struct.pack("<3f", 0.0, 0.0, 1.0))
+        out.extend(struct.pack("<2f", *uv))
+        out.append(weight_type)
+        out.extend(payload)
+        out.extend(struct.pack("<f", 1.0))
+
+    out += struct.pack("<i", 6)
+    # v0 BDEF1 -> Spine (2)
+    add_vertex((0.0, 0.02, 0.0), (0.0, 0.0), 0, struct.pack("<b", 2))
+    # v1 BDEF2 -> Pelvis 0.25, Spine1 0.75
+    add_vertex((0.12, 0.0, 0.0), (1.0, 0.0), 1, struct.pack("<bbf", 1, 3, 0.25))
+    # v2 BDEF4 -> Root .1, Pelvis .2, Spine .3, Spine1 .4
+    add_vertex(
+        (-0.12, 0.0, 0.0), (0.0, 1.0), 2,
+        struct.pack("<4b4f", 0, 1, 2, 3, 0.1, 0.2, 0.3, 0.4),
+    )
+    # v3 SDEF -> Neck .6, Head .4
+    add_vertex(
+        (0.0, 0.5, 0.05), (1.0, 1.0), 3,
+        struct.pack("<bbf", 4, 5, 0.6) + b"\x00" * 36,
+    )
+    # v4 QDEF -> Spine .2 + .3 merged, Neck .25, Hair->Head .25
+    add_vertex(
+        (0.2, 0.95, 0.0), (0.5, 0.5), 4,
+        struct.pack("<4b4f", 2, 2, 4, 6, 0.2, 0.3, 0.25, 0.25),
+    )
+    # v5 BDEF1 with a negative index, clamped safely by the parser
+    add_vertex((0.0, 1.0, 0.0), (0.25, 0.75), 0, struct.pack("<b", -1))
+
+    indices = [0, 1, 2, 2, 3, 4]
+    out += struct.pack("<i", len(indices))
+    out += bytes(indices)
+
+    out += struct.pack("<i", 1)
+    texture = "skin.png".encode("utf-8")
+    out += struct.pack("<i", len(texture)) + texture
+
+    out += struct.pack("<i", 1)
+    for text in ("mat_local", "mat_universal"):
+        raw = text.encode("utf-8")
+        out += struct.pack("<i", len(raw)) + raw
+    out += struct.pack("<4f", 0.9, 0.3, 0.1, 1.0)
+    out += struct.pack("<3f", 0.0, 0.0, 0.0)
+    out += struct.pack("<f", 5.0)
+    out += struct.pack("<3f", 0.5, 0.5, 0.5)
+    out += struct.pack("<B", 0)
+    out += struct.pack("<4f", 0.0, 0.0, 0.0, 1.0)
+    out += struct.pack("<f", 1.0)
+    out += struct.pack("<b", 0)
+    out += struct.pack("<b", -1)
+    out += struct.pack("<B", 0)
+    out += struct.pack("<B", 1)
+    out += struct.pack("<B", 0)
+    memo = b"memo"
+    out += struct.pack("<i", len(memo)) + memo
+    out += struct.pack("<i", len(indices))
+
+    bones = [
+        ("全ての親", "Root", (0.0, 0.0, 0.0), -1),
+        ("センター", "Center", (0.0, 0.0, 0.0), 0),
+        ("上半身", "Spine", (0.0, 0.10, 0.0), 1),
+        ("上半身2", "Spine1", (0.0, 0.26, 0.0), 2),
+        ("首", "Neck", (0.0, 0.52, 0.0), 3),
+        ("頭", "Head", (0.0, 0.68, 0.0), 4),
+        ("髪01", "Hair01", (0.0, 0.80, 0.0), 5),
+    ]
+    out += struct.pack("<i", len(bones))
+    for local_name, alt_name, position, parent in bones:
+        for text in (local_name, alt_name):
+            raw = text.encode("utf-8")
+            out += struct.pack("<i", len(raw)) + raw
+        out += struct.pack("<3f", *position)
+        out += struct.pack("<b", parent)
+        out += struct.pack("<i", 0)  # deform layer
+        out += struct.pack("<H", 0)  # flags: tail is a bone index
+        out += struct.pack("<b", -1)  # tail bone index
+    return bytes(out)
+
+
+def test_parse_pmx_weights_and_bone_section(tmp_path):
+    pmx_path = str(tmp_path / "rigged.pmx")
+    with open(pmx_path, "wb") as handle:
+        handle.write(build_pmx_rigged_bytes())
+    mesh = parse_pmx_file(pmx_path)
+
+    assert mesh.vertex_count == 6
+    assert mesh.triangle_count == 2
+    assert mesh.bone_names == [
+        "全ての親",
+        "センター",
+        "上半身",
+        "上半身2",
+        "首",
+        "頭",
+        "髪01",
+    ]
+    assert mesh.bone_alt_names == ["Root", "Center", "Spine", "Spine1", "Neck", "Head", "Hair01"]
+    assert mesh.bone_parents == [-1, 0, 1, 2, 3, 4, 5]
+    assert mesh.bone_positions[5] == pytest.approx((0.0, 0.68, 0.0))
+    assert mesh.bone_positions[6] == pytest.approx((0.0, 0.80, 0.0))
+
+    assert mesh.bone_indices[0] == (2, 0, 0, 0)
+    assert mesh.bone_weights[0] == pytest.approx((1.0, 0.0, 0.0, 0.0))
+    assert mesh.bone_indices[1] == (1, 3, 0, 0)
+    assert mesh.bone_weights[1] == pytest.approx((0.25, 0.75, 0.0, 0.0))
+    assert mesh.bone_indices[2] == (0, 1, 2, 3)
+    assert mesh.bone_weights[2] == pytest.approx((0.1, 0.2, 0.3, 0.4))
+    assert mesh.bone_indices[3] == (4, 5, 0, 0)
+    assert mesh.bone_weights[3] == pytest.approx((0.6, 0.4, 0.0, 0.0))
+    assert mesh.bone_indices[4] == (2, 2, 4, 6)
+    assert mesh.bone_weights[4] == pytest.approx((0.2, 0.3, 0.25, 0.25))
+    # Negative index from BDEF1 is clamped to a zero-weight slot.
+    assert mesh.bone_indices[5] == (0, 0, 0, 0)
+    assert mesh.bone_weights[5] == pytest.approx((0.0, 0.0, 0.0, 0.0))
+
+
+def test_parse_pmx_minimal_fixture_without_bones_still_works():
+    mesh = parse_pmx_bytes(build_pmx_bytes())
+    assert mesh.vertex_count == 4
+    assert mesh.bone_names is None
+    assert mesh.bone_parents is None
+    assert mesh.bone_indices is not None
+    assert mesh.bone_weights[0] == pytest.approx((1.0, 0.0, 0.0, 0.0))
+
+
+def test_map_pmx_bones_to_sa_jp_and_en():
+    pairs = [
+        ("全ての親", 0),
+        ("センター", 1),
+        ("下半身", 1),
+        ("上半身", 2),
+        ("上半身2", 3),
+        ("首", 4),
+        ("頭", 5),
+        ("あご", 6),
+        ("左肩", 9),
+        ("右肩", 15),
+        ("左腕", 10),
+        ("右腕", 16),
+        ("左ひじ", 11),
+        ("右ひじ", 17),
+        ("左手首", 12),
+        ("右手首", 18),
+        ("左親指0", 13),
+        ("左中指2", 14),
+        ("左中指２", 14),
+        ("右小指０", 19),
+        ("右薬指2", 20),
+        ("左足", 24),
+        ("右足", 28),
+        ("左ひざ", 25),
+        ("右ひざ", 29),
+        ("左足首", 26),
+        ("右足首", 30),
+        ("左つま先", 27),
+        ("右つま先", 31),
+        ("左胸", 21),
+        ("右胸", 22),
+        ("Root", 0),
+        ("Center", 1),
+        ("Pelvis", 1),
+        ("Spine", 2),
+        ("Spine1", 3),
+        ("Neck", 4),
+        ("Head", 5),
+        ("Jaw", 6),
+        ("Clavicle", 9),
+        ("L Clavicle", 9),
+        ("R Clavicle", 15),
+        ("L UpperArm", 10),
+        ("R UpperArm", 16),
+        ("Left Forearm", 11),
+        ("R Forearm", 17),
+        ("L Hand", 12),
+        ("Right Hand", 18),
+        ("L Finger", 13),
+        ("L Finger01", 14),
+        ("R Finger", 19),
+        ("R Finger01", 20),
+        ("L breast", 21),
+        ("R breast", 22),
+        ("Belly", 23),
+        ("L Thigh", 24),
+        ("R Thigh", 28),
+        ("L Calf", 25),
+        ("R Calf", 29),
+        ("L Foot", 26),
+        ("R Foot", 30),
+        ("L Toe0", 27),
+        ("R Toe0", 31),
+        ("L Brow", 7),
+        ("R Brow", 8),
+        ("Left Upper Arm", 10),
+        ("UpperArm_R", 16),
+        ("LeftUpperArm", 10),
+        ("mixamorig:RightArm", 16),
+    ]
+    for name, expected in pairs:
+        assert map_pmx_bones_to_sa([name]) == [expected], name
+
+
+def test_map_pmx_bones_walks_unmapped_children_to_sa_ancestors():
+    names = ["全ての親", "上半身", "謎の補助", "髪飾り", "スカート", "その他パーツ"]
+    parents = [-1, 0, 1, 2, -1, -1]
+    mapped = map_pmx_bones_to_sa(names, None, parents)
+    assert mapped == [0, 2, 2, 2, 1, 3]
+
+    alt_mapped = map_pmx_bones_to_sa(
+        ["ボーンA", "ボーンB", "ボーンC"],
+        ["HairFront", "Skirt01", "UnknownPart"],
+        [-1, -1, -1],
+    )
+    assert alt_mapped == [5, 1, 3]
+
+
+def test_canonical_sa_bone_table_and_inverse_bind_matrices():
+    expected = [
+        (1, 0, 0, "Root", 0x00),
+        (2, 1, 1, "Pelvis", 0x00),
+        (3, 2, 2, "Spine", 0x02),
+        (4, 3, 3, "Spine1", 0x02),
+        (5, 4, 4, "Neck", 0x02),
+        (6, 5, 5, "Head", 0x02),
+        (7, 6, 8, "Jaw", 0x03),
+        (8, 6, 6, "L Brow", 0x03),
+        (9, 6, 7, "R Brow", 0x01),
+        (10, 5, 31, "Bip01 L Clavicle", 0x02),
+        (11, 10, 32, "L UpperArm", 0x00),
+        (12, 11, 33, "L Forearm", 0x00),
+        (13, 12, 34, "L Hand", 0x00),
+        (14, 13, 35, "L Finger", 0x00),
+        (15, 14, 36, "L Finger01", 0x01),
+        (16, 5, 21, "Bip01 R Clavicle", 0x00),
+        (17, 16, 22, "R UpperArm", 0x00),
+        (18, 17, 23, "R Forearm", 0x00),
+        (19, 18, 24, "R Hand", 0x00),
+        (20, 19, 25, "R Finger", 0x00),
+        (21, 20, 26, "R Finger01", 0x01),
+        (22, 4, 302, "L breast", 0x03),
+        (23, 4, 301, "R breast", 0x01),
+        (24, 3, 201, "Belly", 0x01),
+        (25, 3, 41, "L Thigh", 0x02),
+        (26, 25, 42, "L Calf", 0x00),
+        (27, 26, 43, "L Foot", 0x00),
+        (28, 27, 44, "L Toe0", 0x01),
+        (29, 3, 51, "R Thigh", 0x00),
+        (30, 29, 52, "R Calf", 0x00),
+        (31, 30, 53, "R Foot", 0x00),
+        (32, 31, 54, "R Toe0", 0x01),
+    ]
+    assert SA_BONE_COUNT == 32
+    assert [
+        (bone.frame_index, bone.parent_frame, bone.bone_id, bone.name, bone.hanim_flags)
+        for bone in SA_BONES
+    ] == expected
+
+    positions = {bone.name: SA_SKELETON.positions[index] for index, bone in enumerate(SA_BONES)}
+    assert positions["Root"] == pytest.approx((0.0, 0.0, 0.0))
+    assert positions["Pelvis"][2] == pytest.approx(0.0, abs=0.05)
+    assert positions["Head"][2] == pytest.approx(0.68, abs=0.05)
+    assert positions["L Foot"][2] == pytest.approx(-0.85, abs=0.05)
+    assert positions["L Toe0"][2] == pytest.approx(-0.92, abs=0.05)
+    for left, right in (
+        ("Bip01 L Clavicle", "Bip01 R Clavicle"),
+        ("L UpperArm", "R UpperArm"),
+        ("L Forearm", "R Forearm"),
+        ("L Hand", "R Hand"),
+        ("L Thigh", "R Thigh"),
+        ("L Calf", "R Calf"),
+        ("L Foot", "R Foot"),
+        ("L Toe0", "R Toe0"),
+        ("L breast", "R breast"),
+    ):
+        lx, ly, lz = positions[left]
+        rx, ry, rz = positions[right]
+        assert lx == pytest.approx(-rx, abs=1e-6)
+        assert ly == pytest.approx(ry, abs=1e-6)
+        assert lz == pytest.approx(rz, abs=1e-6)
+
+    identity = (1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+    for index in range(SA_BONE_COUNT):
+        world = SA_SKELETON.world_matrices[index]
+        inverse = SA_SKELETON.inverse_bind_matrices[index]
+        product = matmul4(inverse, world)
+        for actual, wanted in zip(product, identity):
+            assert abs(actual - wanted) < 1e-5, index
+        # And the other order too (rigid transforms commute with their inverse).
+        product_reverse = matmul4(world, inverse)
+        for actual, wanted in zip(product_reverse, identity):
+            assert abs(actual - wanted) < 1e-5, index
+
+
+def test_compute_ped_rig_keeps_already_sa_scale_mesh_untouched():
+    vertices = [
+        (-0.2, 0.0, -0.92),
+        (0.2, 0.0, -0.92),
+        (0.2, 0.0, 0.83),
+        (-0.2, 0.0, 0.83),
+    ]
+    mesh = MeshData(
+        name="sa_scale",
+        vertices=list(vertices),
+        normals=[(0.0, 1.0, 0.0)] * 4,
+        uvs=[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)],
+        faces=[(0, 1, 2, 0), (0, 2, 3, 0)],
+        materials=[MeshMaterial(name="Mat")],
+    )
+    rig = compute_ped_rig(mesh)
+    assert rig.fitted is False
+    assert rig.vertices == vertices
+    for indices_row, weights_row in zip(rig.bone_indices, rig.bone_weights):
+        assert all(0 <= bone < 32 for bone in indices_row)
+        assert sum(weights_row) == pytest.approx(1.0)
+        assert rig.used_bone_indices == sorted(set(rig.used_bone_indices))
+
+
+def test_compute_ped_rig_fits_tall_mmd_scale_mesh():
+    mesh = MeshData(
+        name="tall",
+        vertices=[(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (1.0, 0.0, 20.0), (0.0, 0.0, 20.0)],
+        normals=[(0.0, -1.0, 0.0)] * 4,
+        uvs=[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)],
+        faces=[(0, 1, 2, 0), (0, 2, 3, 0)],
+        materials=[MeshMaterial(name="Mat")],
+    )
+    rig = compute_ped_rig(mesh)
+    assert rig.fitted is True
+    zs = [vertex[2] for vertex in rig.vertices]
+    assert max(zs) - min(zs) == pytest.approx(1.75, abs=1e-3)
+    assert min(zs) == pytest.approx(-0.92, abs=1e-3)
+    assert len(rig.bone_indices) == mesh.vertex_count
+    for weights_row in rig.bone_weights:
+        assert sum(weights_row) == pytest.approx(1.0)
+
+
+def test_compute_ped_rig_rotates_y_up_mmd_mesh_to_z_up():
+    mesh = MeshData(
+        name="y_up",
+        vertices=[(0.0, -0.85, 0.0), (0.2, 0.0, 0.0), (-0.2, 0.0, 0.0), (0.0, 0.9, 0.0)],
+        normals=[(0.0, 0.0, 1.0)] * 4,
+        uvs=[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)],
+        faces=[(0, 1, 2, 0), (1, 2, 3, 0)],
+        materials=[MeshMaterial(name="Mat")],
+    )
+    rig = compute_ped_rig(mesh)
+    assert rig.fitted is True
+    zs = [vertex[2] for vertex in rig.vertices]
+    assert max(zs) - min(zs) == pytest.approx(1.75, abs=1e-3)
+    assert min(zs) == pytest.approx(-0.92, abs=1e-3)
+
+
+def test_decimate_mesh_simple_preserves_bone_weights_and_metadata():
+    mesh = make_grid_mesh("rigged_dense", size=9)
+    original_indices = [(index % 32, (index + 1) % 32, 0, 0) for index in range(mesh.vertex_count)]
+    original_weights = [(0.25, 0.75, 0.0, 0.0)] * mesh.vertex_count
+    mesh.bone_names = ["Root", "Pelvis"]
+    mesh.bone_alt_names = ["全ての親", "センター"]
+    mesh.bone_parents = [-1, 0]
+    mesh.bone_positions = [(0.0, 0.0, 0.0), (0.0, 0.0, 0.0)]
+    mesh.bone_indices = original_indices
+    mesh.bone_weights = original_weights
+    original_by_vertex = dict(zip(mesh.vertices, original_indices))
+
+    decimated = decimate_mesh_simple(mesh, 0.4)
+    assert decimated.vertex_count < mesh.vertex_count
+    assert decimated.bone_names == ["Root", "Pelvis"]
+    assert decimated.bone_alt_names == ["全ての親", "センター"]
+    assert decimated.bone_parents == [-1, 0]
+    assert decimated.bone_positions == [(0.0, 0.0, 0.0), (0.0, 0.0, 0.0)]
+    assert decimated.bone_indices is not None
+    assert len(decimated.bone_indices) == decimated.vertex_count
+    assert decimated.bone_weights == original_weights[: decimated.vertex_count]
+    for vertex, index_row, weight_row in zip(
+        decimated.vertices, decimated.bone_indices, decimated.bone_weights
+    ):
+        assert index_row == original_by_vertex[vertex]
+        assert weight_row == pytest.approx((0.25, 0.75, 0.0, 0.0))
+
+
+def test_estimate_dff_size_bytes_matches_rigged_build_exactly():
+    grid = make_grid_mesh("rigged_est", size=5, texture_name="rigged_tex")
+    tall = MeshData(
+        name="tall_est",
+        vertices=[(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (1.0, 0.0, 10.0), (0.0, 0.0, 10.0)],
+        normals=[(0.0, -1.0, 0.0)] * 4,
+        uvs=[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)],
+        faces=[(0, 1, 2, 0), (0, 2, 3, 0)],
+        materials=[MeshMaterial(name="Mat", texture_name="tall_tex")],
+    )
+    for mesh in (grid, tall):
+        estimated = estimate_dff_size_bytes(mesh, RW_VERSION_GTASA, rigged=True)
+        built = len(build_dff_bytes(mesh, RW_VERSION_GTASA, rigged=True))
+        assert estimated == built, mesh.name
+
+
+def _packed_chunks(data: bytes, start: int, end: int):
+    pos = start
+    limit = min(end, len(data))
+    while pos + 12 <= limit:
+        chunk_type, chunk_size = struct.unpack_from("<II", data, pos)
+        data_start = pos + 12
+        data_end = data_start + chunk_size
+        if data_end > limit:
+            break
+        yield chunk_type, data_start, data_end
+        pos = data_end
+
+
+def _assert_samp_skin_layout(data: bytes):
+    """Walk a rigged ped DFF and assert the emmet.dff binary contract."""
+    root_type, root_size, root_library = struct.unpack_from("<III", data, 0)
+    assert root_type == RW_CLUMP
+    assert root_library == RW_VERSION_GTASA
+    root_end = root_size + 12
+    assert root_end == len(data)
+    clump_children = list(_packed_chunks(data, 12, root_end))
+    assert [entry[0] for entry in clump_children] == [
+        RW_STRUCT,
+        RW_FRAME_LIST,
+        RW_GEOMETRY_LIST,
+        RW_ATOMIC,
+        RW_EXTENSION,
+    ]
+
+    # --- FrameList: 33 frames + HAnimPLG / FrameName extensions -------------
+    frame_list_start, frame_list_end = clump_children[1][1], clump_children[1][2]
+    frame_children = list(_packed_chunks(data, frame_list_start, frame_list_end))
+    assert frame_children[0][0] == RW_STRUCT
+    frame_struct_start = frame_children[0][1]
+    assert struct.unpack_from("<I", data, frame_struct_start)[0] == 33
+    cursor = frame_struct_start + 4
+    frame_parents = []
+    frame_flags = []
+    local_positions = []
+    for _ in range(33):
+        matrix = struct.unpack_from("<12f", data, cursor)
+        parent, flags = struct.unpack_from("<iI", data, cursor + 48)
+        cursor += 56
+        frame_parents.append(parent)
+        frame_flags.append(flags)
+        local_positions.append((matrix[9], matrix[10], matrix[11]))
+    assert cursor == frame_children[0][2]
+    assert frame_parents[0] == -1
+    assert frame_flags[0] == 0x00020003
+    assert local_positions[0] == pytest.approx((0.0, 0.0, 0.0))
+    world_positions = [(0.0, 0.0, 0.0)]
+    for index, bone in enumerate(SA_BONES, start=1):
+        assert frame_parents[index] == bone.parent_frame
+        assert frame_flags[index] == 0x00000003
+        parent_world = world_positions[bone.parent_frame]
+        local = local_positions[index]
+        world = (
+            parent_world[0] + local[0],
+            parent_world[1] + local[1],
+            parent_world[2] + local[2],
+        )
+        world_positions.append(world)
+        assert world == pytest.approx(SA_SKELETON.positions[index - 1], abs=1e-5)
+
+    frame_extensions = frame_children[1:]
+    assert len(frame_extensions) == 33
+    assert all(entry[0] == RW_EXTENSION for entry in frame_extensions)
+    assert frame_extensions[0][1] == frame_extensions[0][2]  # empty root extension
+
+    root_ext = list(_packed_chunks(data, frame_extensions[1][1], frame_extensions[1][2]))
+    assert [entry[0] for entry in root_ext] == [RW_HANIM_PLG, RW_FRAME_NAME]
+    hanim_start, hanim_end = root_ext[0][1], root_ext[0][2]
+    assert hanim_end - hanim_start == 404
+    version, node_id, num_nodes, hierarchy_flags, key_frame_size = struct.unpack_from(
+        "<IIIII", data, hanim_start
+    )
+    assert version == RW_HANIM_VERSION == 0x100
+    assert node_id == 0
+    assert num_nodes == SA_BONE_COUNT == 32
+    assert hierarchy_flags == 0
+    assert key_frame_size == RW_HANIM_KEYFRAME_SIZE == 36
+    for index, bone in enumerate(SA_BONES):
+        bone_id, bone_index, node_flags = struct.unpack_from(
+            "<iii", data, hanim_start + 20 + 12 * index
+        )
+        assert bone_id == bone.bone_id
+        assert bone_index == index
+        assert node_flags == bone.hanim_flags
+    root_name = data[root_ext[1][1] : root_ext[1][2]]
+    assert root_name == b"Root"
+    assert b"\x00" not in root_name
+
+    for frame_index in range(2, 33):
+        bone = SA_BONES[frame_index - 1]
+        ext = list(
+            _packed_chunks(
+                data, frame_extensions[frame_index][1], frame_extensions[frame_index][2]
+            )
+        )
+        assert [entry[0] for entry in ext] == [RW_HANIM_PLG, RW_FRAME_NAME]
+        h_start, h_end = ext[0][1], ext[0][2]
+        assert h_end - h_start == 12
+        assert struct.unpack_from("<III", data, h_start) == (
+            RW_HANIM_VERSION,
+            bone.bone_id,
+            0,
+        )
+        name_bytes = data[ext[1][1] : ext[1][2]]
+        assert name_bytes == bone.name.encode("ascii")
+        assert b"\x00" not in name_bytes
+
+    # --- Geometry -----------------------------------------------------------
+    geometry_list_start, geometry_list_end = clump_children[2][1], clump_children[2][2]
+    geo_list_children = list(_packed_chunks(data, geometry_list_start, geometry_list_end))
+    assert [entry[0] for entry in geo_list_children] == [RW_STRUCT, RW_GEOMETRY]
+    geometry_children = list(
+        _packed_chunks(data, geo_list_children[1][1], geo_list_children[1][2])
+    )
+    assert [entry[0] for entry in geometry_children] == [
+        RW_STRUCT,
+        RW_MATERIAL_LIST,
+        RW_EXTENSION,
+    ]
+    struct_start, struct_end = geometry_children[0][1], geometry_children[0][2]
+    flags, triangle_count, vertex_count, morph_targets = struct.unpack_from(
+        "<IIII", data, struct_start
+    )
+    assert flags == 0x00010036
+    assert flags & 0x08 == 0  # no RPGEOMETRYPRELIT
+    assert morph_targets == 1
+    assert triangle_count > 0
+    assert vertex_count > 0
+    # Canonical struct size: 40 fixed + 32 per vertex (UV + pos + normal) + 8 per tri.
+    assert struct_end - struct_start == 40 + 32 * vertex_count + 8 * triangle_count
+
+    ext_children = list(
+        _packed_chunks(data, geometry_children[2][1], geometry_children[2][2])
+    )
+    assert [entry[0] for entry in ext_children] == [
+        RW_BIN_MESH_PLG,
+        RW_SKIN_PLG,
+        RW_EXTRA_VERT_COLOUR,
+    ]
+
+    # --- SkinPLG 0x116 ------------------------------------------------------
+    skin_start, skin_end = ext_children[1][1], ext_children[1][2]
+    skin = data[skin_start:skin_end]
+    num_bones, num_used_bones, max_weights, pad = struct.unpack_from("<BBBB", skin, 0)
+    assert num_bones == 32
+    assert pad == 0
+    assert 1 <= max_weights <= 4
+    used_bones = list(skin[4 : 4 + num_used_bones])
+    assert used_bones == sorted(set(used_bones))
+    position = 4 + num_used_bones
+    indices_size = vertex_count * 4
+    weights_size = vertex_count * 16
+    matrices_size = 32 * 64
+    assert position + indices_size + weights_size + matrices_size + 12 == len(skin)
+    vertex_indices = skin[position : position + indices_size]
+    position += indices_size
+    assert all(index < 32 for index in vertex_indices)
+    vertex_weights = struct.unpack_from(f"<{vertex_count * 4}f", skin, position)
+    position += weights_size
+    for vertex in range(vertex_count):
+        row = vertex_weights[vertex * 4 : (vertex + 1) * 4]
+        assert sum(row) == pytest.approx(1.0, abs=1e-4)
+        assert all(weight >= 0.0 for weight in row)
+    computed_used = sorted(
+        {
+            vertex_indices[slot]
+            for slot in range(indices_size)
+            if vertex_weights[slot] > 0.0
+        }
+    )
+    assert used_bones == computed_used
+    assert num_used_bones == len(used_bones)
+    matrices = struct.unpack_from(f"<{32 * 16}f", skin, position)
+    position += matrices_size
+    for bone_index in range(32):
+        matrix = matrices[bone_index * 16 : (bone_index + 1) * 16]
+        assert matrix[3] == 0.0
+        assert matrix[7] == 0.0
+        assert matrix[11] == 0.0
+        assert matrix[15] == 0.0
+        assert matrix[0:3] == pytest.approx((1.0, 0.0, 0.0))
+        assert matrix[4:7] == pytest.approx((0.0, 1.0, 0.0))
+        assert matrix[8:11] == pytest.approx((0.0, 0.0, 1.0))
+        bone_position = SA_SKELETON.positions[bone_index]
+        assert matrix[12:15] == pytest.approx(
+            (-bone_position[0], -bone_position[1], -bone_position[2]), abs=1e-5
+        )
+    assert position + 12 == len(skin)
+    assert skin[position:] == b"\x00" * 12
+
+    assert data[ext_children[2][1] : ext_children[2][2]] == b"\x00\x00\x00\x00"
+
+    # --- Atomic + RightToRender (0x116, 1) ----------------------------------
+    atomic_children = list(
+        _packed_chunks(data, clump_children[3][1], clump_children[3][2])
+    )
+    assert [entry[0] for entry in atomic_children] == [RW_STRUCT, RW_EXTENSION]
+    assert struct.unpack_from("<IIII", data, atomic_children[0][1]) == (0, 0, 5, 0)
+    right_children = list(
+        _packed_chunks(data, atomic_children[1][1], atomic_children[1][2])
+    )
+    assert [entry[0] for entry in right_children] == [RW_RIGHT_TO_RENDER]
+    payload = data[right_children[0][1] : right_children[0][2]]
+    assert len(payload) == 8
+    assert struct.unpack("<II", payload) == (RW_SKIN_PLG, 1) == (0x116, 1)
+
+    return vertex_count, triangle_count, used_bones
+
+
+@pytest.mark.usefixtures("no_blender")
+def test_samp_skin_pmx_conversion_roundtrip(tmp_path):
+    source = tmp_path / "rigged.pmx"
+    source.write_bytes(build_pmx_rigged_bytes())
+    write_png(str(tmp_path / "skin.png"), 32, 32, (180, 130, 100), mode="RGB")
+
+    result = convert_3d_to_renderware(
+        str(source), output_dir=str(tmp_path / "out"), preset="samp_skin"
+    )
+    assert result.success is True, result.error
+    assert result.preset == "samp_skin"
+    assert result.max_size_bytes == int(2.0 * 1024 * 1024)
+    assert result.within_size_budget is True
+    assert result.dff_size_bytes + result.txd_size_bytes <= int(2.0 * 1024 * 1024)
+
+    info = inspect_rw_file(result.dff_path)
+    assert info.is_gtasa_compatible is True
+    assert info.frame_count == 33
+    assert info.errors == []
+    assert info.geometry_count == 1
+    assert info.atomic_count == 1
+
+    with open(result.dff_path, "rb") as handle:
+        data = handle.read()
+    vertex_count, triangle_count, used_bones = _assert_samp_skin_layout(data)
+    assert vertex_count == 6
+    assert triangle_count == 2
+    # PMX bones mapped onto SA indices: Root, Pelvis, Spine, Spine1, Neck, Head
+    # (the hair bone walks to Head; the negative-index vertex falls back to Head).
+    assert used_bones == [0, 1, 2, 3, 4, 5]
+
+
+@pytest.mark.usefixtures("no_blender")
+def test_samp_skin_obj_fallback_weights_and_budget(tmp_path):
+    texture = write_png(str(tmp_path / "ped_tex.png"), 32, 32, (120, 90, 70), mode="RGB")
+    obj_path = tmp_path / "tall_ped.obj"
+    obj_path.write_text(
+        "\n".join(
+            [
+                "mtllib tall_ped.mtl",
+                "v 0.0 0.0 0.0",
+                "v 1.0 0.0 0.0",
+                "v 1.0 0.0 20.0",
+                "v 0.0 0.0 20.0",
+                "vt 0.0 0.0",
+                "vt 1.0 0.0",
+                "vt 1.0 1.0",
+                "vt 0.0 1.0",
+                "vn 0.0 -1.0 0.0",
+                "usemtl Mat",
+                "f 1/1/1 2/2/1 3/3/1",
+                "f 1/1/1 3/3/1 4/4/1",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    with open(tmp_path / "tall_ped.mtl", "w", encoding="utf-8") as handle:
+        handle.write("newmtl Mat\n")
+        handle.write(f"map_Kd {os.path.basename(texture)}\n")
+
+    result = convert_3d_to_renderware(
+        str(obj_path), output_dir=str(tmp_path / "out"), preset="samp_skin"
+    )
+    assert result.success is True, result.error
+    assert result.preset == "samp_skin"
+    assert result.max_size_bytes == int(2.0 * 1024 * 1024)
+    assert result.within_size_budget is True
+    assert result.dff_size_bytes + result.txd_size_bytes <= int(2.0 * 1024 * 1024)
+    info = inspect_rw_file(result.dff_path)
+    assert info.is_gtasa_compatible is True
+    assert info.frame_count == 33
+    assert info.errors == []
+    with open(result.dff_path, "rb") as handle:
+        data = handle.read()
+    vertex_count, _triangle_count, used_bones = _assert_samp_skin_layout(data)
+    assert vertex_count == 4
+    assert used_bones  # fallback weights always reference at least one SA bone
+
+    mesh = parse_obj_file(str(obj_path))
+    rig = compute_ped_rig(mesh)
+    assert rig.fitted is True
+    zs = [vertex[2] for vertex in rig.vertices]
+    assert max(zs) - min(zs) == pytest.approx(1.75, abs=1e-3)
+    assert min(zs) == pytest.approx(-0.92, abs=1e-3)
+    for indices_row, weights_row in zip(rig.bone_indices, rig.bone_weights):
+        assert all(0 <= bone < 32 for bone in indices_row)
+        assert sum(weights_row) == pytest.approx(1.0)
+
+
+@pytest.mark.usefixtures("no_blender")
+def test_cli_rw_preset_samp_skin(tmp_path, capsys):
+    from janeconverter.cli import main
+
+    source = tmp_path / "cli_ped.pmx"
+    source.write_bytes(build_pmx_rigged_bytes())
+    write_png(str(tmp_path / "skin.png"), 32, 32, (90, 140, 200), mode="RGB")
+
+    argv = sys.argv
+    try:
+        sys.argv = [
+            "janeconverter",
+            "--rw-convert",
+            str(source),
+            "--rw-output-dir",
+            str(tmp_path / "out"),
+            "--rw-preset",
+            "samp_skin",
+        ]
+        main()
+    finally:
+        sys.argv = argv
+
+    payload = json.loads(capsys.readouterr().out.strip())
+    assert payload["preset"] == "samp_skin"
+    assert payload["success"] is True, payload["error"]
+    assert payload["maxSizeBytes"] == int(2.0 * 1024 * 1024)
+    info = inspect_rw_file(payload["dffPath"])
+    assert info.frame_count == 33
+    assert info.errors == []

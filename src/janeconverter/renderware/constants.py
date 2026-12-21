@@ -57,6 +57,13 @@ RW_GEOMETRY_LIST = 0x1A
 RW_RIGHT_TO_RENDER = 0x1F
 RW_BIN_MESH_PLG = 0x050E
 RW_FRAME_NAME = 0x0253F2FE
+RW_SKIN_PLG = 0x116
+RW_HANIM_PLG = 0x11E
+RW_EXTRA_VERT_COLOUR = 0x0253F2FD
+
+# HAnimPLG skeleton header constants written for GTA SA / SA-MP ped skins.
+RW_HANIM_VERSION = 0x100
+RW_HANIM_KEYFRAME_SIZE = 36
 
 # --- Geometry (rpGeometry) flags ------------------------------------------
 RPGEOMETRYTRISTRIP = 0x00000001
@@ -68,6 +75,7 @@ RPGEOMETRYLIGHT = 0x00000020
 RPGEOMETRYMODULATEMATERIALCOLOR = 0x00000040
 RPGEOMETRYTEXTURED2 = 0x00000080
 RPGEOMETRYNATIVE = 0x01000000
+RPGEOMETRY_UV_COUNT_MASK = 0x00FF0000
 
 # Flags the SA renderer expects on a static, lit, textured, prelit mesh.
 RPGEOMETRY_SA_STATIC = (
@@ -215,6 +223,16 @@ RW_PRESETS: dict[str, dict] = {
         "platform_id": RW_PLATFORM_D3D9,
         "device_id": RW_TXD_DEVICE_D3D9,
         "default_max_size_mb": 8.0,
+    },
+    "samp_skin": {
+        "id": "samp_skin",
+        "label": "GTA SA / SA-MP Ped Skin",
+        "rw_version": RW_VERSION_GTASA,
+        "rw_version_label": "3.6.0.3",
+        "platform_id": RW_PLATFORM_D3D9,
+        "device_id": RW_TXD_DEVICE_D3D9,
+        "default_max_size_mb": 2.0,
+        "rigged": True,
     },
 }
 

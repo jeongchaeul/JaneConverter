@@ -6,7 +6,9 @@ requiring a game-side re-export:
 
 * :func:`convert_3d_to_renderware` drives the whole pipeline (backend choice,
   Mahoraga fallback cascade, size budgeting, texture synthesis, verification)
-  for a selectable target preset (``gtasa``, ``gtavc``, ``gta3``, ``rw36``).
+  for a selectable target preset (``gtasa``, ``gtavc``, ``gta3``, ``rw36``,
+  ``samp_skin``). ``samp_skin`` emits the 33-frame rigged SA-MP ped skeleton
+  with HAnimPLG, SkinPLG and the skin RightToRender atomic plugin.
 * :func:`verify_rw_pair` gates the result: format checks, texture
   cross-reference, and optional deep stream validation.
 * :func:`inspect_rw_file` reports the structure of an existing ``.dff``/``.txd``.
@@ -63,6 +65,13 @@ from .mesh_parsers import (
     parse_stl_file,
 )
 from .models import MeshData, MeshMaterial, RwConvertResult, RwInspectResult, RwTextureInfo
+from .ped_rig import (
+    SA_BONES,
+    SA_BONE_COUNT,
+    build_sa_ped_rig,
+    compute_ped_rig,
+    map_pmx_bones_to_sa,
+)
 from .txd_writer import build_txd_bytes, sanitize_rw_name, write_txd_with_budget
 from .verifier import verify_rw_pair
 
@@ -96,6 +105,12 @@ __all__ = [
     "write_txd_with_budget",
     "decimate_mesh_simple",
     "sanitize_rw_name",
+    # ped skeleton / rigging
+    "SA_BONES",
+    "SA_BONE_COUNT",
+    "build_sa_ped_rig",
+    "compute_ped_rig",
+    "map_pmx_bones_to_sa",
     # compression
     "encode_dxt1_rgba",
     "encode_dxt5_rgba",

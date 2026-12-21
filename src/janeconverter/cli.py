@@ -1817,7 +1817,7 @@ def main():
     parser.add_argument(
         "--rw-preset",
         default="gtasa",
-        help="Target engine preset for conversion: gtasa (GTA: San Andreas), gtavc (GTA: Vice City), gta3 (GTA III), rw36 (generic RenderWare 3.6); default: gtasa",
+        help="Target engine preset for conversion: gtasa (GTA: San Andreas), samp_skin (GTA SA / SA-MP rigged ped), gtavc (GTA: Vice City), gta3 (GTA III), rw36 (generic RenderWare 3.6); default: gtasa",
     )
     parser.add_argument("--version", action="version", version=f"JaneConverter {__version__}")
 

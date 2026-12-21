@@ -441,6 +441,66 @@ def _decode_pmx_text(cursor: _Cursor, encoding: str) -> str:
     return cursor.read(byte_length).decode(encoding, "replace")
 
 
+def _parse_pmx_bones(
+    cursor: _Cursor, encoding: str, bone_index_size: int
+) -> tuple[list[str], list[str], list[tuple[float, float, float]], list[int]] | None:
+    """Read the PMX bone table defensively.
+
+    Returns ``(local_names, alt_names, positions, parents)`` or ``None`` when
+    the section is absent or truncated (minimal fixtures end after materials).
+    """
+    try:
+        bone_count = cursor.i32()
+    except MeshParseError:
+        return None
+    if bone_count <= 0 or bone_count > cursor.remaining() // 12 + 1:
+        return None
+    local_names: list[str] = []
+    alt_names: list[str] = []
+    positions: list[tuple[float, float, float]] = []
+    parents: list[int] = []
+    try:
+        for _ in range(bone_count):
+            local_name = _decode_pmx_text(cursor, encoding)
+            alt_name = _decode_pmx_text(cursor, encoding)
+            position = cursor.f32s(3)
+            parent = cursor.signed_index(bone_index_size)
+            cursor.i32()  # deform layer
+            flags = cursor.u16()
+            if flags & 0x0001:
+                cursor.skip(12)  # tail position offset
+            else:
+                cursor.signed_index(bone_index_size)  # tail bone index
+            if flags & 0x0300:  # inherit rotation / translation
+                cursor.signed_index(bone_index_size)
+                cursor.f32()
+            if flags & 0x0400:  # fixed axis
+                cursor.skip(12)
+            if flags & 0x0800:  # local coordinate axes
+                cursor.skip(24)
+            if flags & 0x2000:  # external parent deform
+                cursor.i32()
+            if flags & 0x0020:  # IK chain
+                cursor.signed_index(bone_index_size)  # target
+                cursor.i32()  # loop count
+                cursor.f32()  # limit angle
+                link_count = cursor.i32()
+                if link_count < 0 or link_count > 1024:
+                    raise MeshParseError("invalid PMX IK link count")
+                for _link in range(link_count):
+                    cursor.signed_index(bone_index_size)
+                    has_limit = cursor.u8()
+                    if has_limit:
+                        cursor.skip(24)
+            local_names.append(local_name)
+            alt_names.append(alt_name)
+            positions.append((float(position[0]), float(position[1]), float(position[2])))
+            parents.append(int(parent))
+    except (MeshParseError, struct.error, IndexError, ValueError):
+        return None
+    return local_names, alt_names, positions, parents
+
+
 def parse_pmx_file(path: str) -> MeshData:
     """Parse MMD PMX 2.0/2.1 into a triangulated mesh with material textures."""
     try:
@@ -493,6 +553,8 @@ def parse_pmx_bytes(data: bytes, name: str = "pmx") -> MeshData:
     vertices: list[tuple[float, float, float]] = []
     normals: list[tuple[float, float, float]] = []
     uvs: list[tuple[float, float]] = []
+    vertex_bone_indices: list[tuple[int, int, int, int]] = []
+    vertex_bone_weights: list[tuple[float, float, float, float]] = []
     for _ in range(vertex_count):
         position = cursor.f32s(3)
         normal = cursor.f32s(3)
@@ -501,17 +563,42 @@ def parse_pmx_bytes(data: bytes, name: str = "pmx") -> MeshData:
             cursor.skip(16 * additional_vec4)
         weight_type = cursor.u8()
         if weight_type == 0:  # BDEF1
-            cursor.skip(bone_index_size)
+            raw_indices = [cursor.signed_index(bone_index_size)]
+            raw_weights = [1.0]
         elif weight_type == 1:  # BDEF2
-            cursor.skip(bone_index_size * 2 + 4)
-        elif weight_type == 2:  # BDEF4
-            cursor.skip(bone_index_size * 4 + 16)
+            first = cursor.signed_index(bone_index_size)
+            second = cursor.signed_index(bone_index_size)
+            weight = cursor.f32()
+            raw_indices = [first, second]
+            raw_weights = [weight, 1.0 - weight]
+        elif weight_type in (2, 4):  # BDEF4 / QDEF
+            raw_indices = [cursor.signed_index(bone_index_size) for _ in range(4)]
+            raw_weights = list(cursor.f32s(4))
         elif weight_type == 3:  # SDEF
-            cursor.skip(bone_index_size * 2 + 4 + 36)
-        elif weight_type == 4:  # QDEF
-            cursor.skip(bone_index_size * 4 + 16)
+            first = cursor.signed_index(bone_index_size)
+            second = cursor.signed_index(bone_index_size)
+            weight = cursor.f32()
+            cursor.skip(36)  # C, R0, R1 spherical deform vectors
+            raw_indices = [first, second]
+            raw_weights = [weight, 1.0 - weight]
         else:
             raise MeshParseError(f"unknown PMX weight type {weight_type}")
+        slot_indices = [0, 0, 0, 0]
+        slot_weights = [0.0, 0.0, 0.0, 0.0]
+        for slot in range(min(4, len(raw_indices))):
+            bone_index = int(raw_indices[slot])
+            bone_weight = float(raw_weights[slot]) if slot < len(raw_weights) else 0.0
+            if bone_index < 0 or not math.isfinite(bone_weight) or bone_weight < 0.0:
+                bone_index = 0
+                bone_weight = 0.0
+            slot_indices[slot] = bone_index
+            slot_weights[slot] = bone_weight
+        vertex_bone_indices.append(
+            (slot_indices[0], slot_indices[1], slot_indices[2], slot_indices[3])
+        )
+        vertex_bone_weights.append(
+            (slot_weights[0], slot_weights[1], slot_weights[2], slot_weights[3])
+        )
         cursor.skip(4)  # edge scale
         vertices.append((position[0], position[1], position[2]))
         normals.append((normal[0], normal[1], normal[2]))
@@ -571,6 +658,8 @@ def parse_pmx_bytes(data: bytes, name: str = "pmx") -> MeshData:
         )
         material_face_counts.append(max(face_count, 0))
 
+    bones = _parse_pmx_bones(cursor, encoding, bone_index_size)
+
     if not vertices or not indices:
         raise MeshParseError("PMX contains no usable geometry")
 
@@ -612,6 +701,30 @@ def parse_pmx_bytes(data: bytes, name: str = "pmx") -> MeshData:
     if not materials:
         materials = [MeshMaterial(name="material_0")]
 
+    bone_names = bone_alt_names = bone_positions = bone_parents = None
+    if bones is not None:
+        bone_names, bone_alt_names, bone_positions, bone_parents = bones
+        bone_count = len(bone_names)
+        for vertex_index in range(len(vertex_bone_indices)):
+            indices_row = list(vertex_bone_indices[vertex_index])
+            weights_row = list(vertex_bone_weights[vertex_index])
+            for slot in range(4):
+                if indices_row[slot] >= bone_count:
+                    indices_row[slot] = 0
+                    weights_row[slot] = 0.0
+            vertex_bone_indices[vertex_index] = (
+                indices_row[0],
+                indices_row[1],
+                indices_row[2],
+                indices_row[3],
+            )
+            vertex_bone_weights[vertex_index] = (
+                weights_row[0],
+                weights_row[1],
+                weights_row[2],
+                weights_row[3],
+            )
+
     return MeshData(
         name=name,
         vertices=vertices,
@@ -619,6 +732,12 @@ def parse_pmx_bytes(data: bytes, name: str = "pmx") -> MeshData:
         uvs=uvs,
         faces=faces,
         materials=materials,
+        bone_names=bone_names,
+        bone_alt_names=bone_alt_names,
+        bone_parents=bone_parents,
+        bone_positions=bone_positions,
+        bone_indices=vertex_bone_indices,
+        bone_weights=vertex_bone_weights,
     )
 
 
