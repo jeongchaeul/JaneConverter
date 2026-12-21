@@ -146,6 +146,18 @@ jobs:
             -NodePath (Get-Command node.exe).Source `
             -CargoProfile continuous `
             -NsisCompression bzip2
+      - name: Package standalone CLI engine
+        shell: pwsh
+        run: |
+          $engineDir = ".ci-cache\engine"
+          $engineExe = Join-Path $engineDir "JaneConverterEngine.exe"
+          if (-not (Test-Path -LiteralPath $engineExe -PathType Leaf)) {
+            throw "Cached frozen engine is missing: $engineExe"
+          }
+          $archive = "dist\JaneConverterEngine-continuous-windows-x64.zip"
+          Compress-Archive -Path (Join-Path $engineDir "*") -DestinationPath $archive -CompressionLevel Optimal -Force
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash.ToLowerInvariant()
+          Set-Content -LiteralPath "$archive.sha256" -Value "$hash  $(Split-Path $archive -Leaf)" -Encoding ascii
       - uses: actions/upload-artifact@v4
         with:
           name: updater-windows-x64
@@ -153,6 +165,8 @@ jobs:
           path: |
             dist/JaneConverter-continuous-windows-x64-setup.exe
             dist/JaneConverter-continuous-windows-x64-setup.exe.sig
+            dist/JaneConverterEngine-continuous-windows-x64.zip
+            dist/JaneConverterEngine-continuous-windows-x64.zip.sha256
 
   linux-x86_64:
     needs: prepare
@@ -245,6 +259,14 @@ jobs:
             --ffprobe "${{ steps.ffmpeg.outputs.ffprobe }}" \
             --node "$(command -v node)" \
             --cargo-profile continuous
+      - name: Package standalone CLI engine
+        run: |
+          set -euo pipefail
+          test -x .ci-cache/engine/JaneConverterEngine
+          archive="dist/JaneConverterEngine-continuous-linux-x86_64.tar.gz"
+          rm -f "$archive" "$archive.sha256"
+          tar -czf "$archive" -C .ci-cache/engine .
+          (cd dist && sha256sum "$(basename -- "$archive")" > "$(basename -- "$archive").sha256")
       - uses: actions/upload-artifact@v4
         with:
           name: updater-linux-x86_64
@@ -252,6 +274,8 @@ jobs:
           path: |
             dist/JaneConverter-continuous-linux-x86_64.AppImage
             dist/JaneConverter-continuous-linux-x86_64.AppImage.sig
+            dist/JaneConverterEngine-continuous-linux-x86_64.tar.gz
+            dist/JaneConverterEngine-continuous-linux-x86_64.tar.gz.sha256
 
   macos:
     needs: prepare
@@ -355,6 +379,14 @@ jobs:
             --ffprobe "${{ steps.ffmpeg.outputs.ffprobe }}" \
             --node "$(command -v node)" \
             --cargo-profile continuous
+      - name: Package standalone CLI engine
+        run: |
+          set -euo pipefail
+          test -x .ci-cache/engine/JaneConverterEngine
+          archive="dist/JaneConverterEngine-continuous-macos-${{ matrix.arch }}.tar.gz"
+          rm -f "$archive" "$archive.sha256"
+          tar -czf "$archive" -C .ci-cache/engine .
+          (cd dist && shasum -a 256 "$(basename -- "$archive")" > "$(basename -- "$archive").sha256")
       - uses: actions/upload-artifact@v4
         with:
           name: updater-macos-${{ matrix.arch }}
@@ -362,6 +394,8 @@ jobs:
           path: |
             dist/JaneConverter-continuous-macos-${{ matrix.arch }}.app.tar.gz
             dist/JaneConverter-continuous-macos-${{ matrix.arch }}.app.tar.gz.sig
+            dist/JaneConverterEngine-continuous-macos-${{ matrix.arch }}.tar.gz
+            dist/JaneConverterEngine-continuous-macos-${{ matrix.arch }}.tar.gz.sha256
 
   publish:
     needs: [validate, prepare, windows-x64, linux-x86_64, macos]
