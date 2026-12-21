@@ -206,6 +206,90 @@ pub fn try_headless() {
     }
 }
 
+fn parse_env_flag(value: Option<&str>) -> bool {
+    value
+        .map(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
+
+/// Decides whether JaneConverter should force WebKitGTK off its DMA-BUF
+/// renderer at startup. An explicit `WEBKIT_DISABLE_DMABUF_RENDERER` always
+/// wins, then the JaneConverter overrides, and only then the GPU vendor
+/// default: NVIDIA needs DMA-BUF disabled to launch reliably, while Intel and
+/// AMD keep it enabled so WebKitGTK does not allocate software RGBA backing
+/// buffers in CPU RAM.
+pub fn should_disable_linux_dmabuf(
+    existing_webkit_env: Option<&str>,
+    enable_override: Option<&str>,
+    disable_override: Option<&str>,
+    has_nvidia: bool,
+) -> bool {
+    if existing_webkit_env.is_some() {
+        return false;
+    }
+    if parse_env_flag(disable_override) {
+        return true;
+    }
+    if parse_env_flag(enable_override) {
+        return false;
+    }
+    has_nvidia
+}
+
+/// Environment caps applied to the WebKitGTK stack on Linux when the user has
+/// not already set them. `JSC_useFTLJIT=0` drops the heavy tier-3 FTL compiler
+/// (baseline and DFG JIT stay active), `MALLOC_ARENA_MAX=2` bounds glibc arenas
+/// in the WebKit child processes, and `G_SLICE=always-malloc` stops the GLib
+/// slice allocator from hoarding freed blocks.
+pub fn linux_webview_memory_env() -> [(&'static str, &'static str); 3] {
+    [
+        ("JSC_useFTLJIT", "0"),
+        ("MALLOC_ARENA_MAX", "2"),
+        ("G_SLICE", "always-malloc"),
+    ]
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn trim_linux_heap() {
+    extern "C" {
+        fn malloc_trim(pad: usize) -> std::ffi::c_int;
+    }
+    unsafe {
+        let _ = malloc_trim(0);
+    }
+}
+
+#[cfg(all(target_os = "linux", not(target_env = "gnu")))]
+fn trim_linux_heap() {}
+
+#[cfg(target_os = "linux")]
+fn configure_linux_webview_memory_management(window: &WebviewWindow) {
+    use webkit2gtk::{CacheModel, WebContextExt, WebViewExt};
+
+    let _ = window.with_webview(move |webview| {
+        if let Some(context) = webview.inner().context() {
+            context.set_cache_model(CacheModel::DocumentViewer);
+        }
+    });
+
+    let webview_window = window.clone();
+    window.on_window_event(move |event| {
+        if let tauri::WindowEvent::Focused(false) = event {
+            let _ = webview_window.with_webview(|webview| {
+                if let Some(context) = webview.inner().context() {
+                    context.clear_cache();
+                }
+            });
+            trim_linux_heap();
+        }
+    });
+}
+
 #[cfg(target_os = "windows")]
 fn configure_webview_memory_management(window: &WebviewWindow) {
     let webview_window = window.clone();
@@ -253,6 +337,13 @@ pub fn run() {
                 use tauri::Manager;
                 if let Some(window) = app.get_webview_window("main") {
                     configure_webview_memory_management(&window);
+                }
+            }
+            #[cfg(target_os = "linux")]
+            {
+                use tauri::Manager;
+                if let Some(window) = app.get_webview_window("main") {
+                    configure_linux_webview_memory_management(&window);
                 }
             }
             let _ = app;
@@ -539,5 +630,42 @@ mod tests {
     #[test]
     fn headless_is_not_recognized_after_double_dash() {
         assert_eq!(parse_headless_args(["--", "--headless"]), None);
+    }
+
+    #[test]
+    fn dmabuf_disable_follows_gpu_vendor_and_overrides() {
+        assert!(should_disable_linux_dmabuf(None, None, None, true));
+        assert!(!should_disable_linux_dmabuf(None, None, None, false));
+        assert!(!should_disable_linux_dmabuf(None, Some("1"), None, true));
+        assert!(should_disable_linux_dmabuf(None, None, Some("1"), false));
+        assert!(!should_disable_linux_dmabuf(
+            Some("1"),
+            Some("1"),
+            Some("1"),
+            true
+        ));
+    }
+
+    #[test]
+    fn dmabuf_override_flags_accept_truthy_spellings() {
+        for flag in ["1", "true", "yes", "on", " TRUE ", "Yes"] {
+            assert!(parse_env_flag(Some(flag)));
+        }
+        for flag in ["", "0", "false", "no", "off", "2"] {
+            assert!(!parse_env_flag(Some(flag)));
+        }
+        assert!(!parse_env_flag(None));
+    }
+
+    #[test]
+    fn linux_webview_memory_env_pins_expected_caps() {
+        assert_eq!(
+            linux_webview_memory_env(),
+            [
+                ("JSC_useFTLJIT", "0"),
+                ("MALLOC_ARENA_MAX", "2"),
+                ("G_SLICE", "always-malloc"),
+            ]
+        );
     }
 }

@@ -9,24 +9,41 @@
 /// deep inside the driver, and the window never appears.
 ///
 /// Disabling the DMA-BUF renderer moves WebKit onto its shared-memory path,
-/// which is what makes the app launch at all on those systems. It costs some
-/// compositing performance, so it stays opt-out: anyone whose driver handles
-/// DMA-BUF correctly can set `JANECONVERTER_ENABLE_DMABUF=1` and get the fast
-/// path back. An existing `WEBKIT_DISABLE_DMABUF_RENDERER` is never overwritten,
-/// so a user who already knows their own answer keeps it.
+/// which is what makes the app launch at all on those systems. That path is
+/// expensive in CPU RAM because the backing buffers live in system memory, so
+/// the default is now NVIDIA-only: Intel and AMD drivers handle DMA-BUF
+/// correctly and keep the low-memory path. Users can force either direction
+/// with `JANECONVERTER_ENABLE_DMABUF=1` or `JANECONVERTER_DISABLE_DMABUF=1`,
+/// and an existing `WEBKIT_DISABLE_DMABUF_RENDERER` is never overwritten, so a
+/// user who already knows their own answer keeps it.
+///
+/// The same hook caps the remaining idle memory sinks in the WebKitGTK stack:
+/// the JavaScriptCore FTL JIT tier, glibc's per-thread malloc arenas, and the
+/// GLib slice allocator. Each one is only set when the environment does not
+/// already define it, so every cap stays user-overridable.
 ///
 /// This has to run before the webview initialises, which means before the
-/// Tauri builder, and it is why the setting lives here instead of in `run()`.
+/// Tauri builder, and it is why the settings live here instead of in `run()`.
 #[cfg(target_os = "linux")]
 fn prepare_linux_webview() {
-    if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_some() {
-        return;
-    }
-    let opted_in = std::env::var("JANECONVERTER_ENABLE_DMABUF")
-        .map(|value| matches!(value.trim(), "1" | "true" | "yes" | "on"))
-        .unwrap_or(false);
-    if !opted_in {
+    let existing_webkit = std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER")
+        .map(|value| value.to_string_lossy().into_owned());
+    let enable_override = std::env::var("JANECONVERTER_ENABLE_DMABUF").ok();
+    let disable_override = std::env::var("JANECONVERTER_DISABLE_DMABUF").ok();
+    let has_nvidia = std::path::Path::new("/sys/module/nvidia").exists()
+        || std::path::Path::new("/proc/driver/nvidia").exists();
+    if janeconverter_desktop_lib::should_disable_linux_dmabuf(
+        existing_webkit.as_deref(),
+        enable_override.as_deref(),
+        disable_override.as_deref(),
+        has_nvidia,
+    ) {
         std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+    }
+    for (key, value) in janeconverter_desktop_lib::linux_webview_memory_env() {
+        if std::env::var_os(key).is_none() {
+            std::env::set_var(key, value);
+        }
     }
 }
 
