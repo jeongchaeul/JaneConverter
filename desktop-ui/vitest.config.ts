@@ -7,5 +7,10 @@ export default defineConfig({
     environment: "jsdom",
     testTimeout: 20000,
     hookTimeout: 20000,
+    server: {
+      deps: {
+        inline: ["@material/material-color-utilities"],
+      },
+    },
   },
 });

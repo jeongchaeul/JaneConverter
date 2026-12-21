@@ -9,9 +9,20 @@ import {
   RotateCcw,
   Save,
   Sliders,
+  Sparkles,
   Trash2,
   Upload,
+  Wand2,
 } from "lucide-react";
+import { isColorLight } from "../../utils/appearanceStorage";
+import {
+  MATUGEN_SCHEMES,
+  extractMatugenPaletteFromImage,
+  generateMatugenPalette,
+  type MatugenPalette,
+  type MatugenScheme,
+  type MatugenTone,
+} from "../../utils/matugen";
 
 export const ACCENT_PRESETS = [
   { name: "Hot Pink (Default)", hex: "#c52b68" },
@@ -181,6 +192,8 @@ export const PRESET_WALLPAPERS = [
   },
 ];
 
+const MATUGEN_AUTO_SYNC_KEY = "janeconverter.matugenAutoSync";
+
 export function SettingsThemeTab({
   accentColor,
   bgColor,
@@ -240,14 +253,87 @@ export function SettingsThemeTab({
   const savedTimerRef = useRef<number | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [savedRecently, setSavedRecently] = useState(false);
+  const [matugenScheme, setMatugenScheme] = useState<MatugenScheme>("tonal-spot");
+  const [matugenTone, setMatugenTone] = useState<MatugenTone>(() =>
+    isColorLight(wallpaperMaskColor) ? "light" : "dark",
+  );
+  const [matugenPalette, setMatugenPalette] = useState<MatugenPalette | null>(null);
+  const [matugenCandidates, setMatugenCandidates] = useState<string[]>([]);
+  const [matugenLoading, setMatugenLoading] = useState(false);
+  const [matugenAutoSync, setMatugenAutoSync] = useState<boolean>(() => {
+    if (typeof window === "undefined") return false;
+    try {
+      return window.localStorage.getItem(MATUGEN_AUTO_SYNC_KEY) === "true";
+    } catch {
+      return false;
+    }
+  });
+  const matugenRequestRef = useRef(0);
 
   useEffect(() => {
     return () => {
+      matugenRequestRef.current += 1;
       if (savedTimerRef.current !== null) {
         window.clearTimeout(savedTimerRef.current);
       }
     };
   }, []);
+
+  function applyMatugenPalette(palette: MatugenPalette) {
+    setMatugenPalette(palette);
+    onAccentColorChange?.(palette.accentColor);
+    onBgColorChange?.(palette.bgColor);
+    onWallpaperMaskColorChange?.(palette.maskColor);
+    onSidebarColorChange?.(palette.sidebarColor);
+    onStatus(
+      `Matugen palette applied (${palette.scheme}, ${palette.tone}). Accent ${palette.accentColor}, BG ${palette.bgColor}.`,
+    );
+  }
+
+  async function runMatugenExtraction(url: string) {
+    if (!url) {
+      onStatus("Select a wallpaper before generating a Matugen palette.");
+      return;
+    }
+    const requestId = ++matugenRequestRef.current;
+    setMatugenLoading(true);
+    try {
+      const result = await extractMatugenPaletteFromImage(url, matugenScheme, matugenTone);
+      if (requestId !== matugenRequestRef.current) return;
+      setMatugenCandidates(result.candidates);
+      applyMatugenPalette(result.palette);
+    } catch (error) {
+      if (requestId !== matugenRequestRef.current) return;
+      const detail = error instanceof Error ? error.message : "unknown image error";
+      onStatus(`Matugen could not read this wallpaper (${detail}). Try another image or preset.`);
+    } finally {
+      if (requestId === matugenRequestRef.current) {
+        setMatugenLoading(false);
+      }
+    }
+  }
+
+  function applyMatugenSeed(seedHex: string) {
+    matugenRequestRef.current += 1;
+    setMatugenLoading(false);
+    applyMatugenPalette(generateMatugenPalette(seedHex, matugenScheme, matugenTone));
+  }
+
+  function maybeAutoSyncPalette(url: string) {
+    if (!matugenAutoSync || !url) return;
+    void runMatugenExtraction(url);
+  }
+
+  function toggleMatugenAutoSync() {
+    const next = !matugenAutoSync;
+    setMatugenAutoSync(next);
+    try {
+      window.localStorage.setItem(MATUGEN_AUTO_SYNC_KEY, String(next));
+    } catch {
+      // Ignore storage failures in restricted environments.
+    }
+    onStatus(`Matugen auto-sync ${next ? "enabled" : "disabled"}.`);
+  }
 
   function handleSave() {
     onSaveAppearance?.();
@@ -299,16 +385,19 @@ export function SettingsThemeTab({
           onWallpaperChange?.(optimized);
           onBgModeChange?.("wallpaper");
           onStatus(`Loaded custom wallpaper: ${file.name}`);
+          maybeAutoSyncPalette(optimized);
         } else {
           onWallpaperChange?.(rawData);
           onBgModeChange?.("wallpaper");
           onStatus(`Loaded custom wallpaper: ${file.name}`);
+          maybeAutoSyncPalette(rawData);
         }
       };
       img.onerror = () => {
         onWallpaperChange?.(rawData);
         onBgModeChange?.("wallpaper");
         onStatus(`Loaded custom wallpaper: ${file.name}`);
+        maybeAutoSyncPalette(rawData);
       };
       img.src = rawData;
     };
@@ -390,6 +479,7 @@ export function SettingsThemeTab({
               onBgModeChange?.("wallpaper");
               if (!wallpaper) {
                 onWallpaperChange?.(PRESET_WALLPAPERS[0].dataUrl);
+                maybeAutoSyncPalette(PRESET_WALLPAPERS[0].dataUrl);
               }
               onStatus("Switched background style to custom wallpaper.");
             }}
@@ -585,6 +675,10 @@ export function SettingsThemeTab({
                   <button
                     type="button"
                     onClick={() => {
+                      matugenRequestRef.current += 1;
+                      setMatugenLoading(false);
+                      setMatugenPalette(null);
+                      setMatugenCandidates([]);
                       onWallpaperChange?.("");
                       onBgModeChange?.("color");
                       onStatus("Wallpaper removed. Reverted to solid colors.");
@@ -657,6 +751,7 @@ export function SettingsThemeTab({
                           onWallpaperChange?.(preset.dataUrl);
                           onBgModeChange?.("wallpaper");
                           onStatus(`Applied preset wallpaper: ${preset.name}`);
+                          maybeAutoSyncPalette(preset.dataUrl);
                         }}
                         title={preset.name}
                         className={`group relative aspect-video overflow-hidden rounded-lg border transition-all hover:scale-105 ${
@@ -778,6 +873,200 @@ export function SettingsThemeTab({
                   </div>
                 </div>
               </div>
+
+              {/* Matugen Material You Palette Generator */}
+              {wallpaper && (
+                <div className="pt-2 border-t border-white/[0.06]">
+                  <div className="rounded-xl border border-white/[0.08] bg-white/[0.02] p-3 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <Sparkles
+                          className="size-3.5"
+                          style={{ color: "var(--accent-color, #c52b68)" }}
+                        />
+                        <span className="text-xs font-semibold text-zinc-200">Matugen Palette</span>
+                        <span className="rounded-full border border-white/10 bg-white/[0.06] px-2 py-0.5 text-[9px] font-semibold uppercase tracking-wider text-zinc-300">
+                          Material You
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={matugenAutoSync}
+                        aria-label="Auto-sync Matugen palette with wallpaper"
+                        onClick={toggleMatugenAutoSync}
+                        className={`flex items-center gap-1.5 rounded-full border px-2 py-1 text-[10px] font-medium transition-colors ${
+                          matugenAutoSync
+                            ? "border-[var(--accent-color,#c52b68)]/60 bg-[var(--accent-color,#c52b68)]/15 text-white"
+                            : "border-white/10 bg-black/30 text-zinc-400 hover:text-zinc-200"
+                        }`}
+                      >
+                        <span
+                          className={`size-1.5 rounded-full ${
+                            matugenAutoSync ? "bg-emerald-400" : "bg-zinc-600"
+                          }`}
+                        />
+                        Auto-sync
+                      </button>
+                    </div>
+
+                    <div className="text-[11px] text-zinc-500">
+                      Extracts dominant colors from your wallpaper with the Material You HCT engine and maps them to accent, background, mask, and sidebar roles.
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <div className="text-[10px] font-medium uppercase tracking-wider text-zinc-500">
+                        Scheme
+                      </div>
+                      <div
+                        className="flex flex-wrap gap-1.5"
+                        role="group"
+                        aria-label="Matugen scheme"
+                      >
+                        {MATUGEN_SCHEMES.map((item) => (
+                          <button
+                            key={item.id}
+                            type="button"
+                            title={item.description}
+                            aria-pressed={matugenScheme === item.id}
+                            onClick={() => setMatugenScheme(item.id)}
+                            className={`rounded-lg border px-2 py-1 text-[11px] font-medium transition-colors ${
+                              matugenScheme === item.id
+                                ? "border-[var(--accent-color,#c52b68)]/60 bg-[var(--accent-color,#c52b68)]/20 text-white"
+                                : "border-white/10 bg-black/25 text-zinc-400 hover:text-zinc-200"
+                            }`}
+                          >
+                            {item.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div
+                        className="flex items-center gap-1 rounded-lg border border-white/10 bg-black/30 p-0.5"
+                        role="group"
+                        aria-label="Matugen tone"
+                      >
+                        {(["dark", "light"] as MatugenTone[]).map((toneOption) => (
+                          <button
+                            key={toneOption}
+                            type="button"
+                            aria-pressed={matugenTone === toneOption}
+                            onClick={() => setMatugenTone(toneOption)}
+                            className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                              matugenTone === toneOption
+                                ? "bg-white/[0.14] text-white"
+                                : "text-zinc-400 hover:text-zinc-200"
+                            }`}
+                          >
+                            {toneOption === "dark" ? "Dark" : "Light"}
+                          </button>
+                        ))}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void runMatugenExtraction(wallpaper);
+                        }}
+                        disabled={matugenLoading}
+                        className="primary-button flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-semibold text-white shadow-sm transition-all disabled:cursor-wait disabled:opacity-60"
+                      >
+                        <Wand2 className="size-3" />
+                        Generate &amp; Apply
+                      </button>
+                    </div>
+
+                    {matugenLoading && (
+                      <div className="text-[10px] text-zinc-500">
+                        Extracting colors from wallpaper...
+                      </div>
+                    )}
+
+                    {matugenPalette ? (
+                      <div className="space-y-2 rounded-lg border border-white/[0.06] bg-black/25 p-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-1.5">
+                            <span className="text-[10px] font-medium uppercase tracking-wider text-zinc-500">
+                              Seed
+                            </span>
+                            <span
+                              className="size-3.5 rounded-full border border-white/20"
+                              style={{ backgroundColor: matugenPalette.sourceColor }}
+                            />
+                            <span className="font-mono text-[10px] uppercase text-zinc-300">
+                              {matugenPalette.sourceColor}
+                            </span>
+                          </div>
+                          <span className="font-mono text-[10px] text-zinc-500">
+                            {matugenPalette.scheme} / {matugenPalette.tone}
+                          </span>
+                        </div>
+
+                        {matugenCandidates.length > 0 && (
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="text-[10px] uppercase tracking-wider text-zinc-500">
+                              Seeds
+                            </span>
+                            {matugenCandidates.map((seed) => {
+                              const isActive =
+                                seed.toLowerCase() === matugenPalette.sourceColor.toLowerCase();
+                              return (
+                                <button
+                                  key={seed}
+                                  type="button"
+                                  title={`Apply seed ${seed}`}
+                                  aria-label={`Apply seed ${seed}`}
+                                  aria-pressed={isActive}
+                                  onClick={() => applyMatugenSeed(seed)}
+                                  className={`size-5 rounded-full transition-transform hover:scale-110 ${
+                                    isActive
+                                      ? "ring-2 ring-white ring-offset-2 ring-offset-black"
+                                      : "border border-white/20"
+                                  }`}
+                                  style={{ backgroundColor: seed }}
+                                />
+                              );
+                            })}
+                          </div>
+                        )}
+
+                        <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3">
+                          {[
+                            { label: "Accent", color: matugenPalette.accentColor },
+                            { label: "Secondary", color: matugenPalette.secondaryColor },
+                            { label: "Tertiary", color: matugenPalette.tertiaryColor },
+                            { label: "Mask", color: matugenPalette.maskColor },
+                            { label: "Sidebar", color: matugenPalette.sidebarColor },
+                            { label: "BG", color: matugenPalette.bgColor },
+                          ].map((role) => (
+                            <div
+                              key={role.label}
+                              className="flex items-center gap-1.5 rounded-lg border border-white/[0.08] bg-black/30 px-2 py-1"
+                              title={`${role.label}: ${role.color}`}
+                            >
+                              <span
+                                className="size-3 shrink-0 rounded-full border border-white/15"
+                                style={{ backgroundColor: role.color }}
+                              />
+                              <span className="text-[10px] font-medium text-zinc-300">
+                                {role.label}
+                              </span>
+                              <span className="ml-auto font-mono text-[10px] uppercase text-zinc-500">
+                                {role.color}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="text-[11px] text-zinc-500">
+                        Pick a scheme and tone, then run Generate &amp; Apply to map wallpaper colors into accent, background, mask, and sidebar roles.
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
 
               {/* Live Miniature Preview Card */}
               {wallpaper && (

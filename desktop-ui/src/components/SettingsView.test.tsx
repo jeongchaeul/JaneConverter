@@ -11,6 +11,7 @@ const updateEngine = vi.hoisted(() => ({ run: vi.fn() }));
 const relaunch = vi.hoisted(() => ({ run: vi.fn() }));
 const chooseFolder = vi.hoisted(() => ({ run: vi.fn() }));
 const setDataRoot = vi.hoisted(() => ({ run: vi.fn() }));
+const matugenExtract = vi.hoisted(() => ({ run: vi.fn() }));
 const sourceRuntime = { mode: "tauri", pythonReady: true, ffmpegReady: true, ffmpegPath: "/usr/bin/ffmpeg", pythonPath: ".venv/bin/python3", dataRoot: ".", projectRoot: ".", gpuAvailable: false, gpuLabel: "CPU mode", packaged: false } as const;
 vi.mock("../bridge", () => ({
   bridge: {
@@ -22,12 +23,20 @@ vi.mock("../bridge", () => ({
     setDataRoot: setDataRoot.run,
   },
 }));
+vi.mock("../utils/matugen", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../utils/matugen")>();
+  return {
+    ...actual,
+    extractMatugenPaletteFromImage: matugenExtract.run,
+  };
+});
 
 describe("Settings updates", () => {
   beforeEach(() => {
     updateCheck.run.mockReset();
     installUpdate.run.mockReset();
     updateEngine.run.mockReset();
+    matugenExtract.run.mockReset();
     updateCheck.run.mockResolvedValue({ message: "Update check complete. JaneConverter is up to date." });
     updateEngine.run.mockResolvedValue({ success: true, updated: true, latest_version: "2026.11.23", message: "yt-dlp Extractor updated to v2026.11.23." });
     relaunch.run.mockResolvedValue(undefined);
@@ -683,6 +692,150 @@ describe("Settings updates", () => {
     });
     expect(onTransparentOpacityChange).toHaveBeenCalledWith(35);
 
+    await act(async () => { root.unmount(); });
+    container.remove();
+  });
+
+  it("renders the Matugen palette generator and applies generated colors from wallpaper", async () => {
+    window.localStorage.removeItem("janeconverter.matugenAutoSync");
+    matugenExtract.run.mockReset();
+    const mockPalette = {
+      sourceColor: "#06b6d4",
+      accentColor: "#00d4ea",
+      bgColor: "#081318",
+      maskColor: "#04090d",
+      sidebarColor: "#0d1c22",
+      secondaryColor: "#4fd8e8",
+      tertiaryColor: "#7bc4ff",
+      tone: "dark" as const,
+      scheme: "tonal-spot" as const,
+    };
+    matugenExtract.run.mockResolvedValue({
+      palette: mockPalette,
+      candidates: ["#06b6d4", "#3b82f6", "#8b5cf6"],
+    });
+
+    const onAccentColorChange = vi.fn();
+    const onBgColorChange = vi.fn();
+    const onWallpaperMaskColorChange = vi.fn();
+    const onSidebarColorChange = vi.fn();
+    const onStatus = vi.fn();
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(
+        <SettingsView
+          runtime={sourceRuntime}
+          accentColor="#c52b68"
+          bgColor="#02000a"
+          bgMode="wallpaper"
+          wallpaper="data:image/svg+xml;utf8,<svg></svg>"
+          wallpaperMaskColor="#12071a"
+          sidebarColor="#05040d"
+          onAccentColorChange={onAccentColorChange}
+          onBgColorChange={onBgColorChange}
+          onWallpaperMaskColorChange={onWallpaperMaskColorChange}
+          onSidebarColorChange={onSidebarColorChange}
+          onStatus={onStatus}
+          initialTab="theme"
+        />,
+      );
+      await Promise.resolve();
+    });
+
+    expect(container.textContent).toContain("Matugen Palette");
+    expect(container.textContent).toContain("Material You");
+    for (const label of ["Tonal Spot", "Vibrant", "Expressive", "Neutral", "Mono"]) {
+      const pill = Array.from(container.querySelectorAll("button")).find(
+        (b) => b.textContent?.trim() === label,
+      );
+      expect(pill).toBeDefined();
+    }
+
+    const darkToggle = Array.from(container.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "Dark",
+    );
+    const lightToggle = Array.from(container.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "Light",
+    );
+    expect(darkToggle).toBeDefined();
+    expect(lightToggle).toBeDefined();
+    expect(darkToggle?.getAttribute("aria-pressed")).toBe("true");
+
+    const vibrant = Array.from(container.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "Vibrant",
+    );
+    await act(async () => {
+      vibrant?.click();
+      await Promise.resolve();
+    });
+    expect(vibrant?.getAttribute("aria-pressed")).toBe("true");
+
+    const autoSync = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Auto-sync Matugen palette with wallpaper"]',
+    );
+    expect(autoSync).toBeDefined();
+    expect(autoSync?.getAttribute("aria-checked")).toBe("false");
+    await act(async () => {
+      autoSync?.click();
+      await Promise.resolve();
+    });
+    expect(autoSync?.getAttribute("aria-checked")).toBe("true");
+    expect(window.localStorage.getItem("janeconverter.matugenAutoSync")).toBe("true");
+
+    const generate = Array.from(container.querySelectorAll("button")).find(
+      (b) => b.textContent?.includes("Generate & Apply"),
+    );
+    expect(generate).toBeDefined();
+    await act(async () => {
+      generate?.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(matugenExtract.run).toHaveBeenCalledWith(
+      "data:image/svg+xml;utf8,<svg></svg>",
+      "vibrant",
+      "dark",
+    );
+    expect(onAccentColorChange).toHaveBeenCalledWith("#00d4ea");
+    expect(onBgColorChange).toHaveBeenCalledWith("#081318");
+    expect(onWallpaperMaskColorChange).toHaveBeenCalledWith("#04090d");
+    expect(onSidebarColorChange).toHaveBeenCalledWith("#0d1c22");
+    expect(container.textContent).toContain("Accent");
+    expect(container.textContent).toContain("#00d4ea");
+    expect(container.textContent).toContain("#081318");
+
+    const candidateDots = container.querySelectorAll<HTMLButtonElement>(
+      'button[aria-label^="Apply seed"]',
+    );
+    expect(candidateDots.length).toBe(3);
+    onAccentColorChange.mockClear();
+    await act(async () => {
+      candidateDots[1]?.click();
+      await Promise.resolve();
+    });
+    expect(onAccentColorChange).toHaveBeenCalledTimes(1);
+    expect(onAccentColorChange).toHaveBeenCalledWith(expect.stringMatching(/^#[0-9a-f]{6}$/));
+
+    matugenExtract.run.mockClear();
+    const preset = Array.from(container.querySelectorAll("button")).find(
+      (b) => b.getAttribute("title") === "Deep Nebula",
+    );
+    expect(preset).toBeDefined();
+    await act(async () => {
+      preset?.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(matugenExtract.run).toHaveBeenCalledTimes(1);
+    expect(matugenExtract.run.mock.calls[0][0]).toContain("data:image/svg+xml");
+    expect(matugenExtract.run.mock.calls[0][1]).toBe("vibrant");
+    expect(matugenExtract.run.mock.calls[0][2]).toBe("dark");
+
+    window.localStorage.removeItem("janeconverter.matugenAutoSync");
     await act(async () => { root.unmount(); });
     container.remove();
   });
