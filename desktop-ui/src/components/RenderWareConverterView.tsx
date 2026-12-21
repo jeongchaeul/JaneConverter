@@ -449,7 +449,7 @@ export function RenderWareConverterView({ onStatus, initialFilePath }: RenderWar
     ? convertResult.dffSizeBytes + convertResult.txdSizeBytes
     : 0;
   const withinBudget = convertResult
-    ? convertResult.withinSizeBudget || (convertResult.maxSizeBytes || budgetBytes) >= totalOutputBytes
+    ? convertResult.withinSizeBudget && (convertResult.maxSizeBytes || budgetBytes) >= totalOutputBytes
     : false;
 
   return (

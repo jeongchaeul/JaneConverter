@@ -1008,17 +1008,20 @@ def test_size_budget_is_enforced(tmp_path):
     assert mesh.vertex_count > 20000
 
     budget = 128 * 1024
+    dff_cap = int(budget * 0.55)
     dff_path = str(tmp_path / "dense.dff")
     txd_path = str(tmp_path / "dense.txd")
     dff_size, ratio, vertices, _triangles, dff_warnings = write_dff_with_budget(
-        mesh, dff_path, budget
+        mesh, dff_path, dff_cap
     )
     txd_size, max_dim, txd_warnings = write_txd_with_budget(
-        [("dense_tex", Image.new("RGB", (1024, 1024), (90, 90, 90)))], txd_path, budget
+        [("dense_tex", Image.new("RGB", (1024, 1024), (90, 90, 90)))],
+        txd_path,
+        budget - dff_size,
     )
 
-    assert dff_size <= budget
-    assert txd_size <= budget
+    assert dff_size <= dff_cap
+    assert dff_size + txd_size <= budget
     assert ratio < 1.0
     assert vertices < mesh.vertex_count
     assert max_dim < 1024
@@ -1551,6 +1554,41 @@ def test_parse_pmx_and_pmd(tmp_path):
 # --- 4. end-to-end native conversion -------------------------------------
 
 
+def _write_grid_obj_with_mtl(
+    directory: str, stem: str, texture_path: str, size: int = 64
+) -> str:
+    """Write a dense grid .obj plus a .mtl that points at ``texture_path``."""
+    obj_path = os.path.join(directory, f"{stem}.obj")
+    mtl_path = os.path.join(directory, f"{stem}.mtl")
+    with open(mtl_path, "w", encoding="utf-8") as handle:
+        handle.write("newmtl Mat\n")
+        handle.write("Kd 0.50 0.50 0.50\n")
+        handle.write(f"map_Kd {os.path.basename(texture_path)}\n")
+    with open(obj_path, "w", encoding="utf-8") as handle:
+        handle.write(f"mtllib {stem}.mtl\n")
+        for row in range(size):
+            for column in range(size):
+                u = column / (size - 1)
+                v = row / (size - 1)
+                handle.write(f"v {u * 4.0 - 2.0:.4f} 0.0 {v * 4.0 - 2.0:.4f}\n")
+        for row in range(size):
+            for column in range(size):
+                u = column / (size - 1)
+                v = row / (size - 1)
+                handle.write(f"vt {u:.4f} {v:.4f}\n")
+        handle.write("vn 0.0 1.0 0.0\n")
+        handle.write("usemtl Mat\n")
+        for row in range(size - 1):
+            for column in range(size - 1):
+                a = row * size + column + 1
+                b = a + 1
+                c = a + size
+                d = c + 1
+                handle.write(f"f {a}/{a}/1 {c}/{c}/1 {b}/{b}/1\n")
+                handle.write(f"f {b}/{b}/1 {c}/{c}/1 {d}/{d}/1\n")
+    return obj_path
+
+
 def _assert_conversion(result: RwConvertResult) -> None:
     assert result.success is True, result.error
     assert result.verified is True
@@ -1561,8 +1599,7 @@ def _assert_conversion(result: RwConvertResult) -> None:
     assert os.path.isfile(result.txd_path)
     assert os.path.getsize(result.dff_path) == result.dff_size_bytes
     assert os.path.getsize(result.txd_path) == result.txd_size_bytes
-    assert result.dff_size_bytes <= result.max_size_bytes
-    assert result.txd_size_bytes <= result.max_size_bytes
+    assert result.dff_size_bytes + result.txd_size_bytes <= result.max_size_bytes
     assert result.vertex_count > 0
     assert result.triangle_count > 0
     assert result.texture_count >= 1
@@ -1628,6 +1665,54 @@ def test_convert_high_res_texture_downscales(tmp_path):
     _assert_conversion(result)
     assert result.texture_max_dim <= 512
     assert result.txd_size_bytes <= 512 * 1024
+
+
+@pytest.mark.usefixtures("no_blender")
+def test_convert_enforces_combined_dff_txd_budget(tmp_path):
+    """A tight cap must be split between the mesh and its texture dictionary."""
+    texture = write_png(str(tmp_path / "dense_tex.png"), 512, 512, (20, 140, 210), mode="RGB")
+    obj_path = _write_grid_obj_with_mtl(str(tmp_path), "combined", texture)
+
+    result = convert_3d_to_renderware(
+        obj_path, output_dir=str(tmp_path / "out"), max_size_mb=0.2
+    )
+    _assert_conversion(result)
+
+    budget = int(0.2 * 1024 * 1024)
+    assert result.max_size_bytes == budget
+    assert result.dff_size_bytes + result.txd_size_bytes <= budget
+    assert result.within_size_budget is True
+    assert result.decimation_ratio < 1.0
+    assert result.texture_max_dim < 512
+
+
+def test_verify_pair_flags_combined_size_over_budget(tmp_path):
+    """Each file may be under the cap while their combined total is over it."""
+    mesh = make_grid_mesh("split", size=90, texture_name="split_tex")
+    dff_path = str(tmp_path / "split.dff")
+    txd_path = str(tmp_path / "split.txd")
+    individual_budget = 1024 * 1024
+    dff_size, _ratio, _vertices, _triangles, _dff_warnings = write_dff_with_budget(
+        mesh, dff_path, individual_budget
+    )
+    txd_size, _max_dim, _txd_warnings = write_txd_with_budget(
+        [("split_tex", Image.new("RGB", (256, 256), (9, 9, 9)))],
+        txd_path,
+        individual_budget,
+    )
+    assert dff_size <= individual_budget
+    assert txd_size <= individual_budget
+
+    combined_budget = max(dff_size, txd_size) + 1
+    assert dff_size <= combined_budget
+    assert txd_size <= combined_budget
+    assert dff_size + txd_size > combined_budget
+
+    verdict = verify_rw_pair(dff_path, txd_path, combined_budget)
+    assert verdict["verified"] is False
+    errors = verdict["errors"]
+    assert any("combined output size" in error for error in errors)
+    assert any(str(dff_size + txd_size) in error for error in errors)
 
 
 @pytest.mark.usefixtures("no_blender")

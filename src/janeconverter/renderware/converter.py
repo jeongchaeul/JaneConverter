@@ -503,13 +503,24 @@ def convert_3d_to_renderware(
         )
         warnings.extend(texture_warnings)
 
+        # The .dff and .txd pair shares one budget: the mesh may take at most
+        # 55 percent of it, never eating into a 25 percent reserve for the
+        # texture dictionary. Whatever the mesh leaves is available to the .txd.
+        dff_cap = max(
+            MIN_SIZE_BYTES // 2,
+            min(
+                int(budget_bytes * 0.55),
+                budget_bytes - int(budget_bytes * 0.25),
+            ),
+        )
         dff_size, decimation_ratio, vertex_count, triangle_count, dff_warnings = (
-            write_dff_with_budget(mesh, dff_path, budget_bytes, rw_version)
+            write_dff_with_budget(mesh, dff_path, dff_cap, rw_version)
         )
         warnings.extend(dff_warnings)
 
+        txd_cap = max(MIN_SIZE_BYTES // 2, budget_bytes - dff_size)
         txd_size, texture_ladder_dim, txd_warnings = write_txd_with_budget(
-            textures, txd_path, budget_bytes, rw_version, platform_id, device_id
+            textures, txd_path, txd_cap, rw_version, platform_id, device_id
         )
         warnings.extend(txd_warnings)
 
@@ -531,7 +542,7 @@ def convert_3d_to_renderware(
         ]
         texture_max_dim = max(written_dims) if written_dims else texture_ladder_dim
 
-        within_budget = dff_size <= budget_bytes and txd_size <= budget_bytes
+        within_budget = (dff_size + txd_size) <= budget_bytes
         error = None
         if verdict["errors"]:
             error = "; ".join(verdict["errors"])

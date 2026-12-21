@@ -421,16 +421,21 @@ def verify_rw_pair(
                 f"{label} is not GTA SA compatible (version {info.rw_version_hex}, "
                 f"{info.rw_version_label})"
             )
-        if info.size_bytes > max_size_bytes:
-            errors.append(
-                f"{label} is {info.size_bytes} bytes, above the {max_size_bytes} "
-                f"byte budget"
-            )
         if info.platform_id is not None and info.platform_id != expected_platform:
             errors.append(
                 f"{label} native texture platform is {info.platform_id}, "
                 f"but the target requires {expected_platform}"
             )
+
+    # The .dff and .txd share one budget; each file being individually under
+    # the cap is not enough when their combined total exceeds it.
+    combined_size = dff_info.size_bytes + txd_info.size_bytes
+    if combined_size > max_size_bytes:
+        errors.append(
+            f"combined output size is {combined_size} bytes, above the "
+            f"{max_size_bytes} byte budget ({dff_info.size_bytes} + "
+            f"{txd_info.size_bytes})"
+        )
 
     if dff_info.geometry_count and dff_info.vertex_count <= 0:
         errors.append("Clump reports geometry but no vertices")

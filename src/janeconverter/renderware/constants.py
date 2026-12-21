@@ -174,8 +174,9 @@ def is_gtasa_version(version: int) -> bool:
 
 # --- Target presets -------------------------------------------------------
 # One dict per engine target: the chunk stamp, the native texture platform and
-# device ids, and the default per-file byte budget the conversion should aim
-# for. ``get_rw_preset`` hands out copies so a caller can mutate freely.
+# device ids, and the default combined .dff + .txd byte budget the conversion
+# should aim for. ``get_rw_preset`` hands out copies so a caller can mutate
+# freely.
 DEFAULT_RW_PRESET = "gtasa"
 
 RW_PRESETS: dict[str, dict] = {
