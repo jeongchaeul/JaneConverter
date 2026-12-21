@@ -595,4 +595,95 @@ describe("Settings updates", () => {
     await act(async () => { root.unmount(); });
     container.remove();
   });
+
+  it("switches to transparent window mode and adjusts tint color, swatches, and opacity", async () => {
+    const onBgModeChange = vi.fn();
+    const onTransparentColorChange = vi.fn();
+    const onTransparentOpacityChange = vi.fn();
+    const onStatus = vi.fn();
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    const renderWithMode = async (bgMode: "color" | "transparent") => {
+      await act(async () => {
+        root.render(
+          <SettingsView
+            runtime={sourceRuntime}
+            accentColor="#c52b68"
+            bgColor="#02000a"
+            bgMode={bgMode}
+            transparentColor="#02000a"
+            transparentOpacity={60}
+            onBgModeChange={onBgModeChange}
+            onTransparentColorChange={onTransparentColorChange}
+            onTransparentOpacityChange={onTransparentOpacityChange}
+            onStatus={onStatus}
+            initialTab="theme"
+          />,
+        );
+        await Promise.resolve();
+      });
+    };
+
+    await renderWithMode("color");
+
+    const transparentButton = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Transparent"),
+    );
+    expect(transparentButton).toBeDefined();
+    expect(transparentButton?.getAttribute("aria-pressed")).toBe("false");
+    await act(async () => {
+      transparentButton?.click();
+      await Promise.resolve();
+    });
+    expect(onBgModeChange).toHaveBeenCalledWith("transparent");
+    expect(onStatus).toHaveBeenCalledWith("Switched background style to transparent window mode.");
+
+    await renderWithMode("transparent");
+
+    expect(container.textContent).toContain("Transparent Window Tint & Opacity");
+    expect(container.textContent).toContain("60%");
+    expect(container.textContent).toContain("0% (Clear Glass)");
+    expect(container.textContent).toContain("50% (Smoked Tint)");
+    expect(container.textContent).toContain("100% (Solid)");
+    expect(container.textContent).toContain("Transparent Window");
+
+    const setNativeValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+
+    const tintPicker = container.querySelector<HTMLInputElement>('input[aria-label="Window tint color picker"]');
+    expect(tintPicker).toBeDefined();
+    await act(async () => {
+      if (tintPicker) {
+        setNativeValue?.call(tintPicker, "#12071a");
+        tintPicker.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+      await Promise.resolve();
+    });
+    expect(onTransparentColorChange).toHaveBeenCalledWith("#12071a");
+
+    const swatch = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.getAttribute("title")?.includes("Deep Obsidian"),
+    );
+    expect(swatch).toBeDefined();
+    await act(async () => {
+      swatch?.click();
+      await Promise.resolve();
+    });
+    expect(onTransparentColorChange).toHaveBeenCalledWith("#09090b");
+
+    const opacitySlider = container.querySelector<HTMLInputElement>('input[aria-label="Window tint opacity slider"]');
+    expect(opacitySlider).toBeDefined();
+    await act(async () => {
+      if (opacitySlider) {
+        setNativeValue?.call(opacitySlider, "35");
+        opacitySlider.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+      await Promise.resolve();
+    });
+    expect(onTransparentOpacityChange).toHaveBeenCalledWith(35);
+
+    await act(async () => { root.unmount(); });
+    container.remove();
+  });
 });

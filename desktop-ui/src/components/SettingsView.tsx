@@ -35,6 +35,8 @@ export function SettingsView({
   wallpaperMaskOpacity = 50,
   sidebarColor = "#05040d",
   sidebarOpacity = 45,
+  transparentColor = "#02000a",
+  transparentOpacity = 60,
   onAccentColorChange,
   onBgColorChange,
   onBgModeChange,
@@ -44,6 +46,8 @@ export function SettingsView({
   onWallpaperMaskOpacityChange,
   onSidebarColorChange,
   onSidebarOpacityChange,
+  onTransparentColorChange,
+  onTransparentOpacityChange,
   onResetColors,
   onResetAppearance,
   onSaveAppearance,
@@ -61,22 +65,26 @@ export function SettingsView({
   onSettings?: (next: ConverterSettings) => void;
   accentColor?: string;
   bgColor?: string;
-  bgMode?: "color" | "wallpaper";
+  bgMode?: "color" | "wallpaper" | "transparent";
   wallpaper?: string;
   wallpaperBlur?: number;
   wallpaperMaskColor?: string;
   wallpaperMaskOpacity?: number;
   sidebarColor?: string;
   sidebarOpacity?: number;
+  transparentColor?: string;
+  transparentOpacity?: number;
   onAccentColorChange?: (color: string) => void;
   onBgColorChange?: (color: string) => void;
-  onBgModeChange?: (mode: "color" | "wallpaper") => void;
+  onBgModeChange?: (mode: "color" | "wallpaper" | "transparent") => void;
   onWallpaperChange?: (url: string) => void;
   onWallpaperBlurChange?: (blur: number) => void;
   onWallpaperMaskColorChange?: (color: string) => void;
   onWallpaperMaskOpacityChange?: (opacity: number) => void;
   onSidebarColorChange?: (color: string) => void;
   onSidebarOpacityChange?: (opacity: number) => void;
+  onTransparentColorChange?: (color: string) => void;
+  onTransparentOpacityChange?: (opacity: number) => void;
   onResetColors?: () => void;
   onResetAppearance?: () => void;
   onSaveAppearance?: () => void;
@@ -359,6 +367,8 @@ export function SettingsView({
           wallpaperMaskOpacity={wallpaperMaskOpacity}
           sidebarColor={sidebarColor}
           sidebarOpacity={sidebarOpacity}
+          transparentColor={transparentColor}
+          transparentOpacity={transparentOpacity}
           onAccentColorChange={onAccentColorChange}
           onBgColorChange={onBgColorChange}
           onBgModeChange={onBgModeChange}
@@ -368,6 +378,8 @@ export function SettingsView({
           onWallpaperMaskOpacityChange={onWallpaperMaskOpacityChange}
           onSidebarColorChange={onSidebarColorChange}
           onSidebarOpacityChange={onSidebarOpacityChange}
+          onTransparentColorChange={onTransparentColorChange}
+          onTransparentOpacityChange={onTransparentOpacityChange}
           onResetColors={onResetColors}
           onResetAppearance={onResetAppearance}
           onSaveAppearance={onSaveAppearance}

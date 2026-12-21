@@ -78,4 +78,36 @@ describe("appearanceStorage", () => {
     expect(hexToRgba("#fff", 1)).toBe("rgba(255, 255, 255, 1)");
     expect(hexToRgba("invalid", 0.5)).toBe("rgba(5, 4, 13, 0.5)");
   });
+
+  it("saves, loads, and resets transparent window settings", async () => {
+    const mockSettings: AppearanceSettings = {
+      theme: "dark",
+      accentColor: "#c52b68",
+      bgColor: "#02000a",
+      bgMode: "transparent",
+      wallpaper: "",
+      wallpaperBlur: 20,
+      wallpaperMaskColor: "#000000",
+      wallpaperMaskOpacity: 50,
+      transparentColor: "#12071a",
+      transparentOpacity: 72,
+    };
+
+    await saveAppearanceToStorage(mockSettings);
+
+    const loaded = await loadAppearanceFromStorage();
+    expect(loaded?.bgMode).toBe("transparent");
+    expect(loaded?.transparentColor).toBe("#12071a");
+    expect(loaded?.transparentOpacity).toBe(72);
+    expect(window.localStorage.getItem("janeconverter.bgMode")).toBe("transparent");
+    expect(window.localStorage.getItem("janeconverter.transparentColor")).toBe("#12071a");
+    expect(window.localStorage.getItem("janeconverter.transparentOpacity")).toBe("72");
+
+    await clearAppearanceStorage();
+
+    const cleared = await loadAppearanceFromStorage();
+    expect(cleared?.bgMode).toBe("color");
+    expect(cleared?.transparentColor).toBe("#02000a");
+    expect(cleared?.transparentOpacity).toBe(60);
+  });
 });

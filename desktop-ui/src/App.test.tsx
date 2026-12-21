@@ -409,4 +409,24 @@ describe("Application shell", () => {
     await act(async () => { root.unmount(); });
     container.remove();
   });
+
+  it("applies transparent window mode attributes and translucent rgba background", async () => {
+    window.localStorage.setItem("janeconverter.bgMode", "transparent");
+    window.localStorage.setItem("janeconverter.transparentColor", "#123456");
+    window.localStorage.setItem("janeconverter.transparentOpacity", "40");
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    await act(async () => { root.render(<App />); });
+
+    expect(document.documentElement.getAttribute("data-transparent")).toBe("true");
+    expect(container.firstElementChild?.getAttribute("data-theme")).toBe("dark");
+    expect(container.firstElementChild?.getAttribute("style")).toContain("rgba(18, 52, 86, 0.4)");
+
+    await act(async () => { root.unmount(); });
+    document.documentElement.removeAttribute("data-transparent");
+    document.documentElement.removeAttribute("data-theme");
+    container.remove();
+  });
 });

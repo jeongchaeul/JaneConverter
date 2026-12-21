@@ -2,13 +2,15 @@ export interface AppearanceSettings {
   theme: "dark" | "light";
   accentColor: string;
   bgColor: string;
-  bgMode: "color" | "wallpaper";
+  bgMode: "color" | "wallpaper" | "transparent";
   wallpaper: string;
   wallpaperBlur: number;
   wallpaperMaskColor: string;
   wallpaperMaskOpacity: number;
   sidebarColor?: string;
   sidebarOpacity?: number;
+  transparentColor?: string;
+  transparentOpacity?: number;
 }
 
 export function isColorLight(hex: string): boolean {
@@ -84,6 +86,8 @@ export async function saveAppearanceToStorage(settings: AppearanceSettings): Pro
     try { window.localStorage.setItem("janeconverter.wallpaperMaskOpacity", String(settings.wallpaperMaskOpacity)); } catch { localStorageSuccess = false; }
     try { window.localStorage.setItem("janeconverter.sidebarColor", settings.sidebarColor ?? "#05040d"); } catch { localStorageSuccess = false; }
     try { window.localStorage.setItem("janeconverter.sidebarOpacity", String(settings.sidebarOpacity ?? 45)); } catch { localStorageSuccess = false; }
+    try { window.localStorage.setItem("janeconverter.transparentColor", settings.transparentColor ?? "#02000a"); } catch { localStorageSuccess = false; }
+    try { window.localStorage.setItem("janeconverter.transparentOpacity", String(settings.transparentOpacity ?? 60)); } catch { localStorageSuccess = false; }
 
     // Clean up legacy typo keys if present
     try {
@@ -160,7 +164,8 @@ export async function loadAppearanceFromStorage(): Promise<Partial<AppearanceSet
     try {
       const getPref = (key: string) => window.localStorage.getItem(`janeconverter.${key}`) ?? window.localStorage.getItem(`janecoverter.${key}`);
       const wallpaper = getPref("wallpaper") || "";
-      const bgMode = (getPref("bgMode") as "color" | "wallpaper") || "color";
+      const rawBgMode = getPref("bgMode");
+      const bgMode = rawBgMode === "color" || rawBgMode === "wallpaper" || rawBgMode === "transparent" ? rawBgMode : "color";
       const accentColor = getPref("accentColor") || undefined;
       const bgColor = getPref("bgColor") || undefined;
       const theme = (getPref("theme") as "dark" | "light") || undefined;
@@ -172,6 +177,9 @@ export async function loadAppearanceFromStorage(): Promise<Partial<AppearanceSet
       const sidebarColor = getPref("sidebarColor") || undefined;
       const rawSidebarOpacity = getPref("sidebarOpacity");
       const sidebarOpacity = rawSidebarOpacity !== null && rawSidebarOpacity !== undefined ? parseInt(rawSidebarOpacity, 10) : undefined;
+      const transparentColor = getPref("transparentColor") || undefined;
+      const rawTransparentOpacity = getPref("transparentOpacity");
+      const transparentOpacity = rawTransparentOpacity !== null && rawTransparentOpacity !== undefined ? parseInt(rawTransparentOpacity, 10) : undefined;
 
       return {
         theme,
@@ -184,6 +192,8 @@ export async function loadAppearanceFromStorage(): Promise<Partial<AppearanceSet
         wallpaperMaskOpacity: wallpaperMaskOpacity !== undefined && !isNaN(wallpaperMaskOpacity) ? wallpaperMaskOpacity : undefined,
         sidebarColor,
         sidebarOpacity: sidebarOpacity !== undefined && !isNaN(sidebarOpacity) ? sidebarOpacity : undefined,
+        transparentColor,
+        transparentOpacity: transparentOpacity !== undefined && !isNaN(transparentOpacity) ? transparentOpacity : undefined,
       };
     } catch {
       return null;
@@ -207,6 +217,8 @@ export async function clearAppearanceStorage(): Promise<void> {
         window.localStorage.setItem(`${prefix}.wallpaperMaskOpacity`, "50");
         window.localStorage.setItem(`${prefix}.sidebarColor`, "#05040d");
         window.localStorage.setItem(`${prefix}.sidebarOpacity`, "45");
+        window.localStorage.setItem(`${prefix}.transparentColor`, "#02000a");
+        window.localStorage.setItem(`${prefix}.transparentOpacity`, "60");
       }
     } catch {}
   }

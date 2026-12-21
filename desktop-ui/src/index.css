@@ -332,3 +332,16 @@ select option:disabled {
   box-shadow: 0 4px 24px -1px var(--accent-glow, rgba(197, 43, 104, 0.35)),
               0 2px 8px rgba(0, 0, 0, 0.06) !important;
 }
+
+/* Transparent Window Mode */
+html[data-transparent="true"],
+html[data-transparent="true"] body,
+html[data-transparent="true"] #root,
+[data-theme="light"][data-transparent="true"],
+[data-theme="light"][data-transparent="true"] body {
+  background: transparent !important;
+}
+
+[data-theme="light"][data-transparent="true"] .panel {
+  background: rgba(255, 255, 255, 0.72) !important;
+}

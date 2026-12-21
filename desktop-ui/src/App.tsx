@@ -13,7 +13,7 @@ import { UpdatePromptHeader, hasAnyUpdateAvailable } from "./components/UpdatePr
 import { UpdateChangesModal } from "./components/UpdateChangesModal";
 import { detectCategoryFromPath, findPresetName, formatBytes, formatElapsedMs } from "./options";
 import { appendOrCollapseProgressEvent, extractYouTubeUrlFromThumbnail } from "./components/inprogress/parser";
-import { clearAppearanceStorage, isColorLight, loadAppearanceFromStorage, saveAppearanceToStorage } from "./utils/appearanceStorage";
+import { clearAppearanceStorage, hexToRgba, isColorLight, loadAppearanceFromStorage, saveAppearanceToStorage } from "./utils/appearanceStorage";
 import { baseName, cleanPath, pathKey } from "./utils/paths";
 
 const defaultSettings: ConverterSettings = {
@@ -221,9 +221,10 @@ export default function App() {
   );
   const [accentColor, setAccentColor] = useState<string>(() => readStoredAppearance("accentColor") ?? "#c52b68");
   const [bgColor, setBgColor] = useState<string>(() => readStoredAppearance("bgColor") ?? "#02000a");
-  const [bgMode, setBgMode] = useState<"color" | "wallpaper">(() =>
-    (readStoredAppearance("bgMode") as "color" | "wallpaper") || "color",
-  );
+  const [bgMode, setBgMode] = useState<"color" | "wallpaper" | "transparent">(() => {
+    const stored = readStoredAppearance("bgMode");
+    return stored === "color" || stored === "wallpaper" || stored === "transparent" ? stored : "color";
+  });
   const [wallpaper, setWallpaper] = useState<string>(() => readStoredAppearance("wallpaper") || "");
   const [wallpaperBlur, setWallpaperBlur] = useState<number>(() => readStoredInt("wallpaperBlur", 20));
   const [wallpaperMaskColor, setWallpaperMaskColor] = useState<string>(() => readStoredAppearance("wallpaperMaskColor") ?? "#000000");
@@ -232,6 +233,8 @@ export default function App() {
   const [sidebarOpacity, setSidebarOpacity] = useState<number>(() =>
     readStoredInt("sidebarOpacity", 45),
   );
+  const [transparentColor, setTransparentColor] = useState<string>(() => readStoredAppearance("transparentColor") ?? "#02000a");
+  const [transparentOpacity, setTransparentOpacity] = useState<number>(() => readStoredInt("transparentOpacity", 60));
 
   const appearanceHydratedRef = useRef(false);
 
@@ -240,12 +243,14 @@ export default function App() {
     void loadAppearanceFromStorage().then((saved) => {
       if (!mounted || !saved) return;
       if (saved.wallpaper) setWallpaper(saved.wallpaper);
-      if (saved.bgMode) setBgMode(saved.bgMode);
+      if (saved.bgMode === "color" || saved.bgMode === "wallpaper" || saved.bgMode === "transparent") setBgMode(saved.bgMode);
       if (saved.wallpaperBlur !== undefined) setWallpaperBlur(saved.wallpaperBlur);
       if (saved.wallpaperMaskColor) setWallpaperMaskColor(saved.wallpaperMaskColor);
       if (saved.wallpaperMaskOpacity !== undefined) setWallpaperMaskOpacity(saved.wallpaperMaskOpacity);
       if (saved.sidebarColor) setSidebarColor(saved.sidebarColor);
       if (saved.sidebarOpacity !== undefined) setSidebarOpacity(saved.sidebarOpacity);
+      if (saved.transparentColor) setTransparentColor(saved.transparentColor);
+      if (saved.transparentOpacity !== undefined) setTransparentOpacity(Math.min(100, Math.max(0, saved.transparentOpacity)));
       if (saved.accentColor) setAccentColor(saved.accentColor);
       if (saved.bgColor) setBgColor(saved.bgColor);
       if (saved.theme) setTheme(saved.theme);
@@ -308,15 +313,21 @@ export default function App() {
     }
   }, [jobId, captureBusy, isStartingConversion, progress, paused, failure]);
 
-  useEffect(() => {
-    const root = document.documentElement;
-    const effectiveTheme =
-      bgMode === "wallpaper" && wallpaper
-        ? isColorLight(wallpaperMaskColor) && wallpaperMaskOpacity >= 50
+  const effectiveTheme: "dark" | "light" =
+    bgMode === "wallpaper" && wallpaper
+      ? isColorLight(wallpaperMaskColor) && wallpaperMaskOpacity >= 50
+        ? "light"
+        : "dark"
+      : bgMode === "transparent"
+        ? isColorLight(transparentColor) && transparentOpacity >= 50
           ? "light"
           : "dark"
         : theme;
+
+  useEffect(() => {
+    const root = document.documentElement;
     root.setAttribute("data-theme", effectiveTheme);
+    root.setAttribute("data-transparent", bgMode === "transparent" ? "true" : "false");
     const clean = accentColor.replace("#", "");
     const full = clean.length === 3 ? clean.split("").map((c) => c + c).join("") : clean;
     const num = parseInt(full, 16);
@@ -345,8 +356,10 @@ export default function App() {
       wallpaperMaskOpacity,
       sidebarColor,
       sidebarOpacity,
+      transparentColor,
+      transparentOpacity,
     });
-  }, [theme, accentColor, bgColor, bgMode, wallpaper, wallpaperBlur, wallpaperMaskColor, wallpaperMaskOpacity, sidebarColor, sidebarOpacity]);
+  }, [theme, accentColor, bgColor, bgMode, wallpaper, wallpaperBlur, wallpaperMaskColor, wallpaperMaskOpacity, sidebarColor, sidebarOpacity, transparentColor, transparentOpacity, effectiveTheme]);
 
   const [historyError, setHistoryError] = useState("");
   const pendingHistoryWrites = useRef<Array<() => Promise<void>>>([]);
@@ -450,6 +463,8 @@ export default function App() {
     setWallpaperMaskOpacity(50);
     setSidebarColor("#05040d");
     setSidebarOpacity(45);
+    setTransparentColor("#02000a");
+    setTransparentOpacity(60);
     void clearAppearanceStorage();
     statusMessage("Appearance settings reset to default.");
   }
@@ -466,6 +481,8 @@ export default function App() {
       wallpaperMaskOpacity,
       sidebarColor,
       sidebarOpacity,
+      transparentColor,
+      transparentOpacity,
     });
     statusMessage("Appearance settings saved.");
   }
@@ -1081,6 +1098,8 @@ export default function App() {
             wallpaperMaskOpacity={wallpaperMaskOpacity}
             sidebarColor={sidebarColor}
             sidebarOpacity={sidebarOpacity}
+            transparentColor={transparentColor}
+            transparentOpacity={transparentOpacity}
             onAccentColorChange={handleAccentChange}
             onBgColorChange={handleBgChange}
             onBgModeChange={setBgMode}
@@ -1090,6 +1109,8 @@ export default function App() {
             onWallpaperMaskOpacityChange={setWallpaperMaskOpacity}
             onSidebarColorChange={setSidebarColor}
             onSidebarOpacityChange={setSidebarOpacity}
+            onTransparentColorChange={setTransparentColor}
+            onTransparentOpacityChange={setTransparentOpacity}
             onResetColors={handleResetAppearance}
             onResetAppearance={handleResetAppearance}
             onSaveAppearance={handleSaveAppearance}
@@ -1106,12 +1127,17 @@ export default function App() {
 
   return (
     <div
-      data-theme={theme}
+      data-theme={effectiveTheme}
       onContextMenu={(event) => event.preventDefault()}
       className="relative flex flex-col h-screen max-h-screen w-screen overflow-hidden transition-colors duration-200"
       style={{
-        backgroundColor: bgMode === "wallpaper" && wallpaper ? "transparent" : "var(--bg-color, #02000a)",
-        color: theme === "light" ? "#1f1222" : "#ededed",
+        backgroundColor:
+          bgMode === "transparent"
+            ? hexToRgba(transparentColor, Math.min(100, Math.max(0, transparentOpacity)) / 100)
+            : bgMode === "wallpaper" && wallpaper
+              ? "transparent"
+              : "var(--bg-color, #02000a)",
+        color: effectiveTheme === "light" ? "#1f1222" : "#ededed",
       }}
     >
       {/* Dynamic Custom Wallpaper Background Layer */}
@@ -1137,8 +1163,12 @@ export default function App() {
       )}
       <div
         className="pointer-events-none absolute -left-32 -top-24 size-[460px] rounded-full top-left-glow ambient-orb"
+        style={bgMode === "transparent" ? { opacity: Math.max(0.05, (transparentOpacity / 100) * 0.32) } : undefined}
       />
-      <div className="pointer-events-none absolute -right-28 -top-36 h-[390px] w-[700px] rounded-full top-right-glow ambient-orb" />
+      <div
+        className="pointer-events-none absolute -right-28 -top-36 h-[390px] w-[700px] rounded-full top-right-glow ambient-orb"
+        style={bgMode === "transparent" ? { opacity: Math.max(0.05, (transparentOpacity / 100) * 0.32) } : undefined}
+      />
       <div className="pointer-events-none absolute inset-0 bg-[linear-gradient(120deg,rgba(255,255,255,.018),transparent_35%)]" />
 
       {/* Custom Window Header & Controls */}

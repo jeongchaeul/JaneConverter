@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import {
   Check,
   Image as ImageIcon,
+  Layers,
   Paintbrush,
   Palette,
   Pipette,
@@ -190,6 +191,8 @@ export function SettingsThemeTab({
   wallpaperMaskOpacity = 50,
   sidebarColor = "#05040d",
   sidebarOpacity = 45,
+  transparentColor = "#02000a",
+  transparentOpacity = 60,
   onAccentColorChange,
   onBgColorChange,
   onBgModeChange,
@@ -199,6 +202,8 @@ export function SettingsThemeTab({
   onWallpaperMaskOpacityChange,
   onSidebarColorChange,
   onSidebarOpacityChange,
+  onTransparentColorChange,
+  onTransparentOpacityChange,
   onResetColors,
   onResetAppearance,
   onSaveAppearance,
@@ -206,22 +211,26 @@ export function SettingsThemeTab({
 }: {
   accentColor: string;
   bgColor: string;
-  bgMode?: "color" | "wallpaper";
+  bgMode?: "color" | "wallpaper" | "transparent";
   wallpaper?: string;
   wallpaperBlur?: number;
   wallpaperMaskColor?: string;
   wallpaperMaskOpacity?: number;
   sidebarColor?: string;
   sidebarOpacity?: number;
+  transparentColor?: string;
+  transparentOpacity?: number;
   onAccentColorChange?: (color: string) => void;
   onBgColorChange?: (color: string) => void;
-  onBgModeChange?: (mode: "color" | "wallpaper") => void;
+  onBgModeChange?: (mode: "color" | "wallpaper" | "transparent") => void;
   onWallpaperChange?: (url: string) => void;
   onWallpaperBlurChange?: (blur: number) => void;
   onWallpaperMaskColorChange?: (color: string) => void;
   onWallpaperMaskOpacityChange?: (opacity: number) => void;
   onSidebarColorChange?: (color: string) => void;
   onSidebarOpacityChange?: (opacity: number) => void;
+  onTransparentColorChange?: (color: string) => void;
+  onTransparentOpacityChange?: (opacity: number) => void;
   onResetColors?: () => void;
   onResetAppearance?: () => void;
   onSaveAppearance?: () => void;
@@ -322,7 +331,7 @@ export function SettingsThemeTab({
               Interface Theme &amp; Background
             </div>
             <div className="mt-1 text-xs text-zinc-500">
-              Personalize JaneConverter in real-time. Choose solid background palettes or load a custom wallpaper with adjustable blur and color mask.
+              Personalize JaneConverter in real-time. Choose solid background palettes, a transparent window tint, or load a custom wallpaper with adjustable blur and color mask.
             </div>
           </div>
           <div className="flex items-center gap-2">
@@ -357,7 +366,7 @@ export function SettingsThemeTab({
           </div>
         </div>
 
-        {/* Mode Selector: Solid Colors vs Wallpaper */}
+        {/* Mode Selector: Solid Colors vs Wallpaper vs Transparent */}
         <div className="flex items-center gap-1.5 p-1 rounded-xl bg-black/40 border border-white/[0.08] w-fit">
           <button
             type="button"
@@ -393,6 +402,22 @@ export function SettingsThemeTab({
           >
             <ImageIcon size={13} />
             Wallpaper
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              onBgModeChange?.("transparent");
+              onStatus("Switched background style to transparent window mode.");
+            }}
+            aria-pressed={bgMode === "transparent"}
+            className={`flex items-center gap-2 px-3 py-1.5 text-xs font-medium rounded-lg transition-all ${
+              bgMode === "transparent"
+                ? "bg-white/[0.14] text-white shadow-sm font-semibold"
+                : "text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.04]"
+            }`}
+          >
+            <Layers size={13} />
+            Transparent
           </button>
         </div>
 
@@ -548,7 +573,7 @@ export function SettingsThemeTab({
                 Choose a dark or light foundation tone. Custom wallpaper mode can be enabled anytime above.
               </div>
             </div>
-          ) : (
+          ) : bgMode === "wallpaper" ? (
             /* Mode 2: Wallpaper Image & Controls (Upload, Presets, Blur Slider, Color Mask & Opacity Slider) */
             <div className="rounded-xl border border-white/[0.06] bg-black/10 p-3.5 space-y-4">
               <div className="flex items-center justify-between gap-2">
@@ -788,6 +813,112 @@ export function SettingsThemeTab({
                   </div>
                 </div>
               )}
+            </div>
+          ) : (
+            /* Mode 3: Transparent Window Tint & Opacity */
+            <div className="rounded-xl border border-white/[0.06] bg-black/10 p-3.5 space-y-4">
+              <div className="flex items-center justify-between gap-2">
+                <div className="text-xs font-medium text-zinc-200 flex items-center gap-1.5">
+                  <Layers className="size-3.5 text-zinc-400" />
+                  Transparent Window Tint &amp; Opacity
+                </div>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="color"
+                    aria-label="Window tint color picker"
+                    value={transparentColor}
+                    onChange={(e) => onTransparentColorChange?.(e.target.value)}
+                    className="size-7 cursor-pointer rounded-lg border border-white/20 bg-transparent p-0.5"
+                  />
+                  <span className="font-mono text-xs uppercase text-zinc-400">{transparentColor}</span>
+                </div>
+              </div>
+
+              {/* Window Tint Preset Swatches */}
+              <div className="flex flex-wrap items-center gap-1.5">
+                {BG_PRESETS.map((swatch) => (
+                  <button
+                    key={swatch.hex}
+                    type="button"
+                    onClick={() => onTransparentColorChange?.(swatch.hex)}
+                    title={swatch.name}
+                    className={`size-6 rounded-lg transition-transform hover:scale-110 relative ${
+                      transparentColor.toLowerCase() === swatch.hex.toLowerCase()
+                        ? "ring-2 ring-white ring-offset-2 ring-offset-black scale-105"
+                        : "border border-white/10"
+                    }`}
+                    style={{ backgroundColor: swatch.hex }}
+                  />
+                ))}
+              </div>
+
+              {/* Window Tint Opacity Slider (0% Clear Glass to 100% Solid) */}
+              <div className="space-y-2 pt-2 border-t border-white/[0.06]">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-1.5 text-xs font-medium text-zinc-300">
+                    <Sliders className="size-3" style={{ color: "var(--accent-color, #c52b68)" }} />
+                    Window Tint Opacity
+                  </div>
+                  <span className="font-mono text-xs font-bold text-zinc-200 rounded bg-white/[0.08] px-2 py-0.5 border border-white/10">
+                    {transparentOpacity}%
+                  </span>
+                </div>
+
+                <input
+                  type="range"
+                  min={0}
+                  max={100}
+                  step={1}
+                  value={transparentOpacity}
+                  onChange={(e) => onTransparentOpacityChange?.(Number(e.target.value))}
+                  aria-label="Window tint opacity slider"
+                  className="h-2 w-full cursor-pointer appearance-none rounded-lg bg-white/[0.1] accent-[var(--accent-color,#c52b68)]"
+                />
+
+                <div className="flex justify-between text-[10px] text-zinc-500 font-mono">
+                  <span>0% (Clear Glass)</span>
+                  <span>50% (Smoked Tint)</span>
+                  <span>100% (Solid)</span>
+                </div>
+              </div>
+
+              <div className="text-[11px] text-zinc-500">
+                Your desktop windows and wallpaper show through behind JaneConverter while text and controls stay crisp. Pairs with Sidebar Opacity for layered glass depth.
+              </div>
+
+              {/* Live Miniature Preview Card */}
+              <div className="pt-2 border-t border-white/[0.06]">
+                <div className="text-[11px] font-medium text-zinc-400 mb-1.5 flex items-center justify-between">
+                  <span>Live Window Tint Preview</span>
+                  <span className="font-mono text-[10px] text-zinc-500">
+                    Tint: {transparentOpacity}%
+                  </span>
+                </div>
+                <div
+                  className="relative aspect-video w-full overflow-hidden rounded-xl border border-white/10 shadow-inner"
+                  style={{
+                    backgroundColor: "#16161c",
+                    backgroundImage:
+                      "linear-gradient(45deg, rgba(255,255,255,0.07) 25%, transparent 25%, transparent 75%, rgba(255,255,255,0.07) 75%), linear-gradient(45deg, rgba(255,255,255,0.07) 25%, transparent 25%, transparent 75%, rgba(255,255,255,0.07) 75%)",
+                    backgroundSize: "16px 16px",
+                    backgroundPosition: "0 0, 8px 8px",
+                  }}
+                >
+                  <div
+                    className="absolute inset-0 transition-all duration-150"
+                    style={{
+                      backgroundColor: transparentColor,
+                      opacity: Math.min(100, Math.max(0, transparentOpacity)) / 100,
+                    }}
+                  />
+                  <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
+                    <div className="rounded-lg border border-white/10 bg-black/40 px-3 py-1.5 text-center backdrop-blur-md">
+                      <div className="text-xs font-semibold text-white">JaneConverter</div>
+                      <div className="text-[9px] text-zinc-400">Transparent Window</div>
+                    </div>
+                  </div>
+                </div>
+              </div>
             </div>
           )}
         </div>
