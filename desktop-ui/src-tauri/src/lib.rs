@@ -127,6 +127,85 @@ pub fn try_self_check() {
     std::process::exit(if healthy { 0 } else { 1 });
 }
 
+/// Parses the arguments passed after the executable name for the `--headless`
+/// passthrough. The first `--headless` before a `--` terminator is stripped and
+/// every other argument is preserved in order. With no remaining arguments the
+/// engine receives `--help` so a bare `--headless` invocation explains itself.
+/// Once a `--` terminator appears before `--headless`, the flag is not
+/// recognized and `None` is returned.
+pub fn parse_headless_args<I, S>(args: I) -> Option<Vec<String>>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    let mut remaining = Vec::new();
+    let mut found = false;
+    for argument in args {
+        let argument = argument.into();
+        if !found {
+            if argument == "--" {
+                break;
+            }
+            if argument == "--headless" {
+                found = true;
+                continue;
+            }
+        }
+        remaining.push(argument);
+    }
+    if !found {
+        return None;
+    }
+    if remaining.is_empty() {
+        remaining.push("--help".to_owned());
+    }
+    Some(remaining)
+}
+
+/// Handles `--headless` before any GUI setup or instance guard work, forwarding
+/// the remaining arguments to the Python engine with inherited standard streams
+/// so the caller can read stdout/stderr and supply stdin.
+pub fn try_headless() {
+    let Some(args) = parse_headless_args(std::env::args().skip(1)) else {
+        return;
+    };
+    let python = paths::find_python();
+    let mut command = std::process::Command::new(&python);
+    if !paths::packaged_engine(&python) {
+        let is_uv = python
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                name.eq_ignore_ascii_case("uv") || name.eq_ignore_ascii_case("uv.exe")
+            });
+        if is_uv {
+            command.args(["run", "--locked", "python", "-m", "janeconverter.cli"]);
+        } else {
+            command.args(["-m", "janeconverter.cli"]);
+        }
+    }
+    command
+        .args(&args)
+        .current_dir(paths::project_root())
+        .env("PYTHONUNBUFFERED", "1")
+        .stdin(std::process::Stdio::inherit())
+        .stdout(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit());
+    paths::prepare_command(&mut command);
+    // `prepare_command` sets CREATE_NO_WINDOW on Windows for GUI-spawned
+    // children. Headless mode keeps inherited stdio handles, which still point
+    // at the caller's terminal or pipes, and leaving CREATE_NO_WINDOW in place
+    // prevents a second console window from appearing when the desktop binary
+    // runs under the Windows GUI subsystem.
+    match command.status() {
+        Ok(status) => std::process::exit(status.code().unwrap_or(1)),
+        Err(error) => {
+            eprintln!("headless: could not start the Python engine: {error}");
+            std::process::exit(1);
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 fn configure_webview_memory_management(window: &WebviewWindow) {
     let webview_window = window.clone();
@@ -425,5 +504,40 @@ mod tests {
     fn chromium_cookie_policy_query_does_not_panic() {
         let res = get_chromium_cookie_policy();
         assert!(res.is_ok());
+    }
+
+    #[test]
+    fn headless_flag_is_ignored_during_normal_launch() {
+        assert_eq!(parse_headless_args(Vec::<String>::new()), None);
+        assert_eq!(parse_headless_args(["--self-check"]), None);
+    }
+
+    #[test]
+    fn bare_headless_requests_help() {
+        assert_eq!(
+            parse_headless_args(["--headless"]),
+            Some(vec!["--help".to_owned()])
+        );
+    }
+
+    #[test]
+    fn headless_forwards_arguments_after_the_flag() {
+        assert_eq!(
+            parse_headless_args(["--headless", "--rw-inspect", "model.dff"]),
+            Some(vec!["--rw-inspect".to_owned(), "model.dff".to_owned()])
+        );
+    }
+
+    #[test]
+    fn headless_forwards_arguments_before_the_flag() {
+        assert_eq!(
+            parse_headless_args(["--rw-inspect", "model.dff", "--headless"]),
+            Some(vec!["--rw-inspect".to_owned(), "model.dff".to_owned()])
+        );
+    }
+
+    #[test]
+    fn headless_is_not_recognized_after_double_dash() {
+        assert_eq!(parse_headless_args(["--", "--headless"]), None);
     }
 }

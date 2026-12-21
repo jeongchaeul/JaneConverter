@@ -38,6 +38,9 @@ fn main() {
     // even when another copy is already running, and must not be answered by
     // "focus the existing window, exit 0".
     janeconverter_desktop_lib::try_self_check();
+    // Runs before GUI preparation and the instance guard so `--headless`
+    // works with no display server and even while another GUI copy is open.
+    janeconverter_desktop_lib::try_headless();
 
     prepare_linux_webview();
 
