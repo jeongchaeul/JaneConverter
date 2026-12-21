@@ -1777,6 +1777,7 @@ def main():
     parser.add_argument("--facebook-guest-probe", help=argparse.SUPPRESS)
     parser.add_argument("--social-photo-manifest-stdin", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--no-update", action="store_true", help="Skip the read-only yt-dlp update availability check on startup")
+    parser.add_argument("--self-update", action="store_true", help="Download, verify, and update the standalone JaneConverterEngine binary from the continuous release.")
     parser.add_argument("--check-updates", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--check-engine-updates", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--update-engine", action="store_true", help=argparse.SUPPRESS)
@@ -2023,6 +2024,11 @@ def main():
             "repo": check_for_repo_updates(),
         }))
         return
+    if args.self_update:
+        from .updater import self_update_cli_engine
+        result = self_update_cli_engine()
+        print(json.dumps(result))
+        sys.exit(0 if result.get("success") else 1)
     if not args.source:
         parser.error("the following arguments are required: --source/-s")
     _reject_renderware_source_misuse(args, parser)

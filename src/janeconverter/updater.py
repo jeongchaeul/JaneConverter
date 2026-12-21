@@ -20,6 +20,7 @@ GITHUB_REPO = "JaneConverter"
 GITHUB_LATEST_RELEASE_URL = f"https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/releases/latest"
 GITHUB_RELEASES_ATOM_URL = f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases.atom"
 GITHUB_RELEASE_PREFIX = f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases/"
+CONTINUOUS_RELEASE_BASE_URL = "https://github.com/jeongchaeul/JaneConverter/releases/download/continuous"
 LEGACY_GITHUB_RELEASE_PREFIX = "https://github.com/janecerys/JaneConverter/releases/"
 ATOM_NAMESPACE = "{http://www.w3.org/2005/Atom}"
 
@@ -899,3 +900,504 @@ def check_and_apply_all_updates(status_callback: Optional[Callable[[str], None]]
         "current_ffmpeg_version": get_current_ffmpeg_version(),
         "error": "; ".join(errors) if errors else None,
     }
+
+
+def resolve_cli_engine_asset(system: Optional[str] = None, machine: Optional[str] = None) -> str:
+    """Return the continuous release asset name for the running platform."""
+    import platform
+
+    os_name = (str(system) if system is not None else sys.platform).strip().lower()
+    arch = (str(machine) if machine is not None else platform.machine()).strip().lower()
+    if os_name.startswith("linux"):
+        if arch in {"x86_64", "amd64"}:
+            return "JaneConverterEngine-continuous-linux-x86_64.tar.gz"
+        raise ValueError(f"Unsupported Linux architecture for self-update: {arch or 'unknown'}")
+    if os_name == "darwin":
+        if arch in {"arm64", "aarch64"}:
+            return "JaneConverterEngine-continuous-macos-arm64.tar.gz"
+        if arch in {"x86_64", "amd64"}:
+            return "JaneConverterEngine-continuous-macos-x86_64.tar.gz"
+        raise ValueError(f"Unsupported macOS architecture for self-update: {arch or 'unknown'}")
+    if os_name in {"win32", "windows", "win64"} or os_name.startswith("windows"):
+        if arch in {"amd64", "x86_64"}:
+            return "JaneConverterEngine-continuous-windows-x64.zip"
+        raise ValueError(f"Unsupported Windows architecture for self-update: {arch or 'unknown'}")
+    raise ValueError(f"Unsupported platform for self-update: {os_name or 'unknown'} ({arch or 'unknown'})")
+
+
+def parse_sha256_file(text: str, expected_filename: Optional[str] = None) -> str:
+    """Parse a sha256sum style checksum line and return lowercase hex."""
+    line = ""
+    for candidate in str(text or "").splitlines():
+        stripped = candidate.strip()
+        if stripped:
+            line = stripped
+            break
+    if not line:
+        raise ValueError("Checksum file is empty.")
+    match = re.match(r"^([0-9a-fA-F]{64})(?:\s+(\*?)(\S.*?))?\s*$", line)
+    if not match:
+        raise ValueError("Invalid SHA-256 checksum format.")
+    digest = match.group(1).lower()
+    filename = (match.group(3) or "").strip()
+    if expected_filename is not None:
+        expected_name = str(expected_filename).strip()
+        if not filename:
+            raise ValueError("Checksum file is missing the asset filename.")
+        if filename != expected_name:
+            raise ValueError(
+                f"Checksum filename mismatch: expected {expected_name!r}, got {filename!r}."
+            )
+    return digest
+
+
+def _safe_member_target(dest_root: str, member_name: str, allow_empty: bool = False) -> str:
+    name = str(member_name or "")
+    if "\x00" in name:
+        raise ValueError("Archive entry contains a null byte.")
+    normalized = name.replace("\\", "/")
+    if normalized.startswith("/"):
+        raise ValueError(f"Archive entry uses an absolute path: {member_name!r}")
+    if re.match(r"^[A-Za-z]:", normalized):
+        raise ValueError(f"Archive entry uses an absolute path: {member_name!r}")
+    parts = []
+    for part in normalized.split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            raise ValueError(f"Archive entry escapes the destination: {member_name!r}")
+        parts.append(part)
+    if not parts:
+        if allow_empty:
+            return dest_root
+        raise ValueError(f"Archive entry has an empty path: {member_name!r}")
+    target = os.path.realpath(os.path.join(dest_root, *parts))
+    try:
+        common = os.path.commonpath([dest_root, target])
+    except ValueError as error:
+        raise ValueError(f"Archive entry escapes the destination: {member_name!r}") from error
+    if os.path.normcase(common) != os.path.normcase(dest_root):
+        raise ValueError(f"Archive entry escapes the destination: {member_name!r}")
+    return target
+
+
+def _safe_extract_tar(archive_path: str, dest_dir: str) -> None:
+    """Safely extract a tar archive, rejecting links, devices, and path traversal."""
+    import shutil as _shutil
+    import tarfile
+
+    dest_root = os.path.realpath(os.fspath(dest_dir))
+    os.makedirs(dest_root, exist_ok=True)
+    with tarfile.open(os.fspath(archive_path), mode="r:*") as archive:
+        for member in archive.getmembers():
+            if member.issym() or member.islnk():
+                raise ValueError(f"Archive entry is a link: {member.name!r}")
+            if member.ischr() or member.isblk() or member.isfifo() or member.isdev():
+                raise ValueError(f"Archive entry is a special file: {member.name!r}")
+            if not (member.isfile() or member.isdir()):
+                raise ValueError(f"Archive entry has an unsupported type: {member.name!r}")
+            target = _safe_member_target(dest_root, member.name, allow_empty=member.isdir())
+            if member.isdir():
+                os.makedirs(target, exist_ok=True)
+                continue
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            source = archive.extractfile(member)
+            if source is None:
+                raise ValueError(f"Archive entry could not be read: {member.name!r}")
+            with source, open(target, "wb") as output:
+                _shutil.copyfileobj(source, output)
+
+
+def _safe_extract_zip(archive_path: str, dest_dir: str) -> None:
+    """Safely extract a zip archive, rejecting symlinks and path traversal."""
+    import shutil as _shutil
+    import stat as _stat
+    import zipfile
+
+    dest_root = os.path.realpath(os.fspath(dest_dir))
+    os.makedirs(dest_root, exist_ok=True)
+    with zipfile.ZipFile(os.fspath(archive_path), mode="r") as archive:
+        for info in archive.infolist():
+            mode = (info.external_attr >> 16) & 0xFFFF
+            if mode and _stat.S_ISLNK(mode):
+                raise ValueError(f"Archive entry is a symlink: {info.filename!r}")
+            if mode:
+                file_type = _stat.S_IFMT(mode)
+                if file_type not in (0, _stat.S_IFREG, _stat.S_IFDIR):
+                    raise ValueError(f"Archive entry is a special file: {info.filename!r}")
+            target = _safe_member_target(dest_root, info.filename, allow_empty=info.is_dir())
+            if info.is_dir():
+                os.makedirs(target, exist_ok=True)
+                continue
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with archive.open(info, "r") as source, open(target, "wb") as output:
+                _shutil.copyfileobj(source, output)
+
+
+def _fetch_cli_update_bytes(url: str, fetcher: Optional[Callable[[str], bytes]] = None) -> bytes:
+    if fetcher is not None:
+        data = fetcher(url)
+    else:
+        requests = _get_requests()
+        response = requests.get(
+            url,
+            headers={
+                "Accept": "application/octet-stream",
+                "User-Agent": f"JaneConverter/{__version__}",
+            },
+            timeout=120.0,
+        )
+        status = getattr(response, "status_code", 200)
+        if status != 200:
+            raise RuntimeError(f"Download failed with HTTP {status}: {url}")
+        data = response.content
+    if isinstance(data, str):
+        data = data.encode("utf-8")
+    if not isinstance(data, (bytes, bytearray)):
+        raise TypeError("Update fetcher must return bytes.")
+    return bytes(data)
+
+
+def _create_update_staging_dir(install_dir: str) -> str:
+    import tempfile
+
+    candidates = []
+    parent = os.path.dirname(install_dir)
+    if parent and os.path.isdir(parent):
+        candidates.append(parent)
+    if os.path.isdir(install_dir):
+        candidates.append(install_dir)
+    candidates.append(tempfile.gettempdir())
+    last_error: Optional[OSError] = None
+    for base in candidates:
+        try:
+            return tempfile.mkdtemp(prefix=".janeconverter-update-", dir=base)
+        except OSError as error:
+            last_error = error
+    raise OSError(f"Could not create a staging directory for self-update: {last_error}")
+
+
+def _locate_engine_root(extract_dir: str, binary_name: str) -> str:
+    if os.path.isfile(os.path.join(extract_dir, binary_name)):
+        return extract_dir
+    entries = os.listdir(extract_dir)
+    directories = [entry for entry in entries if os.path.isdir(os.path.join(extract_dir, entry))]
+    if len(entries) == 1 and len(directories) == 1:
+        candidate = os.path.join(extract_dir, directories[0])
+        if os.path.isfile(os.path.join(candidate, binary_name)):
+            return candidate
+    raise ValueError(f"Downloaded archive does not contain {binary_name}.")
+
+
+def _write_engine_marker(install_dir: str, sha256_hex: str) -> None:
+    marker_path = os.path.join(install_dir, ".engine-sha256")
+    temporary_path = marker_path + ".tmp"
+    try:
+        with open(temporary_path, "w", encoding="ascii", newline="\n") as handle:
+            handle.write(sha256_hex + "\n")
+        os.replace(temporary_path, marker_path)
+    except Exception:
+        try:
+            os.remove(temporary_path)
+        except OSError:
+            pass
+        raise
+
+
+def _install_staged_engine(
+    install_dir: str,
+    engine_root: str,
+    binary_name: str,
+    is_windows: bool,
+) -> None:
+    """Swap only the engine binary and _internal folder inside install_dir."""
+    import shutil as _shutil
+
+    if not os.path.isdir(install_dir):
+        raise ValueError(f"Install directory does not exist: {install_dir}")
+    staged_binary = os.path.join(engine_root, binary_name)
+    if not os.path.isfile(staged_binary):
+        raise ValueError(f"Downloaded archive does not contain {binary_name}.")
+    staged_internal = os.path.join(engine_root, "_internal")
+    dest_binary = os.path.join(install_dir, binary_name)
+    dest_internal = os.path.join(install_dir, "_internal")
+    backup_internal = os.path.join(install_dir, "_internal.bak")
+
+    if not is_windows and os.name != "nt":
+        os.chmod(staged_binary, 0o755)
+
+    if os.path.lexists(backup_internal):
+        if os.path.isdir(backup_internal) and not os.path.islink(backup_internal):
+            _shutil.rmtree(backup_internal)
+        else:
+            os.remove(backup_internal)
+
+    internal_backed_up = False
+    internal_installed = False
+    try:
+        if os.path.isdir(staged_internal):
+            if os.path.lexists(dest_internal):
+                if not os.path.isdir(dest_internal) or os.path.islink(dest_internal):
+                    raise ValueError(f"Install directory _internal is not a directory: {dest_internal}")
+                os.replace(dest_internal, backup_internal)
+                internal_backed_up = True
+            _shutil.move(staged_internal, dest_internal)
+            internal_installed = True
+        os.replace(staged_binary, dest_binary)
+    except Exception:
+        if internal_installed and os.path.lexists(dest_internal):
+            _shutil.rmtree(dest_internal, ignore_errors=True)
+        if internal_backed_up and os.path.lexists(backup_internal) and not os.path.lexists(dest_internal):
+            try:
+                os.replace(backup_internal, dest_internal)
+            except OSError:
+                pass
+        raise
+
+    if internal_backed_up and os.path.lexists(backup_internal):
+        _shutil.rmtree(backup_internal, ignore_errors=True)
+
+
+def _ps_quote(value: str) -> str:
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def _launch_windows_self_replace_script(
+    install_dir: str,
+    engine_root: str,
+    binary_name: str,
+    expected_sha256: str,
+    staging_root: str,
+) -> str:
+    """Write and detach a PowerShell script that swaps the engine after exit."""
+    import tempfile
+
+    dest_binary = os.path.join(install_dir, binary_name)
+    staged_binary = os.path.join(engine_root, binary_name)
+    staged_internal = os.path.join(engine_root, "_internal")
+    dest_internal = os.path.join(install_dir, "_internal")
+    backup_internal = os.path.join(install_dir, "_internal.bak")
+    marker_path = os.path.join(install_dir, ".engine-sha256")
+
+    lines = [
+        "$ErrorActionPreference = 'Stop'",
+        f"$targetPid = {os.getpid()}",
+        "while (Get-Process -Id $targetPid -ErrorAction SilentlyContinue) { Start-Sleep -Milliseconds 250 }",
+        "try {",
+        f"    $installDir = {_ps_quote(install_dir)}",
+        f"    $srcBin = {_ps_quote(staged_binary)}",
+        f"    $destBin = {_ps_quote(dest_binary)}",
+        f"    $srcInternal = {_ps_quote(staged_internal)}",
+        f"    $destInternal = {_ps_quote(dest_internal)}",
+        f"    $backupInternal = {_ps_quote(backup_internal)}",
+        f"    $markerPath = {_ps_quote(marker_path)}",
+        f"    $stagingRoot = {_ps_quote(staging_root)}",
+        f"    $sha256 = {_ps_quote(expected_sha256)}",
+        "    if (Test-Path -LiteralPath $destInternal) {",
+        "        if (Test-Path -LiteralPath $backupInternal) { Remove-Item -LiteralPath $backupInternal -Recurse -Force }",
+        "        Move-Item -LiteralPath $destInternal -Destination $backupInternal",
+        "    }",
+        "    try {",
+        "        if (Test-Path -LiteralPath $srcInternal) {",
+        "            Move-Item -LiteralPath $srcInternal -Destination $destInternal",
+        "        }",
+        "        Move-Item -LiteralPath $srcBin -Destination $destBin -Force",
+        "    } catch {",
+        "        if (Test-Path -LiteralPath $destInternal) { Remove-Item -LiteralPath $destInternal -Recurse -Force -ErrorAction SilentlyContinue }",
+        "        if (Test-Path -LiteralPath $backupInternal) { Move-Item -LiteralPath $backupInternal -Destination $destInternal }",
+        "        throw",
+        "    }",
+        "    if (Test-Path -LiteralPath $backupInternal) { Remove-Item -LiteralPath $backupInternal -Recurse -Force -ErrorAction SilentlyContinue }",
+        "    Set-Content -LiteralPath $markerPath -Value $sha256 -Encoding ascii",
+        "} finally {",
+        "    Remove-Item -LiteralPath $stagingRoot -Recurse -Force -ErrorAction SilentlyContinue",
+        "    Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue",
+        "}",
+    ]
+    descriptor, script_path = tempfile.mkstemp(prefix="janeconverter-engine-update-", suffix=".ps1")
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\r\n") as handle:
+            handle.write("\n".join(lines) + "\n")
+    except Exception:
+        try:
+            os.remove(script_path)
+        except OSError:
+            pass
+        raise
+
+    creationflags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    if not creationflags:
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        subprocess.Popen(
+            [
+                "powershell",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-WindowStyle",
+                "Hidden",
+                "-File",
+                script_path,
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+            creationflags=creationflags,
+        )
+    except Exception:
+        try:
+            os.remove(script_path)
+        except OSError:
+            pass
+        raise
+    return script_path
+
+
+def _self_update_failure(message: str, asset_name: str = "", sha256_hex: str = "") -> Dict[str, Any]:
+    result: Dict[str, Any] = {
+        "success": False,
+        "updated": False,
+        "message": message,
+        "error": message,
+    }
+    if asset_name:
+        result["asset"] = asset_name
+    if sha256_hex:
+        result["sha256"] = sha256_hex
+    return result
+
+
+def self_update_cli_engine(
+    *,
+    install_dir: Optional[str] = None,
+    base_url: str = CONTINUOUS_RELEASE_BASE_URL,
+    system: Optional[str] = None,
+    machine: Optional[str] = None,
+    force: bool = False,
+    fetcher: Optional[Callable[[str], bytes]] = None,
+) -> Dict[str, Any]:
+    """Download, verify, and install the standalone JaneConverterEngine binary."""
+    staging_root: Optional[str] = None
+    asset_name = ""
+    expected_sha256 = ""
+    keep_staging = False
+    try:
+        if install_dir is None:
+            if not getattr(sys, "frozen", False):
+                return {
+                    "success": False,
+                    "updated": False,
+                    "message": (
+                        "Self-update is only for the standalone JaneConverterEngine binary. "
+                        "In a source checkout, run: git pull && uv sync --locked"
+                    ),
+                }
+            install_dir = os.path.dirname(os.path.abspath(sys.executable))
+
+        install_dir = os.path.abspath(os.fspath(install_dir))
+        target_system = sys.platform if system is None else system
+        target_machine = machine
+        if target_machine is None:
+            import platform
+
+            target_machine = platform.machine()
+        asset_name = resolve_cli_engine_asset(target_system, target_machine)
+        is_windows = asset_name.lower().endswith(".zip")
+        binary_name = "JaneConverterEngine.exe" if is_windows else "JaneConverterEngine"
+        base = str(base_url).rstrip("/")
+
+        checksum_bytes = _fetch_cli_update_bytes(f"{base}/{asset_name}.sha256", fetcher)
+        try:
+            checksum_text = checksum_bytes.decode("utf-8")
+        except UnicodeDecodeError as error:
+            raise ValueError("Checksum file was not valid UTF-8.") from error
+        expected_sha256 = parse_sha256_file(checksum_text, expected_filename=asset_name)
+
+        marker_path = os.path.join(install_dir, ".engine-sha256")
+        dest_binary = os.path.join(install_dir, binary_name)
+        if not force and os.path.isfile(marker_path) and os.path.isfile(dest_binary):
+            try:
+                with open(marker_path, "r", encoding="utf-8", errors="replace") as handle:
+                    recorded_sha256 = handle.read().strip().lower()
+            except OSError:
+                recorded_sha256 = ""
+            if recorded_sha256 == expected_sha256:
+                return {
+                    "success": True,
+                    "updated": False,
+                    "asset": asset_name,
+                    "sha256": expected_sha256,
+                    "message": "JaneConverterEngine is already up to date.",
+                }
+
+        staging_root = _create_update_staging_dir(install_dir)
+        archive_path = os.path.join(staging_root, asset_name)
+        archive_bytes = _fetch_cli_update_bytes(f"{base}/{asset_name}", fetcher)
+        with open(archive_path, "wb") as handle:
+            handle.write(archive_bytes)
+
+        import hashlib
+
+        actual_sha256 = hashlib.sha256(archive_bytes).hexdigest()
+        if actual_sha256 != expected_sha256:
+            return _self_update_failure(
+                f"Checksum mismatch for {asset_name}: expected {expected_sha256}, got {actual_sha256}.",
+                asset_name=asset_name,
+                sha256_hex=expected_sha256,
+            )
+
+        extract_dir = os.path.join(staging_root, "extract")
+        os.makedirs(extract_dir, exist_ok=True)
+        if is_windows:
+            _safe_extract_zip(archive_path, extract_dir)
+        else:
+            _safe_extract_tar(archive_path, extract_dir)
+
+        engine_root = _locate_engine_root(extract_dir, binary_name)
+        staged_internal = os.path.join(engine_root, "_internal")
+        if os.path.exists(staged_internal) and not os.path.isdir(staged_internal):
+            raise ValueError("Downloaded archive has an invalid _internal entry.")
+
+        executable_dir = os.path.dirname(os.path.abspath(sys.executable)) if getattr(sys, "executable", "") else ""
+        live_executable_match = bool(executable_dir) and (
+            os.path.normcase(os.path.normpath(install_dir))
+            == os.path.normcase(os.path.normpath(executable_dir))
+        )
+        if is_windows and live_executable_match:
+            _launch_windows_self_replace_script(
+                install_dir=install_dir,
+                engine_root=engine_root,
+                binary_name=binary_name,
+                expected_sha256=expected_sha256,
+                staging_root=staging_root,
+            )
+            keep_staging = True
+            return {
+                "success": True,
+                "updated": True,
+                "pendingRestart": True,
+                "asset": asset_name,
+                "sha256": expected_sha256,
+                "message": "Update verified and staged. Replacing JaneConverterEngine.exe as this process exits.",
+            }
+
+        _install_staged_engine(install_dir, engine_root, binary_name, is_windows)
+        _write_engine_marker(install_dir, expected_sha256)
+        return {
+            "success": True,
+            "updated": True,
+            "asset": asset_name,
+            "sha256": expected_sha256,
+            "message": "JaneConverterEngine updated successfully.",
+        }
+    except Exception as error:
+        message = str(error) or error.__class__.__name__
+        return _self_update_failure(message, asset_name=asset_name, sha256_hex=expected_sha256)
+    finally:
+        if staging_root and not keep_staging:
+            import shutil as _shutil
+
+            _shutil.rmtree(staging_root, ignore_errors=True)
