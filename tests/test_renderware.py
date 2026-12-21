@@ -70,6 +70,7 @@ from janeconverter.renderware.constants import (
     RW_VERSION_GTA3,
     RW_VERSION_GTASA,
     RW_VERSION_GTAVC,
+    SUPPORTED_3D_INPUT_EXTENSIONS,
     is_gtasa_version,
     rw_version_label,
 )
@@ -1629,6 +1630,162 @@ def test_cli_rw_flags_are_registered():
     finally:
         sys.argv = argv
     assert excinfo.value.code == 0
+
+
+def test_cli_renderware_extension_lists_match_constants():
+    from janeconverter.cli import _RW_3D_INPUT_EXTENSIONS, _RW_ASSET_EXTENSIONS
+
+    assert _RW_3D_INPUT_EXTENSIONS == SUPPORTED_3D_INPUT_EXTENSIONS
+    assert _RW_ASSET_EXTENSIONS == (".dff", ".txd")
+
+
+def test_cli_rejects_3d_model_passed_to_source_with_rw_output_dir(monkeypatch, capsys):
+    from janeconverter import cli as cli_module
+
+    invoked = []
+    dependencies_loaded = []
+    monkeypatch.setattr(
+        cli_module,
+        "convert_media",
+        lambda *a, **k: invoked.append(True),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        cli_module,
+        "_load_runtime_dependencies",
+        lambda: dependencies_loaded.append(True),
+    )
+
+    argv = sys.argv
+    try:
+        sys.argv = [
+            "janeconverter",
+            "--rw-output-dir",
+            "rw_out",
+            "--source",
+            "Remielle-White.pmx",
+        ]
+        with pytest.raises(SystemExit) as excinfo:
+            cli_module.main()
+    finally:
+        sys.argv = argv
+
+    assert excinfo.value.code == 2
+    captured = capsys.readouterr()
+    assert "Wrong converter mode" in captured.err
+    assert "--rw-convert" in captured.err
+    assert "Remielle-White.pmx" in captured.err
+    assert "--rw-output-dir rw_out" in captured.err
+    assert "JANECONVERTER PIPELINE" not in captured.out
+    assert "AutoUpdate" not in captured.out
+    assert invoked == []
+    assert dependencies_loaded == []
+
+
+@pytest.mark.parametrize(
+    "source, expected_hint",
+    [
+        ("model.obj", "--rw-convert"),
+        ("emmet.dff", "--rw-inspect"),
+        ("emmet.txd", "--rw-inspect"),
+    ],
+)
+def test_cli_rejects_3d_or_renderware_local_source(source, expected_hint, capsys):
+    from janeconverter.cli import main
+
+    argv = sys.argv
+    try:
+        sys.argv = ["janeconverter", "--source", source]
+        with pytest.raises(SystemExit) as excinfo:
+            main()
+    finally:
+        sys.argv = argv
+
+    assert excinfo.value.code == 2
+    captured = capsys.readouterr()
+    assert "Wrong converter mode" in captured.err
+    assert expected_hint in captured.err
+    assert "JANECONVERTER PIPELINE" not in captured.out
+
+
+def test_cli_rejects_rw_output_dir_with_media_source(capsys):
+    from janeconverter.cli import main
+
+    argv = sys.argv
+    try:
+        sys.argv = [
+            "janeconverter",
+            "--rw-output-dir",
+            "rw_out",
+            "--source",
+            "song.mp3",
+        ]
+        with pytest.raises(SystemExit) as excinfo:
+            main()
+    finally:
+        sys.argv = argv
+
+    assert excinfo.value.code == 2
+    captured = capsys.readouterr()
+    assert "Wrong converter mode" in captured.err
+    assert "--rw-output-dir" in captured.err
+    assert "--rw-convert" in captured.err
+    assert "JANECONVERTER PIPELINE" not in captured.out
+
+
+def test_cli_rejects_rw_only_flags_with_media_source(capsys):
+    from janeconverter.cli import main
+
+    argv = sys.argv
+    try:
+        sys.argv = [
+            "janeconverter",
+            "--rw-preset",
+            "gta3",
+            "--rw-max-size-mb",
+            "4",
+            "--rw-verify-preview",
+            "--rw-blender-path",
+            "blender.exe",
+            "--source",
+            "song.mp3",
+        ]
+        with pytest.raises(SystemExit) as excinfo:
+            main()
+    finally:
+        sys.argv = argv
+
+    assert excinfo.value.code == 2
+    captured = capsys.readouterr()
+    assert "Wrong converter mode" in captured.err
+    for flag in (
+        "--rw-preset",
+        "--rw-max-size-mb",
+        "--rw-verify-preview",
+        "--rw-blender-path",
+    ):
+        assert flag in captured.err
+
+
+def test_cli_renderware_source_guardrail_ignores_urls_and_defaults():
+    import argparse
+    from janeconverter.cli import _reject_renderware_source_misuse
+
+    parser = argparse.ArgumentParser()
+    for source in (
+        "https://example.com/model.obj",
+        "http://example.com/emmet.dff",
+        "song.mp3",
+    ):
+        args = argparse.Namespace(
+            source=source,
+            rw_output_dir=None,
+            rw_preset="gtasa",
+            rw_max_size_mb=None,
+            rw_verify_preview=False,
+            rw_blender_path=None,
+        )
+        assert _reject_renderware_source_misuse(args, parser) is None
 
 
 def test_convert_result_serializes_camel_case(tmp_path):

@@ -1650,6 +1650,62 @@ def validate_cli_args(args, parser: argparse.ArgumentParser):
 
     return fmt, bitrate
 
+# Kept local instead of importing janeconverter.renderware.constants at module
+# load: Python executes renderware/__init__.py first, which imports Pillow.
+_RW_3D_INPUT_EXTENSIONS = (
+    ".pmx",
+    ".pmd",
+    ".obj",
+    ".fbx",
+    ".gltf",
+    ".glb",
+    ".dae",
+    ".stl",
+    ".ply",
+    ".blend",
+    ".x3d",
+)
+_RW_ASSET_EXTENSIONS = (".dff", ".txd")
+
+
+def _reject_renderware_source_misuse(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
+    """Reject 3D/RenderWare inputs and RenderWare-only flags on the media path."""
+    raw_source = str(getattr(args, "source", "") or "").strip()
+    is_remote = raw_source.lower().startswith(("http://", "https://"))
+    if raw_source and not is_remote:
+        extension = os.path.splitext(raw_source)[1].lower()
+        if extension in _RW_3D_INPUT_EXTENSIONS:
+            output_dir = str(getattr(args, "rw_output_dir", "") or "").strip() or "rw_out"
+            parser.error(
+                f"Wrong converter mode: '{extension}' is a 3D model, not audio/video. "
+                f'Use: JaneConverterEngine --rw-convert "{raw_source}" --rw-output-dir {output_dir}'
+            )
+        if extension in _RW_ASSET_EXTENSIONS:
+            parser.error(
+                f"Wrong converter mode: '{extension}' is a RenderWare asset, not audio/video. "
+                f'Use: JaneConverterEngine --rw-inspect "{raw_source}"'
+            )
+    if getattr(args, "rw_output_dir", None):
+        parser.error(
+            "Wrong converter mode: --rw-output-dir is only for RenderWare 3D conversions. "
+            "Use --rw-convert <model> --rw-output-dir <dir> instead of --source."
+        )
+    stray_flags = []
+    if getattr(args, "rw_max_size_mb", None) is not None:
+        stray_flags.append("--rw-max-size-mb")
+    if getattr(args, "rw_verify_preview", False):
+        stray_flags.append("--rw-verify-preview")
+    if getattr(args, "rw_preset", "gtasa") not in (None, "gtasa"):
+        stray_flags.append("--rw-preset")
+    if getattr(args, "rw_blender_path", None):
+        stray_flags.append("--rw-blender-path")
+    if stray_flags:
+        parser.error(
+            f"Wrong converter mode: {', '.join(stray_flags)} only apply to RenderWare commands. "
+            "Use --rw-convert <model> --rw-output-dir <dir> or --rw-inspect <file>."
+        )
+
+
 def main():
     parser = argparse.ArgumentParser(description="JaneConverter: Universal Media Downloader & Converter")
     parser.add_argument("--source", "-s", help="Media URL (YouTube, Spotify, Apple Music, SoundCloud, TikTok, Twitter, etc.) or local file path")
@@ -1969,6 +2025,7 @@ def main():
         return
     if not args.source:
         parser.error("the following arguments are required: --source/-s")
+    _reject_renderware_source_misuse(args, parser)
     _load_runtime_dependencies()
     args.format, args.bitrate = validate_cli_args(args, parser)
 
