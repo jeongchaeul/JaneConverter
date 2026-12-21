@@ -41,6 +41,21 @@ pub fn progress_from_line(line: &str) -> Option<f32> {
         .map(|value| (value / 100.0).clamp(0.0, 1.0))
 }
 
+fn should_emit_progress(
+    last_emit: Option<Instant>,
+    now: Instant,
+    progress: Option<f32>,
+    min_interval: Duration,
+) -> bool {
+    if progress.is_some_and(|value| value >= 1.0) {
+        return true;
+    }
+    match last_emit {
+        None => true,
+        Some(last) => now.saturating_duration_since(last) >= min_interval,
+    }
+}
+
 #[cfg(target_os = "windows")]
 fn flash_windows_taskbar(window: &tauri::WebviewWindow) {
     #[repr(C)]
@@ -304,6 +319,8 @@ pub fn forward_output<R: Read + Send + 'static>(
         let mut buf_reader = BufReader::new(reader);
         let mut line_buf = Vec::new();
         const MAX_LINE_BYTES: usize = 64 * 1024;
+        const PROGRESS_THROTTLE: Duration = Duration::from_millis(120);
+        let mut last_progress_emit: Option<Instant> = None;
 
         loop {
             line_buf.clear();
@@ -389,6 +406,13 @@ pub fn forward_output<R: Read + Send + 'static>(
                 || message.contains("Downloading stream:")
                 || message.starts_with("Transcoding ")
                 || message.contains("Transcoding ");
+            if is_progress {
+                let now = Instant::now();
+                if !should_emit_progress(last_progress_emit, now, progress, PROGRESS_THROTTLE) {
+                    continue;
+                }
+                last_progress_emit = Some(now);
+            }
             emit_event(
                 &app,
                 ConverterEvent {
@@ -1230,6 +1254,58 @@ mod tests {
     fn progress_parser_is_bounded() {
         assert_eq!(progress_from_line("[105%] done"), Some(1.0));
         assert_eq!(progress_from_line("plain output"), None);
+    }
+
+    #[test]
+    fn progress_throttle_allows_first_elapsed_and_completion_events() {
+        let min_interval = Duration::from_millis(120);
+        let start = Instant::now();
+
+        // First progress event always emits immediately.
+        assert!(should_emit_progress(None, start, Some(0.1), min_interval));
+        assert!(should_emit_progress(None, start, None, min_interval));
+
+        // Rapid progress inside the interval is throttled.
+        assert!(!should_emit_progress(
+            Some(start),
+            start + Duration::from_millis(60),
+            Some(0.2),
+            min_interval
+        ));
+        assert!(!should_emit_progress(
+            Some(start),
+            start + Duration::from_millis(119),
+            None,
+            min_interval
+        ));
+
+        // Completion bypasses throttling immediately.
+        assert!(should_emit_progress(
+            Some(start),
+            start + Duration::from_millis(10),
+            Some(1.0),
+            min_interval
+        ));
+        assert!(should_emit_progress(
+            Some(start),
+            start + Duration::from_millis(10),
+            Some(1.5),
+            min_interval
+        ));
+
+        // Once the interval has elapsed, ordinary progress emits again.
+        assert!(should_emit_progress(
+            Some(start),
+            start + Duration::from_millis(120),
+            Some(0.3),
+            min_interval
+        ));
+        assert!(should_emit_progress(
+            Some(start),
+            start + Duration::from_millis(500),
+            None,
+            min_interval
+        ));
     }
 
     #[test]

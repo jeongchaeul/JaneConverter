@@ -706,6 +706,7 @@ fn settings_from_map(values: &std::collections::HashMap<String, String>) -> Conv
             .cloned()
             .or_else(|| Some("original".into())),
         advanced_mode: parse_bool(values, "advanced_mode", false),
+        enable_performance_monitor: parse_bool(values, "enable_performance_monitor", false),
     }
 }
 
@@ -844,6 +845,14 @@ fn serialize_settings_body(settings: &ConverterSettings) -> String {
         (
             "advanced_mode",
             if settings.advanced_mode {
+                "true"
+            } else {
+                "false"
+            },
+        ),
+        (
+            "enable_performance_monitor",
+            if settings.enable_performance_monitor {
                 "true"
             } else {
                 "false"

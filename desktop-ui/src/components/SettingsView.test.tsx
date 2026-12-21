@@ -12,7 +12,7 @@ const relaunch = vi.hoisted(() => ({ run: vi.fn() }));
 const chooseFolder = vi.hoisted(() => ({ run: vi.fn() }));
 const setDataRoot = vi.hoisted(() => ({ run: vi.fn() }));
 const matugenExtract = vi.hoisted(() => ({ run: vi.fn() }));
-const sourceRuntime = { mode: "tauri", pythonReady: true, ffmpegReady: true, ffmpegPath: "/usr/bin/ffmpeg", pythonPath: ".venv/bin/python3", dataRoot: ".", projectRoot: ".", gpuAvailable: false, gpuLabel: "CPU mode", packaged: false } as const;
+const sourceRuntime = { mode: "tauri", pythonReady: true, ffmpegReady: true, ffmpegPath: "/usr/bin/ffmpeg", pythonPath: ".venv/bin/python3", dataRoot: ".", projectRoot: ".", gpuAvailable: false, gpuLabel: "CPU mode", packaged: false, performanceMonitorActive: false } as const;
 vi.mock("../bridge", () => ({
   bridge: {
     checkUpdates: updateCheck.run,
@@ -169,7 +169,7 @@ describe("Settings updates", () => {
     const root = createRoot(container);
 
     await act(async () => {
-      root.render(<SettingsView runtime={{ mode: "tauri", pythonReady: true, ffmpegReady: true, ffmpegPath: "resources/runtime/bin/ffmpeg", pythonPath: "resources/runtime/engine/JaneConverterEngine", dataRoot: "/home/user/.local/share/JaneConverter", projectRoot: "resources/runtime", gpuAvailable: false, gpuLabel: "CPU mode", packaged: true }} onStatus={vi.fn()} initialTab="hardware" />);
+      root.render(<SettingsView runtime={{ mode: "tauri", pythonReady: true, ffmpegReady: true, ffmpegPath: "resources/runtime/bin/ffmpeg", pythonPath: "resources/runtime/engine/JaneConverterEngine", dataRoot: "/home/user/.local/share/JaneConverter", projectRoot: "resources/runtime", gpuAvailable: false, gpuLabel: "CPU mode", packaged: true, performanceMonitorActive: false }} onStatus={vi.fn()} initialTab="hardware" />);
     });
 
     expect(container.textContent).toContain("Running from a production package");
@@ -302,6 +302,101 @@ describe("Settings updates", () => {
 
     expect(onSettings).toHaveBeenCalledWith({ ...initialSettings, useGpu: true });
     expect(onStatus).toHaveBeenCalledWith(expect.stringContaining("Adaptive GPU Acceleration enabled"));
+
+    await act(async () => { root.unmount(); });
+    container.remove();
+  });
+
+  it("defaults Live Performance Monitor off and shows the restart notice after toggling", async () => {
+    const onSettings = vi.fn();
+    const onStatus = vi.fn();
+    const initialSettings = {
+      category: "Audio" as const,
+      format: "MP3",
+      bitrate: "320k",
+      sampleRate: 48000,
+      resolution: "original",
+      outputDir: "./converted",
+      fetchedDir: "./fetched",
+      retries: 2,
+      useGpu: false,
+      saveCover: false,
+      saveMetadata: true,
+      normalize: false,
+      enablePerformanceMonitor: false,
+    };
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(
+        <SettingsView
+          runtime={{ ...sourceRuntime, performanceMonitorActive: false }}
+          settings={initialSettings}
+          onSettings={onSettings}
+          onStatus={onStatus}
+          initialTab="hardware"
+        />,
+      );
+    });
+
+    expect(container.textContent).toContain("Live Performance Monitor");
+    expect(container.textContent).toContain("Disabled by default to reduce memory and background overhead.");
+    expect(container.textContent).not.toContain("Restart required");
+
+    const toggle = container.querySelector<HTMLButtonElement>('button[aria-label="Enable Performance Monitor"]');
+    expect(toggle).toBeDefined();
+    expect(toggle?.getAttribute("aria-checked")).toBe("false");
+
+    await act(async () => {
+      toggle?.click();
+      await Promise.resolve();
+    });
+
+    expect(onSettings).toHaveBeenCalledWith({ ...initialSettings, enablePerformanceMonitor: true });
+    expect(onStatus).toHaveBeenCalledWith(expect.stringContaining("Restart JaneConverter"));
+
+    await act(async () => {
+      root.render(
+        <SettingsView
+          runtime={{ ...sourceRuntime, performanceMonitorActive: false }}
+          settings={{ ...initialSettings, enablePerformanceMonitor: true }}
+          onSettings={onSettings}
+          onStatus={onStatus}
+          initialTab="hardware"
+        />,
+      );
+    });
+
+    const updatedToggle = container.querySelector<HTMLButtonElement>('button[aria-label="Enable Performance Monitor"]');
+    expect(updatedToggle?.getAttribute("aria-checked")).toBe("true");
+    expect(container.textContent).toContain("Restart required");
+    expect(container.textContent).toContain("Restart JaneConverter to start the Live Performance Monitor.");
+
+    const restartButtons = Array.from(container.querySelectorAll("button")).filter(
+      (button) => button.textContent?.includes("Relaunch now"),
+    );
+    expect(restartButtons.length).toBe(2);
+    await act(async () => {
+      restartButtons[0]?.click();
+      await Promise.resolve();
+    });
+    expect(relaunch.run).toHaveBeenCalled();
+
+    await act(async () => {
+      root.render(
+        <SettingsView
+          runtime={{ ...sourceRuntime, performanceMonitorActive: true }}
+          settings={{ ...initialSettings, enablePerformanceMonitor: false }}
+          onSettings={onSettings}
+          onStatus={onStatus}
+          initialTab="hardware"
+        />,
+      );
+    });
+    expect(container.textContent).toContain("Restart required");
+    expect(container.textContent).toContain("Restart JaneConverter to stop the Live Performance Monitor completely.");
 
     await act(async () => { root.unmount(); });
     container.remove();
@@ -836,6 +931,44 @@ describe("Settings updates", () => {
     expect(matugenExtract.run.mock.calls[0][2]).toBe("dark");
 
     window.localStorage.removeItem("janeconverter.matugenAutoSync");
+    await act(async () => { root.unmount(); });
+    container.remove();
+  });
+
+  it("toggles Reduced Blur (Low-Power UI) from Appearance settings", async () => {
+    const onReducedBlurChange = vi.fn();
+    const onStatus = vi.fn();
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(
+        <SettingsView
+          runtime={sourceRuntime}
+          onReducedBlurChange={onReducedBlurChange}
+          onStatus={onStatus}
+          initialTab="theme"
+        />,
+      );
+      await Promise.resolve();
+    });
+
+    expect(container.textContent).toContain("Reduced Blur (Low-Power UI)");
+    const toggle = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Reduced blur low-power mode"]',
+    );
+    expect(toggle).toBeDefined();
+    expect(toggle?.getAttribute("aria-checked")).toBe("false");
+
+    await act(async () => {
+      toggle?.click();
+      await Promise.resolve();
+    });
+
+    expect(onReducedBlurChange).toHaveBeenCalledWith(true);
+    expect(onStatus).toHaveBeenCalledWith(expect.stringContaining("Reduced Blur enabled"));
+
     await act(async () => { root.unmount(); });
     container.remove();
   });

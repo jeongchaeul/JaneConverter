@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { AlertCircle, CheckCircle2, Clock, FolderOpen, GripVertical, HardDrive, Play, RotateCcw, X } from "lucide-react";
 import { bridge, type AccessStatus, type ConversionHistoryItem, type ConverterEvent, type ConverterSettings, type FetchedMedia, type RuntimeInfo, type UpdateCheckResult } from "./bridge";
 import { Sidebar, type ViewKey } from "./components/Sidebar";
@@ -13,7 +13,7 @@ import { UpdatePromptHeader, hasAnyUpdateAvailable } from "./components/UpdatePr
 import { UpdateChangesModal } from "./components/UpdateChangesModal";
 import { detectCategoryFromPath, findPresetName, formatBytes, formatElapsedMs } from "./options";
 import { appendOrCollapseProgressEvent, extractYouTubeUrlFromThumbnail } from "./components/inprogress/parser";
-import { clearAppearanceStorage, hexToRgba, isColorLight, loadAppearanceFromStorage, saveAppearanceToStorage } from "./utils/appearanceStorage";
+import { clearAppearanceStorage, dataUrlToObjectUrl, hexToRgba, isColorLight, loadAppearanceFromStorage, renderBlurredWallpaperUrl, saveAppearanceToStorage } from "./utils/appearanceStorage";
 import { baseName, cleanPath, pathKey } from "./utils/paths";
 
 const defaultSettings: ConverterSettings = {
@@ -39,12 +39,14 @@ const defaultSettings: ConverterSettings = {
   playlistMode: "linear",
   concurrency: 1,
   audioBitrate: "original",
+  enablePerformanceMonitor: false,
 };
 
 const HISTORY_STORAGE_KEY = "janeconverter.conversionHistory";
 const LEGACY_HISTORY_STORAGE_KEY = "janecoverter.conversionHistory";
 const TIMINGS_STORAGE_KEY = "janeconverter.conversionTimings";
 const LEGACY_TIMINGS_STORAGE_KEY = "janecoverter.conversionTimings";
+const MAX_LOG_EVENTS = 2000;
 
 function extensionFromPath(rawPath: string): string {
   const name = baseName(rawPath);
@@ -145,6 +147,8 @@ interface SuccessPromptState {
 
 export default function App() {
   const [activeView, setActiveView] = useState<ViewKey>("converter");
+  const activeViewRef = useRef<ViewKey>("converter");
+  activeViewRef.current = activeView;
   const [runtime, setRuntime] = useState<RuntimeInfo | null>(null);
   const [settings, setSettings] = useState<ConverterSettings>(defaultSettings);
   const settingsRef = useRef<ConverterSettings>(defaultSettings);
@@ -153,6 +157,7 @@ export default function App() {
   const pendingSettingsPatchRef = useRef<Partial<ConverterSettings> | null>(null);
   const [events, setEvents] = useState<ConverterEvent[]>([]);
   const [rawEvents, setRawEvents] = useState<ConverterEvent[]>([]);
+  const rawEventsRef = useRef<ConverterEvent[]>([]);
   const [access, setAccess] = useState<AccessStatus>({ active: false, link: "", browser: "", source: null, bridgeConnected: false });
   const [selectedCapture, setSelectedCapture] = useState<FetchedMedia | null>(null);
   const [jobId, setJobId] = useState("");
@@ -229,6 +234,7 @@ export default function App() {
   const [wallpaperBlur, setWallpaperBlur] = useState<number>(() => readStoredInt("wallpaperBlur", 20));
   const [wallpaperMaskColor, setWallpaperMaskColor] = useState<string>(() => readStoredAppearance("wallpaperMaskColor") ?? "#000000");
   const [wallpaperMaskOpacity, setWallpaperMaskOpacity] = useState<number>(() => readStoredInt("wallpaperMaskOpacity", 50));
+  const [reducedBlur, setReducedBlur] = useState<boolean>(() => readStoredAppearance("reducedBlur") === "true");
   const [sidebarColor, setSidebarColor] = useState<string>(() => readStoredAppearance("sidebarColor") || "#05040d");
   const [sidebarOpacity, setSidebarOpacity] = useState<number>(() =>
     readStoredInt("sidebarOpacity", 45),
@@ -237,6 +243,23 @@ export default function App() {
   const [transparentOpacity, setTransparentOpacity] = useState<number>(() => readStoredInt("transparentOpacity", 60));
 
   const appearanceHydratedRef = useRef(false);
+  const [wallpaperSource, setWallpaperSource] = useState<{ source: string; url: string } | null>(null);
+  const [wallpaperBaked, setWallpaperBaked] = useState<{ source: string; blurPct: number; url: string } | null>(null);
+
+  const appendRawEvents = useCallback((incoming: ConverterEvent[]) => {
+    if (!incoming.length) return;
+    const next = [...rawEventsRef.current, ...incoming].slice(-MAX_LOG_EVENTS);
+    rawEventsRef.current = next;
+    if (activeViewRef.current === "console") {
+      setRawEvents(next);
+    }
+  }, []);
+
+  useLayoutEffect(() => {
+    if (activeView === "console") {
+      setRawEvents([...rawEventsRef.current]);
+    }
+  }, [activeView]);
 
   useEffect(() => {
     let mounted = true;
@@ -254,6 +277,7 @@ export default function App() {
       if (saved.accentColor) setAccentColor(saved.accentColor);
       if (saved.bgColor) setBgColor(saved.bgColor);
       if (saved.theme) setTheme(saved.theme);
+      if (saved.reducedBlur !== undefined) setReducedBlur(Boolean(saved.reducedBlur));
     }).finally(() => {
       appearanceHydratedRef.current = true;
     });
@@ -261,6 +285,49 @@ export default function App() {
       mounted = false;
     };
   }, []);
+
+  useLayoutEffect(() => {
+    if (bgMode !== "wallpaper" || !wallpaper) {
+      setWallpaperSource(null);
+      return;
+    }
+    const objectUrl = dataUrlToObjectUrl(wallpaper);
+    setWallpaperSource({ source: wallpaper, url: objectUrl ?? wallpaper });
+    return () => {
+      if (objectUrl) {
+        try { URL.revokeObjectURL(objectUrl); } catch {}
+      }
+    };
+  }, [bgMode, wallpaper]);
+
+  useLayoutEffect(() => {
+    if (bgMode !== "wallpaper" || !wallpaper || reducedBlur || wallpaperBlur <= 0) {
+      setWallpaperBaked(null);
+      return;
+    }
+    let cancelled = false;
+    let createdObjectUrl: string | null = null;
+    const timer = window.setTimeout(() => {
+      void renderBlurredWallpaperUrl(wallpaper, wallpaperBlur).then((result) => {
+        if (!result) return;
+        if (cancelled) {
+          if (result.isObjectUrl) {
+            try { URL.revokeObjectURL(result.url); } catch {}
+          }
+          return;
+        }
+        if (result.isObjectUrl) createdObjectUrl = result.url;
+        setWallpaperBaked({ source: wallpaper, blurPct: wallpaperBlur, url: result.url });
+      }).catch(() => {});
+    }, 120);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+      if (createdObjectUrl) {
+        try { URL.revokeObjectURL(createdObjectUrl); } catch {}
+      }
+    };
+  }, [bgMode, wallpaper, wallpaperBlur, reducedBlur]);
 
   const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
   const [isCheckingUpdates, setIsCheckingUpdates] = useState(false);
@@ -328,6 +395,7 @@ export default function App() {
     const root = document.documentElement;
     root.setAttribute("data-theme", effectiveTheme);
     root.setAttribute("data-transparent", bgMode === "transparent" ? "true" : "false");
+    root.setAttribute("data-reduced-blur", reducedBlur ? "true" : "false");
     const clean = accentColor.replace("#", "");
     const full = clean.length === 3 ? clean.split("").map((c) => c + c).join("") : clean;
     const num = parseInt(full, 16);
@@ -358,8 +426,23 @@ export default function App() {
       sidebarOpacity,
       transparentColor,
       transparentOpacity,
+      reducedBlur,
     });
-  }, [theme, accentColor, bgColor, bgMode, wallpaper, wallpaperBlur, wallpaperMaskColor, wallpaperMaskOpacity, sidebarColor, sidebarOpacity, transparentColor, transparentOpacity, effectiveTheme]);
+  }, [theme, accentColor, bgColor, bgMode, wallpaper, wallpaperBlur, wallpaperMaskColor, wallpaperMaskOpacity, sidebarColor, sidebarOpacity, transparentColor, transparentOpacity, reducedBlur, effectiveTheme]);
+
+  const activeWallpaperBaked =
+    bgMode === "wallpaper" &&
+    Boolean(wallpaper) &&
+    !reducedBlur &&
+    wallpaperBlur > 0 &&
+    wallpaperBaked?.source === wallpaper &&
+    wallpaperBaked.blurPct === wallpaperBlur
+      ? wallpaperBaked
+      : null;
+  const activeWallpaperSourceUrl =
+    bgMode === "wallpaper" && wallpaper && wallpaperSource?.source === wallpaper ? wallpaperSource.url : wallpaper;
+  const wallpaperDisplayUrl = activeWallpaperBaked ? activeWallpaperBaked.url : activeWallpaperSourceUrl;
+  const wallpaperCssBlurPct = activeWallpaperBaked || reducedBlur || wallpaperBlur <= 0 ? 0 : wallpaperBlur;
 
   const [historyError, setHistoryError] = useState("");
   const pendingHistoryWrites = useRef<Array<() => Promise<void>>>([]);
@@ -465,6 +548,7 @@ export default function App() {
     setSidebarOpacity(45);
     setTransparentColor("#02000a");
     setTransparentOpacity(60);
+    setReducedBlur(false);
     void clearAppearanceStorage();
     statusMessage("Appearance settings reset to default.");
   }
@@ -483,6 +567,7 @@ export default function App() {
       sidebarOpacity,
       transparentColor,
       transparentOpacity,
+      reducedBlur,
     });
     statusMessage("Appearance settings saved.");
   }
@@ -516,8 +601,8 @@ export default function App() {
     let cleanup: (() => void) | undefined;
     void bridge.subscribe((event) => {
       if (!mounted) return;
-      setEvents((current) => appendOrCollapseProgressEvent(current, event, 10000));
-      setRawEvents((current) => [...current.slice(-9999), event]);
+      setEvents((current) => appendOrCollapseProgressEvent(current, event, MAX_LOG_EVENTS));
+      appendRawEvents([event]);
       if (event.kind === "started" && !activeJobRef.current) {
         activeJobRef.current = event.jobId;
         setJobId(event.jobId);
@@ -660,7 +745,7 @@ export default function App() {
       }
     });
     return () => { mounted = false; cleanup?.(); };
-  }, []);
+  }, [appendRawEvents]);
 
   useEffect(() => {
     if (!access.active) return;
@@ -674,8 +759,13 @@ export default function App() {
         const unseen = diagnostics.filter((entry) => !accessDiagnosticIds.current.has(entry.id));
         if (!unseen.length) return;
         for (const entry of unseen) accessDiagnosticIds.current.add(entry.id);
-        setEvents((current) => [...current.slice(-9999), ...unseen.map((entry) => ({ jobId: "browser-session", kind: "status" as const, message: entry.message }))]);
-        setRawEvents((current) => [...current.slice(-9999), ...unseen.map((entry) => ({ jobId: "browser-session", kind: "status" as const, message: entry.message }))]);
+        const unseenEvents: ConverterEvent[] = unseen.map((entry) => ({
+          jobId: "browser-session",
+          kind: "status" as const,
+          message: entry.message,
+        }));
+        setEvents((current) => [...current, ...unseenEvents].slice(-MAX_LOG_EVENTS));
+        appendRawEvents(unseenEvents);
       } catch (error) {
         statusMessage(error instanceof Error ? error.message : String(error));
       } finally {
@@ -685,7 +775,7 @@ export default function App() {
     void refreshAccess();
     const timer = window.setInterval(() => { void refreshAccess(); }, 1500);
     return () => window.clearInterval(timer);
-  }, [access.active]);
+  }, [access.active, appendRawEvents]);
 
   useEffect(() => {
     let mounted = true;
@@ -701,8 +791,9 @@ export default function App() {
         const message = result.message;
         if (!/update available|check unavailable/i.test(message)) return;
         setStatus(message);
-        setEvents((current) => [...current.slice(-9999), { jobId: "ui", kind: "status", message }]);
-        setRawEvents((current) => [...current.slice(-9999), { jobId: "ui", kind: "status", message }]);
+        const updateEvent: ConverterEvent = { jobId: "ui", kind: "status", message };
+        setEvents((current) => [...current.slice(-(MAX_LOG_EVENTS - 1)), updateEvent]);
+        appendRawEvents([updateEvent]);
       }).catch(() => {
         // Startup checks stay quiet when the machine is offline. The Settings
         // view remains available for an explicit retry and full status text.
@@ -711,13 +802,14 @@ export default function App() {
       });
     }, 1200);
     return () => { mounted = false; window.clearTimeout(timer); };
-  }, []);
+  }, [appendRawEvents]);
 
   const statusMessage = useCallback((message: string) => {
     setStatus(message);
-    setEvents((current) => [...current.slice(-9999), { jobId: "ui", kind: "status", message }]);
-    setRawEvents((current) => [...current.slice(-9999), { jobId: "ui", kind: "status", message }]);
-  }, []);
+    const statusEvent: ConverterEvent = { jobId: "ui", kind: "status", message };
+    setEvents((current) => [...current.slice(-(MAX_LOG_EVENTS - 1)), statusEvent]);
+    appendRawEvents([statusEvent]);
+  }, [appendRawEvents]);
 
   const errorMessage = useCallback((message: string, action?: "converter" | "settings") => {
     statusMessage(message);
@@ -986,7 +1078,7 @@ export default function App() {
     : activeView === "library"
     ? <LibraryView settings={settings} onSettings={updateSettings} onStatus={statusMessage} history={history} conversionTimings={conversionTimings} onClearHistory={handleClearHistory} onRemoveHistoryItem={handleRemoveHistoryItem} />
     : activeView === "hardware"
-      ? <HardwarePipelineView runtime={runtime} settings={settings} active={Boolean(jobId) || captureBusy || isStartingConversion} progress={progress} progressMessage={status} />
+      ? <HardwarePipelineView runtime={runtime} settings={settings} active={Boolean(jobId) || captureBusy || isStartingConversion} progress={progress} progressMessage={status} onOpenSettings={() => setActiveView("settings")} />
     : activeView === "console"
       ? (
         <ConsoleView
@@ -1030,6 +1122,7 @@ export default function App() {
             }
           }}
           onClearRaw={() => {
+            rawEventsRef.current = [];
             setRawEvents([]);
           }}
           onStatus={statusMessage}
@@ -1049,8 +1142,8 @@ export default function App() {
               }
               return next;
             });
-            setEvents((prev) => [...prev, ...syntheticEvents]);
-            setRawEvents((prev) => [...prev, ...syntheticEvents]);
+            setEvents((prev) => [...prev, ...syntheticEvents].slice(-MAX_LOG_EVENTS));
+            appendRawEvents(syntheticEvents);
           }}
           onRetryItem={async (item) => {
             const mediaUrl = item.url || extractYouTubeUrlFromThumbnail(item.thumbnail) || (item.total === 1 ? lastJobContextRef.current?.source : undefined);
@@ -1062,8 +1155,8 @@ export default function App() {
                   const syntheticEvents: ConverterEvent[] = [
                     { jobId: jobId || item.id, kind: "log", message: `[*] Requeuing track #${item.index} as next conversion: ${item.title}` },
                   ];
-                  setEvents((prev) => [...prev, ...syntheticEvents]);
-                  setRawEvents((prev) => [...prev, ...syntheticEvents]);
+                  setEvents((prev) => [...prev, ...syntheticEvents].slice(-MAX_LOG_EVENTS));
+                  appendRawEvents(syntheticEvents);
                   return;
                 }
               } catch (err) {
@@ -1100,6 +1193,8 @@ export default function App() {
             sidebarOpacity={sidebarOpacity}
             transparentColor={transparentColor}
             transparentOpacity={transparentOpacity}
+            reducedBlur={reducedBlur}
+            onReducedBlurChange={setReducedBlur}
             onAccentColorChange={handleAccentChange}
             onBgColorChange={handleBgChange}
             onBgModeChange={setBgMode}
@@ -1146,9 +1241,9 @@ export default function App() {
           <div
             className="absolute inset-0 bg-cover bg-center transition-[filter,transform] duration-200"
             style={{
-              backgroundImage: `url("${wallpaper.replace(/"/g, '\\"')}")`,
-              filter: `blur(${Math.round((wallpaperBlur / 100) * 40)}px)`,
-              transform: wallpaperBlur > 0 ? "scale(1.08)" : "scale(1)",
+              backgroundImage: `url("${wallpaperDisplayUrl.replace(/"/g, '\\"')}")`,
+              filter: wallpaperCssBlurPct > 0 ? `blur(${Math.round((wallpaperCssBlurPct / 100) * 40)}px)` : "none",
+              transform: wallpaperCssBlurPct > 0 ? "scale(1.08)" : "scale(1)",
             }}
           />
           {/* Color Mask Overlay with custom color and adjustable opacity slider */}

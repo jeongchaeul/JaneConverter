@@ -1,4 +1,5 @@
 import {
+  Activity,
   ChevronDown,
   Cpu,
   FolderOpen,
@@ -18,6 +19,7 @@ export function SettingsHardwareTab({
   changingDataRoot,
   relaunching,
   toggleAdaptiveGpu,
+  togglePerformanceMonitor,
   chooseDataRoot,
   changeDataRoot,
   relaunch,
@@ -30,11 +32,15 @@ export function SettingsHardwareTab({
   changingDataRoot: boolean;
   relaunching: boolean;
   toggleAdaptiveGpu: () => void;
+  togglePerformanceMonitor: () => void;
   chooseDataRoot: () => Promise<void>;
   changeDataRoot: () => Promise<void>;
   relaunch: () => Promise<void>;
 }) {
   const gpuEnabled = settings?.useGpu !== false;
+  const perfMonitorEnabled = Boolean(settings?.enablePerformanceMonitor);
+  const perfMonitorActive = Boolean(runtime?.performanceMonitorActive);
+  const restartRequired = runtime?.mode === "tauri" && perfMonitorEnabled !== perfMonitorActive;
 
   return (
     <div className="space-y-4">
@@ -116,6 +122,72 @@ export function SettingsHardwareTab({
             </div>
           </div>
         </details>
+      </section>
+
+      {/* Live Performance Monitor (Opt-in) */}
+      <section className="panel space-y-4 p-5" aria-labelledby="performance-monitor-heading">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div className="min-w-0 flex-1">
+            <div className="flex flex-wrap items-center gap-2 text-sm font-medium text-zinc-200">
+              <Activity size={16} style={{ color: "var(--accent-color, #c52b68)" }} />
+              <span id="performance-monitor-heading">Live Performance Monitor</span>
+              <span
+                className={
+                  "rounded-md border px-2 py-0.5 font-mono text-[10px] uppercase " +
+                  (perfMonitorEnabled
+                    ? "border-emerald-400/30 bg-emerald-400/10 text-emerald-300"
+                    : "border-white/[0.10] bg-white/[0.03] text-zinc-400")
+                }
+              >
+                {perfMonitorEnabled ? "Enabled" : "Disabled"}
+              </span>
+              {restartRequired && (
+                <span className="rounded-md border border-amber-400/30 bg-amber-400/10 px-2 py-0.5 font-mono text-[10px] uppercase text-amber-300">
+                  Restart required
+                </span>
+              )}
+            </div>
+            <p className="mt-1.5 text-xs leading-relaxed text-zinc-400">
+              {"Optional live CPU, RAM, GPU, and VRAM telemetry in the Hardware & Pipeline tab (holds the OS process table in memory and polls nvidia-smi every 2.8 seconds while open). Disabled by default to reduce memory and background overhead. Restart JaneConverter to apply changes."}
+            </p>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={perfMonitorEnabled}
+            aria-label="Enable Performance Monitor"
+            disabled={!settings || !onSettings}
+            onClick={togglePerformanceMonitor}
+            className={
+              "flex items-center gap-2 rounded-xl border px-4 py-2.5 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 " +
+              (perfMonitorEnabled
+                ? "border-sky-400/40 bg-sky-500/15 text-sky-200 hover:bg-sky-500/25"
+                : "subtle-button text-zinc-200")
+            }
+          >
+            <Activity className={"size-3.5 " + (perfMonitorEnabled ? "text-sky-300" : "text-zinc-400")} />
+            {perfMonitorEnabled ? "Performance Monitor On" : "Enable Performance Monitor"}
+          </button>
+        </div>
+
+        {restartRequired && (
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-400/25 bg-amber-400/[0.06] px-3 py-2.5 text-[11px] text-amber-200">
+            <span>
+              {perfMonitorEnabled
+                ? "Restart JaneConverter to start the Live Performance Monitor."
+                : "Restart JaneConverter to stop the Live Performance Monitor completely."}
+            </span>
+            <button
+              type="button"
+              disabled={relaunching}
+              onClick={() => void relaunch()}
+              className="subtle-button flex items-center gap-1.5 px-3 py-1.5 text-[11px] text-amber-100 disabled:cursor-wait disabled:opacity-60"
+            >
+              <RotateCw className={"size-3.5 " + (relaunching ? "animate-spin" : "")} />
+              Relaunch now
+            </button>
+          </div>
+        )}
       </section>
 
       {/* Batch & Playlist Strategy */}

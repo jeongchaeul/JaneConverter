@@ -45,6 +45,10 @@ pub struct ConverterSettings {
     /// disclosure so the default view is one URL field and a convert button.
     #[serde(default)]
     pub advanced_mode: bool,
+    /// When true, enables live hardware telemetry sampling (sysinfo + nvidia-smi).
+    /// Changes take effect after restarting the app.
+    #[serde(default)]
+    pub enable_performance_monitor: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -147,6 +151,7 @@ pub struct RuntimeInfo {
     pub gpu_available: bool,
     pub gpu_label: String,
     pub packaged: bool,
+    pub performance_monitor_active: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

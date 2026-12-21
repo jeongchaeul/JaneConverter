@@ -290,6 +290,7 @@ pub async fn runtime_info() -> Result<RuntimeInfo, String> {
             gpu_available,
             gpu_label,
             packaged,
+            performance_monitor_active: crate::telemetry::is_enabled_at_startup(),
         }
     })
     .await

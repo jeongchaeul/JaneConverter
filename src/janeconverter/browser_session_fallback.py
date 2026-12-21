@@ -12,9 +12,6 @@ from .auth import (
     yt_dlp_cookie_option,
 )
 from .paths import get_ytdlp_cache_dir
-from .cookie_unlocker import patch_yt_dlp_cookie_database_reader
-from .instagram_patch import patch_instagram_story_extractor
-from .facebook_patch import patch_facebook_story_extractor
 from .extraction_recovery import extract_with_recovery
 
 
@@ -129,12 +126,20 @@ def is_auth_mandatory_url(source):
     return False
 
 
-def extract_with_browser_fallback(ydl, options, query, download, browser=None,
-                                  abort_event=None, report=None, deadline=None,
-                                  allow_cookies=True):
+def _apply_yt_dlp_runtime_patches() -> None:
+    from .cookie_unlocker import patch_yt_dlp_cookie_database_reader
+    from .instagram_patch import patch_instagram_story_extractor
+    from .facebook_patch import patch_facebook_story_extractor
+
     patch_yt_dlp_cookie_database_reader()
     patch_instagram_story_extractor()
     patch_facebook_story_extractor()
+
+
+def extract_with_browser_fallback(ydl, options, query, download, browser=None,
+                                  abort_event=None, report=None, deadline=None,
+                                  allow_cookies=True):
+    _apply_yt_dlp_runtime_patches()
 
     domains = session_domains(query)
     raw_browser = str(browser or "").strip().lower()

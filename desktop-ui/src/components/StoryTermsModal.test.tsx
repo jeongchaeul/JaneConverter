@@ -25,6 +25,7 @@ const dummySettings: ConverterSettings = {
   browserSession: "vivaldi",
   openInBrowser: false,
   allowStoryExtraction: false,
+  enablePerformanceMonitor: false,
 };
 
 const dummyRuntime: RuntimeInfo = {
@@ -38,6 +39,7 @@ const dummyRuntime: RuntimeInfo = {
   gpuAvailable: true,
   gpuLabel: "NVIDIA GeForce RTX 5060",
   packaged: false,
+  performanceMonitorActive: false,
 };
 
 const dummyAccess: AccessStatus = {

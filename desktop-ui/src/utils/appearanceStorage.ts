@@ -11,6 +11,7 @@ export interface AppearanceSettings {
   sidebarOpacity?: number;
   transparentColor?: string;
   transparentOpacity?: number;
+  reducedBlur?: boolean;
 }
 
 export function isColorLight(hex: string): boolean {
@@ -69,12 +70,15 @@ function getDB(): Promise<IDBDatabase | null> {
 }
 
 /**
- * Persists appearance settings both to IndexedDB (for large wallpaper data without quota limits)
- * and to localStorage (for fast synchronous retrieval on startup).
+ * Persists appearance settings to IndexedDB (for the wallpaper without quota limits)
+ * and localStorage (for fast synchronous retrieval of small configuration values).
+ * The wallpaper is kept only in IndexedDB when available so multi-megabyte base64
+ * strings are never duplicated in localStorage.
  * Returns true if both storage tiers succeeded, or false if storage quota/error occurred.
  */
 export async function saveAppearanceToStorage(settings: AppearanceSettings): Promise<boolean> {
   let localStorageSuccess = true;
+  const db = await getDB();
   if (typeof window !== "undefined") {
     // Save small configuration values safely with individual try/catches
     try { window.localStorage.setItem("janeconverter.theme", settings.theme); } catch { localStorageSuccess = false; }
@@ -88,26 +92,27 @@ export async function saveAppearanceToStorage(settings: AppearanceSettings): Pro
     try { window.localStorage.setItem("janeconverter.sidebarOpacity", String(settings.sidebarOpacity ?? 45)); } catch { localStorageSuccess = false; }
     try { window.localStorage.setItem("janeconverter.transparentColor", settings.transparentColor ?? "#02000a"); } catch { localStorageSuccess = false; }
     try { window.localStorage.setItem("janeconverter.transparentOpacity", String(settings.transparentOpacity ?? 60)); } catch { localStorageSuccess = false; }
+    try { window.localStorage.setItem("janeconverter.reducedBlur", String(Boolean(settings.reducedBlur))); } catch { localStorageSuccess = false; }
 
-    // Clean up legacy typo keys if present
+    // Clean up legacy typo key for bgMode if present
     try {
-      window.localStorage.removeItem("janecoverter.wallpaper");
       window.localStorage.removeItem("janecoverter.bgMode");
     } catch {}
 
-    // Only save wallpaper to localStorage if it fits; if it exceeds quota, IndexedDB will maintain it
-    try {
-      window.localStorage.setItem("janeconverter.wallpaper", settings.wallpaper);
-    } catch {
-      // Quota exceeded for large image in localStorage - IndexedDB is primary backing store
+    if (!db) {
+      // IndexedDB is unavailable (for example in tests), so localStorage remains the fallback store.
+      try {
+        window.localStorage.setItem("janeconverter.wallpaper", settings.wallpaper);
+      } catch {
+        // Quota exceeded for large image in localStorage.
+      }
     }
   }
 
-  const db = await getDB();
   if (!db) return localStorageSuccess;
 
   try {
-    return await new Promise<boolean>((resolve) => {
+    const saved = await new Promise<boolean>((resolve) => {
       try {
         const tx = db.transaction(STORE_NAME, "readwrite");
         const store = tx.objectStore(STORE_NAME);
@@ -120,6 +125,14 @@ export async function saveAppearanceToStorage(settings: AppearanceSettings): Pro
         resolve(false);
       }
     });
+    if (saved && typeof window !== "undefined") {
+      // IndexedDB now owns the wallpaper, so free any stale duplicate base64 copies.
+      try {
+        window.localStorage.removeItem("janeconverter.wallpaper");
+        window.localStorage.removeItem("janecoverter.wallpaper");
+      } catch {}
+    }
+    return saved;
   } finally {
     try { db.close(); } catch {}
   }
@@ -180,6 +193,8 @@ export async function loadAppearanceFromStorage(): Promise<Partial<AppearanceSet
       const transparentColor = getPref("transparentColor") || undefined;
       const rawTransparentOpacity = getPref("transparentOpacity");
       const transparentOpacity = rawTransparentOpacity !== null && rawTransparentOpacity !== undefined ? parseInt(rawTransparentOpacity, 10) : undefined;
+      const rawReducedBlur = getPref("reducedBlur");
+      const reducedBlur = rawReducedBlur !== null && rawReducedBlur !== undefined ? rawReducedBlur === "true" : undefined;
 
       return {
         theme,
@@ -194,6 +209,7 @@ export async function loadAppearanceFromStorage(): Promise<Partial<AppearanceSet
         sidebarOpacity: sidebarOpacity !== undefined && !isNaN(sidebarOpacity) ? sidebarOpacity : undefined,
         transparentColor,
         transparentOpacity: transparentOpacity !== undefined && !isNaN(transparentOpacity) ? transparentOpacity : undefined,
+        reducedBlur,
       };
     } catch {
       return null;
@@ -219,6 +235,7 @@ export async function clearAppearanceStorage(): Promise<void> {
         window.localStorage.setItem(`${prefix}.sidebarOpacity`, "45");
         window.localStorage.setItem(`${prefix}.transparentColor`, "#02000a");
         window.localStorage.setItem(`${prefix}.transparentOpacity`, "60");
+        window.localStorage.setItem(`${prefix}.reducedBlur`, "false");
       }
     } catch {}
   }
@@ -242,5 +259,103 @@ export async function clearAppearanceStorage(): Promise<void> {
     });
   } finally {
     try { db.close(); } catch {}
+  }
+}
+
+/**
+ * Decodes a base64 data URL into a Blob Object URL so the wallpaper is no longer held
+ * as a multi-megabyte string referenced by CSS layers. Returns null for non-base64 URLs
+ * or environments without URL.createObjectURL support (for example jsdom).
+ */
+export function dataUrlToObjectUrl(dataUrl: string): string | null {
+  if (!dataUrl || !dataUrl.startsWith("data:")) return null;
+  const commaIndex = dataUrl.indexOf(",");
+  if (commaIndex < 0) return null;
+  const header = dataUrl.slice(0, commaIndex);
+  if (!/;base64$/i.test(header)) return null;
+  if (
+    typeof URL === "undefined" ||
+    typeof URL.createObjectURL !== "function" ||
+    typeof Blob === "undefined" ||
+    typeof atob !== "function"
+  ) {
+    return null;
+  }
+  try {
+    const mime = header.slice(5).replace(/;base64$/i, "") || "application/octet-stream";
+    const decoded = atob(dataUrl.slice(commaIndex + 1));
+    const bytes = new Uint8Array(decoded.length);
+    for (let i = 0; i < decoded.length; i += 1) {
+      bytes[i] = decoded.charCodeAt(i);
+    }
+    return URL.createObjectURL(new Blob([bytes], { type: mime }));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Bakes wallpaper blur once into a downscaled offscreen canvas and returns an Object URL
+ * (or a data URL fallback when toBlob/ObjectURL are unavailable). Returns null when the
+ * blur is inactive or the environment cannot render canvas filters so the caller can
+ * fall back to the unblurred image with CSS blur.
+ */
+export async function renderBlurredWallpaperUrl(
+  sourceUrl: string,
+  blurPct: number,
+  maxDim: number = 1280,
+): Promise<{ url: string; isObjectUrl: boolean } | null> {
+  if (!sourceUrl || typeof document === "undefined" || typeof Image === "undefined") return null;
+  const clampedBlur = Math.min(100, Math.max(0, blurPct));
+  if (clampedBlur <= 0) return null;
+  try {
+    const image = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => resolve(img);
+      img.onerror = () => reject(new Error("Wallpaper image could not be loaded."));
+      img.src = sourceUrl;
+    });
+    const naturalWidth = image.naturalWidth || image.width;
+    const naturalHeight = image.naturalHeight || image.height;
+    if (!naturalWidth || !naturalHeight) return null;
+
+    const scale = Math.min(1, maxDim / Math.max(naturalWidth, naturalHeight));
+    const width = Math.max(1, Math.round(naturalWidth * scale));
+    const height = Math.max(1, Math.round(naturalHeight * scale));
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext("2d");
+    if (!ctx || typeof ctx.filter !== "string") return null;
+
+    const blurRadius = Math.max(1, Math.round((clampedBlur / 100) * 40 * (Math.max(width, height) / 1920)));
+    const margin = Math.ceil(blurRadius * 2);
+    // Overscan the source so blurred edges never reveal transparent or dark borders.
+    const drawScale = Math.max((width + margin * 2) / naturalWidth, (height + margin * 2) / naturalHeight);
+    const drawWidth = naturalWidth * drawScale;
+    const drawHeight = naturalHeight * drawScale;
+    ctx.filter = `blur(${blurRadius}px)`;
+    ctx.drawImage(image, (width - drawWidth) / 2, (height - drawHeight) / 2, drawWidth, drawHeight);
+    ctx.filter = "none";
+
+    const blob = await new Promise<Blob | null>((resolve) => {
+      try {
+        if (typeof canvas.toBlob === "function") {
+          canvas.toBlob((result) => resolve(result), "image/jpeg", 0.85);
+        } else {
+          resolve(null);
+        }
+      } catch {
+        resolve(null);
+      }
+    });
+    if (blob && typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
+      return { url: URL.createObjectURL(blob), isObjectUrl: true };
+    }
+    const fallbackDataUrl = canvas.toDataURL("image/jpeg", 0.85);
+    if (!fallbackDataUrl || !fallbackDataUrl.startsWith("data:image/")) return null;
+    return { url: fallbackDataUrl, isObjectUrl: false };
+  } catch {
+    return null;
   }
 }

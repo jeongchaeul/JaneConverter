@@ -15,6 +15,7 @@ export interface RuntimeInfo {
   gpuAvailable: boolean;
   gpuLabel: string;
   packaged: boolean;
+  performanceMonitorActive?: boolean;
 }
 
 export interface HardwareSnapshot {
@@ -63,6 +64,8 @@ export interface ConverterSettings {
   audioBitrate?: string;
   /** When false, batch, playlist and story controls collapse behind a disclosure. */
   advancedMode?: boolean;
+  /** Opt-in live hardware telemetry. Takes effect after restarting JaneConverter. */
+  enablePerformanceMonitor?: boolean;
 }
 
 export interface UpdateCheckResult {
@@ -415,6 +418,7 @@ const demoSettings: ConverterSettings = {
   allowStoryExtraction: false,
   archivalFallback: true,
   audioBitrate: "original",
+  enablePerformanceMonitor: false,
 };
 
 const demoBridge: JaneBridge = {
@@ -425,7 +429,7 @@ const demoBridge: JaneBridge = {
     return { history };
   },
   async runtimeInfo() {
-    return { mode: "browser", pythonReady: false, ffmpegReady: false, ffmpegPath: "", pythonPath: "", dataRoot: "Project-local", projectRoot: "Project-local", gpuAvailable: false, gpuLabel: "Preview mode", packaged: false };
+    return { mode: "browser", pythonReady: false, ffmpegReady: false, ffmpegPath: "", pythonPath: "", dataRoot: "Project-local", projectRoot: "Project-local", gpuAvailable: false, gpuLabel: "Preview mode", packaged: false, performanceMonitorActive: false };
   },
   async hardwareSnapshot() {
     return { cpuName: "Preview mode", logicalCores: 0, cpuSystemPct: 0, cpuAppPct: 0, ramSystemPct: 0, ramUsedGb: 0, ramTotalGb: 0, ramAppMb: 0, gpuSystemPct: 0, gpuVramUsedMb: 0, gpuVramTotalMb: 0, gpuAppVramMb: 0, gpuTempC: null, gpuName: "Unavailable in browser preview", telemetrySource: "Unavailable" };

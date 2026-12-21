@@ -12,16 +12,33 @@ import tempfile
 import threading
 import time
 import urllib.parse
-from typing import Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
-import requests
-from PIL import Image
+if TYPE_CHECKING:
+    import requests
 
 from .auth import detect_running_browsers, filter_cookie_jar_for_domains, get_ordered_browser_candidates
-from .cookie_unlocker import patch_yt_dlp_cookie_database_reader
 from .extractor import clean_windows_path, sanitize_filename
 from .image_format import convert_image_format
 from .paths import get_temp_dir
+
+
+def _get_requests() -> Any:
+    import requests
+    return requests
+
+
+def __getattr__(name: str) -> Any:
+    if name == "requests":
+        requests_module = _get_requests()
+        globals()["requests"] = requests_module
+        return requests_module
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _patch_cookie_reader() -> None:
+    from .cookie_unlocker import patch_yt_dlp_cookie_database_reader
+    patch_yt_dlp_cookie_database_reader()
 
 
 MAX_PHOTOS = 10000
@@ -119,6 +136,9 @@ def download_facebook_photo_manifest(
     max_workers: Optional[int] = None,
 ) -> dict[str, Any]:
     """Download every unique, guest-visible photo in a validated browser manifest."""
+    from PIL import Image
+
+    requests = _get_requests()
     if not isinstance(manifest, dict):
         raise ValueError("The Facebook photo list is missing or invalid.")
     raw_photos = manifest.get("photos")
@@ -388,6 +408,7 @@ def is_facebook_post_url(value: str) -> bool:
 
 def resolve_facebook_canonical_url(url: str, session: Optional[requests.Session] = None) -> str:
     """Resolve Facebook share links (/share/p/...) or profile URLs (/profile.php?id=...) to their canonical target."""
+    requests = _get_requests()
     if not url:
         return str(url)
     u_str = str(url).strip()
@@ -727,6 +748,7 @@ def _fetch_facebook_manifest_with_session(
     abort_event: Optional[Any] = None,
 ) -> Optional[dict[str, Any]]:
     """Internal helper to fetch and parse Facebook post/album HTML using a configured session."""
+    requests = _get_requests()
     original_report = report
 
     def report(pct: float, msg: str):
@@ -1416,6 +1438,7 @@ def fetch_facebook_manifest(
     abort_event: Optional[Any] = None,
 ) -> Optional[dict[str, Any]]:
     """Extract photo metadata from a Facebook post using guest requests or local browser session cookies."""
+    requests = _get_requests()
     url = resolve_facebook_share_url(url)
 
     def report(pct: float, msg: str):
@@ -1445,7 +1468,7 @@ def fetch_facebook_manifest(
         finally:
             _close_session(guest_session)
 
-    patch_yt_dlp_cookie_database_reader()
+    _patch_cookie_reader()
     import yt_dlp
 
     global _CACHED_FACEBOOK_SESSION

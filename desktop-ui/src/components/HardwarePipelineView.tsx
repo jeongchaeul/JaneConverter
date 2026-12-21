@@ -61,18 +61,31 @@ export function HardwarePipelineView({
   active,
   progress,
   progressMessage,
+  onOpenSettings,
 }: {
   runtime: RuntimeInfo | null;
   settings: ConverterSettings;
   active: boolean;
   progress: number;
   progressMessage: string;
+  onOpenSettings?: () => void;
 }) {
   const [snapshot, setSnapshot] = useState<HardwareSnapshot | null>(null);
   const [snapshotError, setSnapshotError] = useState("");
   const requestInFlight = useRef(false);
+  const monitorEnabled = runtime?.mode === "tauri"
+    ? Boolean(runtime.performanceMonitorActive)
+    : Boolean(settings.enablePerformanceMonitor && runtime?.performanceMonitorActive);
+  const pendingRestart = runtime?.mode === "tauri"
+    && Boolean(settings.enablePerformanceMonitor) !== Boolean(runtime.performanceMonitorActive);
 
   useEffect(() => {
+    if (!monitorEnabled) {
+      requestInFlight.current = false;
+      setSnapshot(null);
+      setSnapshotError("");
+      return;
+    }
     let mounted = true;
     const sample = async () => {
       if (requestInFlight.current) return;
@@ -102,7 +115,7 @@ export function HardwarePipelineView({
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
-  }, []);
+  }, [monitorEnabled]);
 
   const current = snapshot;
   const finished = !active && progress >= 1;
@@ -116,8 +129,14 @@ export function HardwarePipelineView({
     : runtime?.gpuAvailable ? "GPU available, disabled in current settings" : "CPU multi-core mode";
   const outputPath = settings.outputDir || "—";
   const fetchedPath = settings.fetchedDir || "—";
-  const processorLabel = current?.cpuName || (snapshotError ? "Processor unavailable" : "Detecting processor…");
-  const coresLabel = current ? `${current.logicalCores} logical cores` : snapshotError ? "Telemetry offline" : "—";
+  const processorLabel = current?.cpuName || (snapshotError ? "Processor unavailable" : monitorEnabled ? "Detecting processor…" : "Live telemetry off");
+  const coresLabel = current ? `${current.logicalCores} logical cores` : snapshotError ? "Telemetry offline" : monitorEnabled ? "Sampling" : "Not sampled";
+  const monitorStatus = !monitorEnabled
+    ? pendingRestart ? "Restart required" : "Monitor off"
+    : active ? "Conversion active" : current ? "Monitoring idle system" : "Connecting";
+  const monitorStatusColor = !monitorEnabled
+    ? pendingRestart ? "text-amber-300" : "text-zinc-500"
+    : active ? "text-amber-400" : "text-emerald-400";
 
   return (
     <section className="muted-scroll min-h-full overflow-y-auto">
@@ -170,36 +189,65 @@ export function HardwarePipelineView({
               <h2 id="hardware-monitor-title" className="section-title">Live hardware monitor</h2>
               <p className="hint">Refreshes while this tab is open and includes conversion workers.</p>
             </div>
-            <div className={`flex items-center gap-2 text-[10px] uppercase tracking-[.1em] ${active ? "text-amber-400" : "text-emerald-400"}`}>
+            <div className={`flex items-center gap-2 text-[10px] uppercase tracking-[.1em] ${monitorStatusColor}`}>
               <span className="size-1.5 rounded-full bg-current" />
-              {active ? "Conversion active" : current ? "Monitoring idle system" : "Connecting"}
+              {monitorStatus}
             </div>
           </div>
 
-          <div className="grid gap-5 sm:grid-cols-2">
-            <div className="space-y-4">
-              <Meter label="System CPU" value={current?.cpuSystemPct || 0} detail={current ? `${current.cpuSystemPct.toFixed(1)}%` : "—"} />
-              <Meter label="JaneConverter CPU" value={current?.cpuAppPct || 0} detail={current ? `${current.cpuAppPct.toFixed(1)}%` : "—"} color="pink" />
-              <Meter label="System RAM" value={current?.ramSystemPct || 0} detail={current ? `${current.ramUsedGb.toFixed(1)} / ${current.ramTotalGb.toFixed(1)} GB` : "—"} />
-            </div>
-            <div className="space-y-4">
-              <Meter label="GPU utilization" value={current?.gpuSystemPct || 0} detail={gpuTelemetry ? `${current.gpuSystemPct.toFixed(1)}%` : "Not reported"} color="green" />
-              <Meter label="VRAM" value={gpuTelemetry && current.gpuVramTotalMb ? current.gpuVramUsedMb / current.gpuVramTotalMb * 100 : 0} detail={gpuTelemetry ? `${current.gpuVramUsedMb} / ${current.gpuVramTotalMb} MB` : "Not reported"} />
-              <div className="flex items-center gap-2 text-[10px] text-zinc-500">
-                <Thermometer size={13} />
-                GPU temperature: {current?.gpuTempC == null ? "Unavailable" : `${current.gpuTempC}°C`} · source: {current?.telemetrySource || "pending"}
+          {!monitorEnabled ? (
+            <div className="space-y-3 rounded-xl border border-white/[0.07] bg-black/[0.12] p-4">
+              <p className="text-xs leading-relaxed text-zinc-400">
+                {pendingRestart
+                  ? "Live hardware monitoring is enabled in Settings and is waiting for an app restart. It stays off for this session to save RAM and CPU."
+                  : "Live hardware monitoring is turned off to save RAM and CPU. Enable it in Settings > Hardware and restart JaneConverter to see live telemetry here."}
+              </p>
+              <div className="flex flex-wrap items-center gap-2">
+                {onOpenSettings && (
+                  <button type="button" className="subtle-button px-3 py-1.5 text-xs" onClick={onOpenSettings}>
+                    Open Settings
+                  </button>
+                )}
+                {pendingRestart && (
+                  <button type="button" className="subtle-button px-3 py-1.5 text-xs" onClick={() => void bridge.relaunch()}>
+                    Relaunch now
+                  </button>
+                )}
               </div>
             </div>
-          </div>
-          {snapshotError && (
-            <p role="status" className="mt-4 text-[10px] text-amber-300">
-              Live telemetry unavailable: {snapshotError} See Settings &gt; System for the native log.
-            </p>
-          )}
-          {!snapshotError && current && !gpuTelemetry && (
-            <p className="mt-4 text-[10px] text-zinc-600">
-              GPU load and VRAM are only readable on NVIDIA drivers. Conversion acceleration is unaffected.
-            </p>
+          ) : (
+            <>
+              <div className="grid gap-5 sm:grid-cols-2">
+                <div className="space-y-4">
+                  <Meter label="System CPU" value={current?.cpuSystemPct || 0} detail={current ? `${current.cpuSystemPct.toFixed(1)}%` : "—"} />
+                  <Meter label="JaneConverter CPU" value={current?.cpuAppPct || 0} detail={current ? `${current.cpuAppPct.toFixed(1)}%` : "—"} color="pink" />
+                  <Meter label="System RAM" value={current?.ramSystemPct || 0} detail={current ? `${current.ramUsedGb.toFixed(1)} / ${current.ramTotalGb.toFixed(1)} GB` : "—"} />
+                </div>
+                <div className="space-y-4">
+                  <Meter label="GPU utilization" value={current?.gpuSystemPct || 0} detail={gpuTelemetry ? `${current.gpuSystemPct.toFixed(1)}%` : "Not reported"} color="green" />
+                  <Meter label="VRAM" value={gpuTelemetry && current.gpuVramTotalMb ? current.gpuVramUsedMb / current.gpuVramTotalMb * 100 : 0} detail={gpuTelemetry ? `${current.gpuVramUsedMb} / ${current.gpuVramTotalMb} MB` : "Not reported"} />
+                  <div className="flex items-center gap-2 text-[10px] text-zinc-500">
+                    <Thermometer size={13} />
+                    GPU temperature: {current?.gpuTempC == null ? "Unavailable" : `${current.gpuTempC}°C`} · source: {current?.telemetrySource || "pending"}
+                  </div>
+                </div>
+              </div>
+              {pendingRestart && (
+                <p className="mt-4 rounded-lg border border-amber-400/25 bg-amber-400/[0.06] px-3 py-2 text-[10px] text-amber-200">
+                  Live hardware monitoring was turned off in Settings. It will stop completely after restarting JaneConverter.
+                </p>
+              )}
+              {snapshotError && (
+                <p role="status" className="mt-4 text-[10px] text-amber-300">
+                  Live telemetry unavailable: {snapshotError} See Settings &gt; System for the native log.
+                </p>
+              )}
+              {!snapshotError && current && !gpuTelemetry && (
+                <p className="mt-4 text-[10px] text-zinc-600">
+                  GPU load and VRAM are only readable on NVIDIA drivers. Conversion acceleration is unaffected.
+                </p>
+              )}
+            </>
           )}
         </section>
       </div>
@@ -238,9 +286,9 @@ export function HardwarePipelineView({
       </section>
 
       <div className="mt-4 grid gap-3 sm:grid-cols-3">
-        <MetricCard icon={Cpu} label="JaneConverter memory" value={current ? `${current.ramAppMb.toFixed(0)} MB` : "—"} />
+        <MetricCard icon={Cpu} label="JaneConverter memory" value={current ? `${current.ramAppMb.toFixed(0)} MB` : monitorEnabled ? "Pending" : "Not sampled"} />
         <MetricCard icon={MemoryStick} label="App VRAM" value={gpuTelemetry ? `${current.gpuAppVramMb} MB` : "Not reported"} />
-        <MetricCard icon={Activity} label="Telemetry source" value={current?.telemetrySource || (snapshotError ? "Offline" : "Connecting")} />
+        <MetricCard icon={Activity} label="Telemetry source" value={current?.telemetrySource || (snapshotError ? "Offline" : monitorEnabled ? "Connecting" : "Disabled")} />
       </div>
     </section>
   );

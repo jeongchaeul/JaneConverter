@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import os
 import shutil
+from typing import TYPE_CHECKING
 
-from PIL import Image, ImageOps
+if TYPE_CHECKING:
+    from PIL import Image
 
 
 _FORMATS = {
@@ -36,6 +38,8 @@ def _has_alpha(image: Image.Image) -> bool:
 
 
 def _prepare_frame(image: Image.Image, target_format: str, extension: str) -> Image.Image:
+    from PIL import Image
+
     alpha = _has_alpha(image)
     if target_format == "JPEG":
         if image.mode == "CMYK":
@@ -93,6 +97,8 @@ def convert_image_format(
     Animated GIF, PNG, TIFF, and WebP inputs keep their frames when the target
     format can represent them.
     """
+    from PIL import Image, ImageOps
+
     normalized_format = str(target_format or "source").lower().strip().lstrip(".")
     if normalized_format in ("source", "original", ""):
         return image_path

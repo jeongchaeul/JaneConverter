@@ -32,9 +32,27 @@ import { baseName, isInside, joinPath, parentPath, pathKey } from "../utils/path
 
 const HISTORY_PAGE_SIZE = 20;
 const RECENT_PAGE_SIZE = 20;
+const MAX_PREVIEW_ENTRIES = 96;
 type LibrarySection = "explorer" | "recent" | "history";
 type MediaFilter = "all" | "audio" | "video" | "image" | "metadata";
 type PreviewSetter = (update: (current: Record<string, string>) => Record<string, string>) => void;
+
+export function setBoundedPreviewEntry(
+  map: Record<string, string>,
+  key: string,
+  value: string,
+  maxEntries = MAX_PREVIEW_ENTRIES,
+): Record<string, string> {
+  const entries = new Map<string, string>(Object.entries(map));
+  entries.delete(key);
+  entries.set(key, value);
+  while (entries.size > maxEntries) {
+    const oldest = entries.keys().next().value;
+    if (oldest === undefined) break;
+    entries.delete(oldest);
+  }
+  return Object.fromEntries(entries);
+}
 
 const MEDIA_FILTERS: Array<{ id: MediaFilter; label: string }> = [
   { id: "all", label: "All" },
@@ -181,7 +199,7 @@ export function LibraryView({
         try {
           const preview = await bridge.getThumbnail(libraryRoot, entry.path);
           if (preview && isCurrent()) {
-            setPreview((current) => ({ ...current, [entry.path]: preview }));
+            setPreview((current) => setBoundedPreviewEntry(current, entry.path, preview));
           }
         } catch {
           // A missing cover, unsupported codec, or unavailable FFmpeg should not block browsing.

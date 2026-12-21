@@ -5,15 +5,19 @@ Provides NVENC, AMF, Quick Sync, and VAAPI encoder probing and quality profiles.
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
+import time
 from typing import Any, Dict, Optional
 
 from .binaries import get_ffmpeg_binary
 from .constants import VAAPI_ENCODER_ARGS, VIDEO_QUALITY_SETTINGS
+from .paths import get_ytdlp_cache_dir
 
 _encoder_cache: Dict[Optional[str], Dict[str, Any]] = {}
 _encoder_cache_lock = threading.Lock()
@@ -75,11 +79,122 @@ def get_host_gpus() -> list:
 
 _probed_hardware_encoders: Dict[str, bool] = {}
 _hw_probe_lock = threading.Lock()
+_hw_disk_cache_lock = threading.Lock()
 
-def probe_hardware_encoder(encoder: str) -> bool:
+_HW_CACHE_FILENAME = "hw_encoder_cache.json"
+_HW_CACHE_OK_TTL_SECONDS = 7 * 24 * 60 * 60
+_HW_CACHE_FAIL_TTL_SECONDS = 60 * 60
+
+
+def _get_hw_cache_path() -> Optional[str]:
+    """Return the default hardware probe cache file, or None when caching is suppressed."""
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return None
+    try:
+        cache_dir = get_ytdlp_cache_dir()
+    except Exception:
+        return None
+    if not cache_dir:
+        return None
+    return os.path.join(cache_dir, _HW_CACHE_FILENAME)
+
+
+def _resolve_hw_cache_path(cache_path: Optional[str] = None) -> Optional[str]:
+    """Resolve an explicit cache path for tests or the default user cache path."""
+    if cache_path:
+        return os.path.abspath(cache_path)
+    return _get_hw_cache_path()
+
+
+def _ffmpeg_fingerprint(ffmpeg_bin: str) -> Optional[str]:
+    """Build a path/size/mtime fingerprint so replacing FFmpeg invalidates cached probes."""
+    resolved = shutil.which(ffmpeg_bin)
+    if not resolved and os.path.isfile(ffmpeg_bin):
+        resolved = ffmpeg_bin
+    if not resolved:
+        return None
+    resolved_path = os.path.realpath(resolved)
+    try:
+        info = os.stat(resolved_path)
+    except OSError:
+        return None
+    return f"{resolved_path}|{info.st_size}|{info.st_mtime_ns}"
+
+
+def _read_hw_disk_cache(path: Optional[str]) -> Dict[str, Any]:
+    if not path:
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return data
+
+
+def _lookup_hw_disk_cache(path: Optional[str], cache_key: str, now: float) -> Optional[bool]:
+    data = _read_hw_disk_cache(path)
+    entry = data.get(cache_key)
+    if not isinstance(entry, dict):
+        return None
+    ok = entry.get("ok")
+    ts = entry.get("ts")
+    if not isinstance(ok, bool):
+        return None
+    if isinstance(ts, bool) or not isinstance(ts, (int, float)):
+        return None
+    ttl = _HW_CACHE_OK_TTL_SECONDS if ok else _HW_CACHE_FAIL_TTL_SECONDS
+    age = now - float(ts)
+    if age < 0 or age > ttl:
+        return None
+    return ok
+
+
+def _store_hw_disk_cache_entry(path: Optional[str], cache_key: str, ok: bool, now: float) -> None:
+    if not path:
+        return
+    try:
+        cache_dir = os.path.dirname(os.path.abspath(path))
+        if cache_dir:
+            os.makedirs(cache_dir, exist_ok=True)
+        with _hw_disk_cache_lock:
+            data = _read_hw_disk_cache(path)
+            data[cache_key] = {"ok": bool(ok), "ts": float(now)}
+            fd, tmp_path = tempfile.mkstemp(prefix=".hw_encoder_cache-", suffix=".tmp", dir=cache_dir or None)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    fd = -1
+                    json.dump(data, handle, indent=2, sort_keys=True)
+                os.replace(tmp_path, path)
+            finally:
+                if fd != -1:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                if os.path.exists(tmp_path):
+                    try:
+                        os.remove(tmp_path)
+                    except OSError:
+                        pass
+    except (OSError, TypeError, ValueError):
+        # A cache failure must never break encoder probing or conversion.
+        return
+
+
+def probe_hardware_encoder(
+    encoder: str,
+    *,
+    cache_path: Optional[str] = None,
+    now: Optional[float] = None,
+) -> bool:
     """
     Probes if a hardware encoder can initialize on local hardware without failing.
-    Results are cached in memory for the active session.
+    Results are cached in memory for the active session and in a small JSON disk cache
+    keyed by the resolved FFmpeg binary fingerprint so replacing FFmpeg invalidates
+    stale entries. Positive results live for 7 days and failures for 1 hour.
     """
     if not encoder or encoder.startswith("lib"):
         return True
@@ -89,8 +204,19 @@ def probe_hardware_encoder(encoder: str) -> bool:
         if encoder in _probed_hardware_encoders:
             return _probed_hardware_encoders[encoder]
     ffmpeg_bin = get_ffmpeg_binary()
-    if not shutil.which(ffmpeg_bin) and not os.path.isfile(ffmpeg_bin):
+    fingerprint = _ffmpeg_fingerprint(ffmpeg_bin)
+    if not fingerprint:
         return False
+    cache_key = f"{fingerprint}|{encoder}"
+    resolved_cache_path = _resolve_hw_cache_path(cache_path)
+    timestamp = time.time() if now is None else float(now)
+
+    cached_result = _lookup_hw_disk_cache(resolved_cache_path, cache_key, timestamp)
+    if cached_result is not None:
+        with _hw_probe_lock:
+            _probed_hardware_encoders[encoder] = cached_result
+        return cached_result
+
     cmd = [
         ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
         "-f", "lavfi", "-i", "color=s=256x256:d=0.04",
@@ -109,6 +235,7 @@ def probe_hardware_encoder(encoder: str) -> bool:
         is_ok = False
     with _hw_probe_lock:
         _probed_hardware_encoders[encoder] = is_ok
+    _store_hw_disk_cache_entry(resolved_cache_path, cache_key, is_ok, timestamp)
     return is_ok
 
 def _format_short_gpu_name(gpu_name: str, fallback: str = "") -> str:

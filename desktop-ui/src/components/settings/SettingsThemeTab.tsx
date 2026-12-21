@@ -13,6 +13,7 @@ import {
   Trash2,
   Upload,
   Wand2,
+  Zap,
 } from "lucide-react";
 import { isColorLight } from "../../utils/appearanceStorage";
 import {
@@ -206,6 +207,7 @@ export function SettingsThemeTab({
   sidebarOpacity = 45,
   transparentColor = "#02000a",
   transparentOpacity = 60,
+  reducedBlur = false,
   onAccentColorChange,
   onBgColorChange,
   onBgModeChange,
@@ -217,6 +219,7 @@ export function SettingsThemeTab({
   onSidebarOpacityChange,
   onTransparentColorChange,
   onTransparentOpacityChange,
+  onReducedBlurChange,
   onResetColors,
   onResetAppearance,
   onSaveAppearance,
@@ -233,6 +236,7 @@ export function SettingsThemeTab({
   sidebarOpacity?: number;
   transparentColor?: string;
   transparentOpacity?: number;
+  reducedBlur?: boolean;
   onAccentColorChange?: (color: string) => void;
   onBgColorChange?: (color: string) => void;
   onBgModeChange?: (mode: "color" | "wallpaper" | "transparent") => void;
@@ -244,6 +248,7 @@ export function SettingsThemeTab({
   onSidebarOpacityChange?: (opacity: number) => void;
   onTransparentColorChange?: (color: string) => void;
   onTransparentOpacityChange?: (opacity: number) => void;
+  onReducedBlurChange?: (enabled: boolean) => void;
   onResetColors?: () => void;
   onResetAppearance?: () => void;
   onSaveAppearance?: () => void;
@@ -508,6 +513,45 @@ export function SettingsThemeTab({
           >
             <Layers size={13} />
             Transparent
+          </button>
+        </div>
+
+        {/* Reduced Blur (Low-Power UI) Toggle */}
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/[0.06] bg-black/10 px-3.5 py-3">
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-1.5 text-xs font-medium text-zinc-200">
+              <Zap className="size-3.5" style={{ color: "var(--accent-color, #c52b68)" }} />
+              Reduced Blur (Low-Power UI)
+            </div>
+            <div className="mt-1 text-[11px] text-zinc-500">
+              Disables frosted backdrop-filter blur layers and wallpaper blur to reduce GPU and VRAM compositor overhead on Windows and macOS, matching the Linux default.
+            </div>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={reducedBlur}
+            aria-label="Reduced blur low-power mode"
+            onClick={() => {
+              const next = !reducedBlur;
+              onReducedBlurChange?.(next);
+              onStatus(
+                next
+                  ? "Reduced Blur enabled. Backdrop and wallpaper blur disabled to save GPU compositing."
+                  : "Reduced Blur disabled. Frosted glass and wallpaper blur restored.",
+              );
+            }}
+            className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border transition-colors ${
+              reducedBlur
+                ? "border-[var(--accent-color,#c52b68)]/60 bg-[var(--accent-color,#c52b68)]/70"
+                : "border-white/15 bg-black/40"
+            }`}
+          >
+            <span
+              className={`inline-block size-4 rounded-full bg-white shadow-sm transition-transform ${
+                reducedBlur ? "translate-x-5" : "translate-x-1"
+              }`}
+            />
           </button>
         </div>
 
@@ -1082,8 +1126,8 @@ export function SettingsThemeTab({
                       className="absolute inset-0 bg-cover bg-center transition-all duration-150"
                       style={{
                         backgroundImage: `url("${wallpaper.replace(/"/g, '\\"')}")`,
-                        filter: `blur(${Math.round((wallpaperBlur / 100) * 16)}px)`,
-                        transform: wallpaperBlur > 0 ? "scale(1.08)" : "scale(1)",
+                        filter: reducedBlur ? "none" : `blur(${Math.round((wallpaperBlur / 100) * 16)}px)`,
+                        transform: !reducedBlur && wallpaperBlur > 0 ? "scale(1.08)" : "scale(1)",
                       }}
                     />
                     <div

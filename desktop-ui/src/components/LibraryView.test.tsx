@@ -1,7 +1,7 @@
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { LibraryView } from "./LibraryView";
+import { LibraryView, setBoundedPreviewEntry } from "./LibraryView";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -744,5 +744,40 @@ describe("Converted library", () => {
 
     await act(async () => { root.unmount(); });
     container.remove();
+  });
+
+  it("bounds preview state and evicts the oldest entries", () => {
+    let previews: Record<string, string> = {};
+    for (let index = 0; index < 100; index += 1) {
+      previews = setBoundedPreviewEntry(
+        previews,
+        `D:\\JaneConverter\\converted\\preview-${index}.jpg`,
+        `data:image/jpeg;base64,${index}`,
+      );
+    }
+    const keys = Object.keys(previews);
+    expect(keys).toHaveLength(96);
+    expect(keys[0]).toBe("D:\\JaneConverter\\converted\\preview-4.jpg");
+    expect(keys[keys.length - 1]).toBe("D:\\JaneConverter\\converted\\preview-99.jpg");
+    expect(previews["D:\\JaneConverter\\converted\\preview-0.jpg"]).toBeUndefined();
+
+    const updated = setBoundedPreviewEntry(
+      previews,
+      "D:\\JaneConverter\\converted\\preview-10.jpg",
+      "data:image/jpeg;base64,updated",
+    );
+    const updatedKeys = Object.keys(updated);
+    expect(updatedKeys).toHaveLength(96);
+    expect(updatedKeys[updatedKeys.length - 1]).toBe("D:\\JaneConverter\\converted\\preview-10.jpg");
+    expect(updated["D:\\JaneConverter\\converted\\preview-10.jpg"]).toBe("data:image/jpeg;base64,updated");
+
+    const inserted = setBoundedPreviewEntry(
+      updated,
+      "D:\\JaneConverter\\converted\\preview-100.jpg",
+      "data:image/jpeg;base64,100",
+    );
+    expect(Object.keys(inserted)).toHaveLength(96);
+    expect(inserted["D:\\JaneConverter\\converted\\preview-4.jpg"]).toBeUndefined();
+    expect(inserted["D:\\JaneConverter\\converted\\preview-100.jpg"]).toBe("data:image/jpeg;base64,100");
   });
 });

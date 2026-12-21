@@ -11,9 +11,21 @@ import re
 import unicodedata
 import urllib.parse
 from typing import Any, Callable, Dict, Optional
-import requests
 
 from .version import __version__
+
+
+def _get_requests() -> Any:
+    import requests
+    return requests
+
+
+def __getattr__(name: str) -> Any:
+    if name == "requests":
+        requests_module = _get_requests()
+        globals()["requests"] = requests_module
+        return requests_module
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def format_duration(seconds: int) -> str:
@@ -143,6 +155,7 @@ def resolve_apple_music_metadata(apple_url: str) -> Dict[str, Any]:
     returned title and artist locate an available full stream through
     JaneConverter's existing supported-source search path.
     """
+    requests = _get_requests()
     parts = _apple_music_url_parts(apple_url)
     storefront = parts["storefront"]
     lookup_id = parts["track_id"] or (parts["resource_id"] if parts["kind"] in {"song", "album"} else "")
@@ -170,6 +183,7 @@ def resolve_apple_music_metadata(apple_url: str) -> Dict[str, Any]:
 
 def fetch_apple_music_playlist_entries(apple_url: str, progress_callback: Optional[Callable[[float, str], None]] = None) -> Dict[str, Any]:
     """Fetch public Apple Music playlist or album tracks."""
+    requests = _get_requests()
     parts = _apple_music_url_parts(apple_url)
     if parts["track_id"]:
         raise RuntimeError(
@@ -348,6 +362,7 @@ def resolve_spotify_metadata(spotify_url: str) -> Dict[str, str]:
     Extracts public track title, artist, album, year, and thumbnail from Spotify via public oEmbed and OpenGraph.
     No API keys or authentication required.
     """
+    requests = _get_requests()
     clean_url = spotify_url.split("?")[0].strip()
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"

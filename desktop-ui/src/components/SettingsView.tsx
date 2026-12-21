@@ -37,6 +37,7 @@ export function SettingsView({
   sidebarOpacity = 45,
   transparentColor = "#02000a",
   transparentOpacity = 60,
+  reducedBlur = false,
   onAccentColorChange,
   onBgColorChange,
   onBgModeChange,
@@ -48,6 +49,7 @@ export function SettingsView({
   onSidebarOpacityChange,
   onTransparentColorChange,
   onTransparentOpacityChange,
+  onReducedBlurChange,
   onResetColors,
   onResetAppearance,
   onSaveAppearance,
@@ -74,6 +76,7 @@ export function SettingsView({
   sidebarOpacity?: number;
   transparentColor?: string;
   transparentOpacity?: number;
+  reducedBlur?: boolean;
   onAccentColorChange?: (color: string) => void;
   onBgColorChange?: (color: string) => void;
   onBgModeChange?: (mode: "color" | "wallpaper" | "transparent") => void;
@@ -85,6 +88,7 @@ export function SettingsView({
   onSidebarOpacityChange?: (opacity: number) => void;
   onTransparentColorChange?: (color: string) => void;
   onTransparentOpacityChange?: (opacity: number) => void;
+  onReducedBlurChange?: (enabled: boolean) => void;
   onResetColors?: () => void;
   onResetAppearance?: () => void;
   onSaveAppearance?: () => void;
@@ -129,6 +133,17 @@ export function SettingsView({
     const nextMessage = nextUseGpu
       ? `Adaptive GPU Acceleration enabled (${runtime?.gpuLabel || "GPU when supported, CPU otherwise"}).`
       : "Adaptive GPU Acceleration disabled. Conversions will use CPU multi-core mode.";
+    setMessage(nextMessage);
+    onStatus(nextMessage);
+  }
+
+  function togglePerformanceMonitor() {
+    if (!settings || !onSettings) return;
+    const nextValue = !settings.enablePerformanceMonitor;
+    onSettings({ ...settings, enablePerformanceMonitor: nextValue });
+    const nextMessage = nextValue
+      ? "Live Performance Monitor enabled. Restart JaneConverter for the change to take effect."
+      : "Live Performance Monitor disabled. Restart JaneConverter for the change to take effect.";
     setMessage(nextMessage);
     onStatus(nextMessage);
   }
@@ -350,6 +365,7 @@ export function SettingsView({
           changingDataRoot={changingDataRoot}
           relaunching={relaunching}
           toggleAdaptiveGpu={toggleAdaptiveGpu}
+          togglePerformanceMonitor={togglePerformanceMonitor}
           chooseDataRoot={chooseDataRoot}
           changeDataRoot={changeDataRoot}
           relaunch={relaunch}
@@ -369,6 +385,7 @@ export function SettingsView({
           sidebarOpacity={sidebarOpacity}
           transparentColor={transparentColor}
           transparentOpacity={transparentOpacity}
+          reducedBlur={reducedBlur}
           onAccentColorChange={onAccentColorChange}
           onBgColorChange={onBgColorChange}
           onBgModeChange={onBgModeChange}
@@ -380,6 +397,7 @@ export function SettingsView({
           onSidebarOpacityChange={onSidebarOpacityChange}
           onTransparentColorChange={onTransparentColorChange}
           onTransparentOpacityChange={onTransparentOpacityChange}
+          onReducedBlurChange={onReducedBlurChange}
           onResetColors={onResetColors}
           onResetAppearance={onResetAppearance}
           onSaveAppearance={onSaveAppearance}

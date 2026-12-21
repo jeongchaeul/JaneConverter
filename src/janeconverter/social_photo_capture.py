@@ -12,15 +12,32 @@ import threading
 import time
 import urllib.parse
 import urllib.request
-from typing import Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
-import requests
-from PIL import Image
+if TYPE_CHECKING:
+    import requests
 
-from .cookie_unlocker import patch_yt_dlp_cookie_database_reader
 from .extractor import clean_windows_path, sanitize_filename
 from .image_format import convert_image_format
 from .paths import get_temp_dir
+
+
+def _get_requests() -> Any:
+    import requests
+    return requests
+
+
+def __getattr__(name: str) -> Any:
+    if name == "requests":
+        requests_module = _get_requests()
+        globals()["requests"] = requests_module
+        return requests_module
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _patch_cookie_reader() -> None:
+    from .cookie_unlocker import patch_yt_dlp_cookie_database_reader
+    patch_yt_dlp_cookie_database_reader()
 
 
 MAX_PHOTOS = 500
@@ -174,6 +191,7 @@ def _fetch_single_photo(session: requests.Session, url: str, platform: str) -> r
 
 
 def _get_photo(session: requests.Session, url: str, platform: str) -> requests.Response:
+    requests = _get_requests()
     if platform == "pinterest":
         candidates = _pinterest_candidate_urls(url)
     elif platform == "twitter":
@@ -202,6 +220,9 @@ def download_social_photo_manifest(
     quality: str = "best",
 ) -> dict[str, Any]:
     """Save every unique public photo in an Instagram or X browser manifest."""
+    from PIL import Image
+
+    requests = _get_requests()
     if not isinstance(manifest, dict):
         raise ValueError("The public photo list is missing or invalid.")
     platform_key = manifest.get("platform")
@@ -387,6 +408,7 @@ _SHORTLINK_CACHE: dict[str, str] = {}
 
 def resolve_pinterest_shortlink(url: str, timeout: float = 8.0) -> str:
     """Expand pin.it shortlinks to their full Pinterest destination URL safely hop-by-hop."""
+    requests = _get_requests()
     try:
         raw = str(url or "").strip()
         parsed = urllib.parse.urlparse(raw)
@@ -575,7 +597,7 @@ def fetch_pinterest_collection_manifest(
     progress_callback: Optional[Callable[[float, str], None]] = None,
 ) -> dict[str, Any]:
     """Extract photos from a signed-in Pinterest collection (news_hub, notifications, or multi-pin-share) or single pin."""
-    patch_yt_dlp_cookie_database_reader()
+    _patch_cookie_reader()
     import yt_dlp
 
     def report(pct: float, msg: str):
@@ -1057,7 +1079,7 @@ def fetch_instagram_manifest(
     progress_callback: Optional[Callable[[float, str], None]] = None,
 ) -> Optional[dict[str, Any]]:
     """Extract photos from an Instagram post or story using browser session cookies and internal media API."""
-    patch_yt_dlp_cookie_database_reader()
+    _patch_cookie_reader()
     import yt_dlp
 
     def report(pct: float, msg: str):
@@ -1405,7 +1427,7 @@ def fetch_twitter_manifest(
             ydl = None
             try:
                 import yt_dlp
-                patch_yt_dlp_cookie_database_reader()
+                _patch_cookie_reader()
                 ydl = yt_dlp.YoutubeDL({"cookiesfrombrowser": (b, None, None, None), "quiet": True})
                 raw_jar = ydl.cookiejar
                 filtered_jar = filter_cookie_jar_for_domains(raw_jar, ["x.com", "twitter.com"])
@@ -1425,6 +1447,7 @@ def fetch_twitter_manifest(
 
     if found_browser and jar:
         report(0.06, f"Connected to X/Twitter session via {found_browser.title()}. Requesting post metadata...")
+        requests = _get_requests()
         session = requests.Session()
         session.cookies.update(jar)
         session.headers.update({

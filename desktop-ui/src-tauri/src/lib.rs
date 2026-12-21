@@ -168,6 +168,7 @@ pub fn run() {
         .manage(PendingUpdate::default())
         .setup(|app| {
             native_log::log_startup();
+            telemetry::init_at_startup(paths::settings_get_internal().enable_performance_monitor);
             #[cfg(target_os = "windows")]
             {
                 use tauri::Manager;

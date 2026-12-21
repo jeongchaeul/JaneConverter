@@ -429,4 +429,19 @@ describe("Application shell", () => {
     document.documentElement.removeAttribute("data-theme");
     container.remove();
   });
+
+  it("applies reduced blur low-power mode attribute from stored appearance", async () => {
+    window.localStorage.setItem("janeconverter.reducedBlur", "true");
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    await act(async () => { root.render(<App />); });
+
+    expect(document.documentElement.getAttribute("data-reduced-blur")).toBe("true");
+
+    await act(async () => { root.unmount(); });
+    document.documentElement.removeAttribute("data-reduced-blur");
+    container.remove();
+  });
 });

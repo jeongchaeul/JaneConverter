@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import csv
 import math
 import os
-import platform
 import shutil
 import functools
 import subprocess
@@ -14,6 +12,8 @@ from typing import Any
 
 @functools.lru_cache(maxsize=1)
 def _cpu_name() -> str:
+    import platform
+
     if os.name == "nt":
         try:
             import winreg
@@ -63,6 +63,8 @@ def _number(value: str, default: float = 0.0) -> float:
 
 
 def _nvidia_snapshot(target_pids: set[int]) -> dict[str, Any]:
+    import csv
+
     executable = shutil.which("nvidia-smi")
     if not executable:
         return {}

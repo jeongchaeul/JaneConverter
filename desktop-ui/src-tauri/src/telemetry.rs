@@ -19,6 +19,25 @@ use std::os::windows::process::CommandExt;
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
+/// Latches the saved performance monitor preference once per process launch so
+/// changing the setting only takes effect after JaneConverter restarts.
+static MONITOR_ENABLED_AT_STARTUP: OnceLock<bool> = OnceLock::new();
+
+const MONITOR_DISABLED_MESSAGE: &str =
+    "Performance monitor is disabled. Enable it in Settings > Hardware and restart JaneConverter.";
+
+/// Records whether the performance monitor was enabled when the app launched.
+/// Subsequent calls are ignored.
+pub fn init_at_startup(enabled: bool) {
+    let _ = MONITOR_ENABLED_AT_STARTUP.set(enabled);
+}
+
+/// Returns the startup-latched performance monitor setting.
+pub fn is_enabled_at_startup() -> bool {
+    *MONITOR_ENABLED_AT_STARTUP
+        .get_or_init(|| crate::paths::settings_get_internal().enable_performance_monitor)
+}
+
 struct Sampler {
     system: System,
 }
@@ -250,7 +269,7 @@ fn nvidia_app_vram(app_pids: &[Pid]) -> u64 {
     parse_nvidia_app_vram_output(&text, app_pids)
 }
 
-pub fn hardware_snapshot() -> Result<HardwareSnapshot, String> {
+pub(crate) fn sample_hardware_snapshot() -> Result<HardwareSnapshot, String> {
     let (snapshot, app_pids) = with_sampler(|sampler| {
         sampler.refresh();
         let system = &sampler.system;
@@ -325,6 +344,17 @@ pub fn hardware_snapshot() -> Result<HardwareSnapshot, String> {
     })
 }
 
+fn hardware_snapshot_guarded(enabled_at_startup: bool) -> Result<HardwareSnapshot, String> {
+    if !enabled_at_startup {
+        return Err(MONITOR_DISABLED_MESSAGE.to_owned());
+    }
+    sample_hardware_snapshot()
+}
+
+pub fn hardware_snapshot() -> Result<HardwareSnapshot, String> {
+    hardware_snapshot_guarded(is_enabled_at_startup())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -332,11 +362,21 @@ mod tests {
     #[test]
     fn snapshot_reports_a_processor_and_a_core_count() {
         warm_up();
-        let snapshot = hardware_snapshot().expect("telemetry should sample on the host");
+        let snapshot = sample_hardware_snapshot().expect("telemetry should sample on the host");
         assert!(!snapshot.cpu_name.trim().is_empty());
         assert!(snapshot.logical_cores >= 1);
         assert!(snapshot.ram_total_gb > 0.0);
         assert!(snapshot.ram_system_pct >= 0.0 && snapshot.ram_system_pct <= 100.0);
+    }
+
+    #[test]
+    fn disabled_monitor_guard_returns_restart_guidance() {
+        let error = hardware_snapshot_guarded(false)
+            .expect_err("disabled performance monitor must not sample");
+        assert_eq!(
+            error,
+            "Performance monitor is disabled. Enable it in Settings > Hardware and restart JaneConverter."
+        );
     }
 
     #[test]

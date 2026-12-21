@@ -11,10 +11,48 @@ import shutil
 import json
 import hashlib
 import argparse
+import importlib
 import time
 import threading
 from collections import deque
-from typing import Optional, Dict, Any, Callable
+from typing import TYPE_CHECKING, Optional, Dict, Any, Callable
+
+if TYPE_CHECKING:
+    from .extractor import (
+        download_and_convert_thumbnail,
+        fetch_media_stream,
+        fetch_playlist_entries,
+        identify_source_type,
+        is_ephemeral_story_url,
+        is_playlist_url,
+        is_url,
+        resolve_entry_thumbnail,
+        sanitize_filename,
+    )
+    from .catalog import format_duration
+    from .converter import convert_media, get_best_hardware_encoder
+    from .updater import (
+        apply_engine_update,
+        check_for_engine_updates,
+        check_for_ffmpeg_updates,
+        check_for_repo_updates,
+    )
+    from .facebook_capture import (
+        download_facebook_photo_manifest,
+        fetch_facebook_manifest,
+        is_facebook_post_url,
+    )
+    from .social_photo_capture import (
+        MEDIA_HOSTS as SOCIAL_PHOTO_MEDIA_HOSTS,
+        download_social_photo_manifest,
+        fetch_instagram_manifest,
+        fetch_pinterest_collection_manifest,
+        fetch_twitter_manifest,
+        is_instagram_post_url,
+        is_pinterest_collection_url,
+        is_pinterest_pin_url,
+        is_twitter_post_url,
+    )
 
 for _stream in (sys.stdin, sys.stdout, sys.stderr):
     if _stream is None or not hasattr(_stream, "reconfigure"):
@@ -27,50 +65,80 @@ for _stream in (sys.stdin, sys.stdout, sys.stderr):
     except (OSError, ValueError):
         pass
 
-from .extractor import (
-    is_url, sanitize_filename, clean_windows_path, fetch_media_stream,
-    is_playlist_url, fetch_playlist_entries, download_and_convert_thumbnail, format_duration, resolve_entry_thumbnail,
-    identify_source_type, is_ephemeral_story_url,
-)
 from .session_pacer import pace_request
-from .constants import HARDWARE_VIDEO_FORMATS
-from .converter import (
-    convert_media,
+from .constants import (
+    HARDWARE_VIDEO_FORMATS,
     SUPPORTED_AUDIO_FORMATS,
     SUPPORTED_IMAGE_FORMATS,
     SUPPORTED_VIDEO_FORMATS,
-    get_best_hardware_encoder,
     sanitize_time_offset,
     parse_time_offset_seconds,
 )
-from .updater import (
-    apply_engine_update,
-    check_for_engine_updates,
-    check_for_ffmpeg_updates,
-    check_for_repo_updates,
-)
 from .version import __version__
-from .paths import DEFAULT_CONVERTED_DIR, DEFAULT_TEMP_DIR, initialize_app_data
+from .paths import DEFAULT_CONVERTED_DIR, DEFAULT_TEMP_DIR, clean_windows_path, initialize_app_data
 from .auth import normalize_browser_session
 from .browser_session_fallback import BrowserSessionError
 from .extraction_recovery import classify_extraction, ExtractionCategory, humanize_extraction_error
-from .facebook_capture import (
-    download_facebook_photo_manifest,
-    is_facebook_post_url,
-    fetch_facebook_manifest,
-)
-from .social_photo_capture import (
-    MEDIA_HOSTS as SOCIAL_PHOTO_MEDIA_HOSTS,
-    download_social_photo_manifest,
-    is_pinterest_collection_url,
-    is_pinterest_pin_url,
-    fetch_pinterest_collection_manifest,
-    is_instagram_post_url,
-    fetch_instagram_manifest,
-    is_twitter_post_url,
-    fetch_twitter_manifest,
-)
 from .hardware_snapshot import get_hardware_snapshot
+
+# Heavy extractor, catalog, converter, updater, and social-capture modules are
+# imported lazily so utility commands and local-only conversions avoid loading
+# requests, Pillow, sqlite patches, and yt-dlp when they are not needed.
+_LAZY_EXPORTS: Dict[str, tuple[str, str]] = {
+    "is_url": (".extractor", "is_url"),
+    "sanitize_filename": (".extractor", "sanitize_filename"),
+    "fetch_media_stream": (".extractor", "fetch_media_stream"),
+    "is_playlist_url": (".extractor", "is_playlist_url"),
+    "fetch_playlist_entries": (".extractor", "fetch_playlist_entries"),
+    "download_and_convert_thumbnail": (".extractor", "download_and_convert_thumbnail"),
+    "format_duration": (".catalog", "format_duration"),
+    "resolve_entry_thumbnail": (".extractor", "resolve_entry_thumbnail"),
+    "identify_source_type": (".extractor", "identify_source_type"),
+    "is_ephemeral_story_url": (".extractor", "is_ephemeral_story_url"),
+    "convert_media": (".converter", "convert_media"),
+    "get_best_hardware_encoder": (".converter", "get_best_hardware_encoder"),
+    "apply_engine_update": (".updater", "apply_engine_update"),
+    "check_for_engine_updates": (".updater", "check_for_engine_updates"),
+    "check_for_ffmpeg_updates": (".updater", "check_for_ffmpeg_updates"),
+    "check_for_repo_updates": (".updater", "check_for_repo_updates"),
+    "download_facebook_photo_manifest": (".facebook_capture", "download_facebook_photo_manifest"),
+    "is_facebook_post_url": (".facebook_capture", "is_facebook_post_url"),
+    "fetch_facebook_manifest": (".facebook_capture", "fetch_facebook_manifest"),
+    "SOCIAL_PHOTO_MEDIA_HOSTS": (".social_photo_capture", "MEDIA_HOSTS"),
+    "download_social_photo_manifest": (".social_photo_capture", "download_social_photo_manifest"),
+    "is_pinterest_collection_url": (".social_photo_capture", "is_pinterest_collection_url"),
+    "is_pinterest_pin_url": (".social_photo_capture", "is_pinterest_pin_url"),
+    "fetch_pinterest_collection_manifest": (".social_photo_capture", "fetch_pinterest_collection_manifest"),
+    "is_instagram_post_url": (".social_photo_capture", "is_instagram_post_url"),
+    "fetch_instagram_manifest": (".social_photo_capture", "fetch_instagram_manifest"),
+    "is_twitter_post_url": (".social_photo_capture", "is_twitter_post_url"),
+    "fetch_twitter_manifest": (".social_photo_capture", "fetch_twitter_manifest"),
+}
+
+
+def _load_lazy_names(*names: str) -> None:
+    """Populate module globals for lazily imported names without overwriting test patches."""
+    for name in names:
+        if name in globals():
+            continue
+        module_name, attr_name = _LAZY_EXPORTS[name]
+        module = importlib.import_module(module_name, __package__)
+        globals()[name] = getattr(module, attr_name)
+
+
+def _load_runtime_dependencies() -> None:
+    _load_lazy_names(*_LAZY_EXPORTS)
+
+
+def __getattr__(name: str) -> Any:
+    target = _LAZY_EXPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = target
+    module = importlib.import_module(module_name, __package__)
+    value = getattr(module, attr_name)
+    globals()[name] = value
+    return value
 
 MIN_FREE_DISK_BYTES = 256 * 1024 * 1024  # keep a reasonable minimum without rejecting small conversions
 
@@ -133,6 +201,7 @@ def _unique_directory_path(parent: str, name: str) -> str:
 
 def _metadata_folder(parent: str, source: str, title: str) -> str:
     """Give each single export an isolated metadata directory."""
+    _load_lazy_names("sanitize_filename")
     token = hashlib.sha256(f"{source}\0{title}".encode("utf-8", errors="replace")).hexdigest()[:10]
     return os.path.join(parent, "metadata", f"{sanitize_filename(title, max_length=60)}_{token}")
 
@@ -144,6 +213,7 @@ def strip_playlist_track_prefix(raw_title: str) -> str:
     so legitimate song titles starting with numbers (e.g. '3 am', '24 hours', '7 rings')
     are never stripped of their numbers.
     """
+    _load_lazy_names("sanitize_filename")
     sanitized = sanitize_filename(raw_title)
     if not sanitized:
         return "media_file"
@@ -153,6 +223,7 @@ def strip_playlist_track_prefix(raw_title: str) -> str:
 
 def playlist_source_type(selected_entries: list) -> str:
     """Infer the source platform for a playlist batch from its first item."""
+    _load_lazy_names("identify_source_type")
     for entry in selected_entries:
         source = entry.get("url", "") if isinstance(entry, dict) else ""
         if source:
@@ -179,6 +250,7 @@ def write_credits_file(output_path: str, meta: Dict[str, Any]) -> str:
     """
     Writes a formatted, human-readable credits and metadata file.
     """
+    _load_lazy_names("format_duration")
     title = meta.get("title", "Unknown Title")
     artist = meta.get("artist", "Unknown Artist")
     album = meta.get("album", "")
@@ -257,6 +329,7 @@ def _warn_optional_output(label: str, error: Exception) -> None:
 
 
 def _print_available_updates(prefix: str = "Update") -> None:
+    _load_lazy_names("check_for_engine_updates", "check_for_ffmpeg_updates")
     engine_info = check_for_engine_updates()
     if engine_info.get("has_update"):
         print(
@@ -306,6 +379,8 @@ def process_conversion(
     """
     if abort_event and abort_event.is_set():
         raise KeyboardInterrupt("Conversion aborted by user.")
+
+    _load_runtime_dependencies()
 
     if is_ephemeral_story_url(source) and not allow_ephemeral_stories:
         raise RuntimeError(
@@ -838,6 +913,7 @@ def process_playlist_conversion(
     """
     if abort_event and abort_event.is_set():
         raise KeyboardInterrupt("Playlist conversion aborted by user.")
+    _load_runtime_dependencies()
     target_format = target_format.lower().strip(".")
 
     if check_updates:
@@ -1489,6 +1565,7 @@ def parse_playlist_indexes(value: str, total: int, parser: argparse.ArgumentPars
 
 def validate_cli_args(args, parser: argparse.ArgumentParser):
     """Validates CLI argument combinations, exiting with a clear message on invalid input."""
+    _load_lazy_names("is_url")
     fmt = args.format.lower().strip(".")
     bitrate = (getattr(args, "bitrate", "best") or "best").lower().strip()
 
@@ -1827,18 +1904,22 @@ def main():
         except (json.JSONDecodeError, OSError) as error:
             parser.error(f"Could not read the social photo manifest: {error}")
     if args.check_engine_updates:
+        _load_lazy_names("check_for_engine_updates", "check_for_ffmpeg_updates")
         print(json.dumps({
             "engine": check_for_engine_updates(),
             "ffmpeg": check_for_ffmpeg_updates(),
         }))
         return
     if args.update_engine:
+        _load_lazy_names("apply_engine_update")
         result = apply_engine_update()
         print(json.dumps(result))
         if not result.get("success"):
             sys.exit(1)
         return
     if args.facebook_guest_probe:
+        _load_lazy_names("fetch_facebook_manifest")
+
         def _probe_progress(pct: float, msg: str) -> None:
             clean_msg = str(msg or "").replace("\r", " ").replace("\n", " ").strip()
             sys.stderr.write(f"__JANE_CAPTURE_PROGRESS__\t{float(pct):.4f}\t{clean_msg}\n")
@@ -1875,9 +1956,11 @@ def main():
             print(json.dumps({"ok": False, "reason": str(error)}))
         return
     if args.check_ffmpeg_updates:
+        _load_lazy_names("check_for_ffmpeg_updates")
         print(json.dumps({"ffmpeg": check_for_ffmpeg_updates()}))
         return
     if args.check_updates:
+        _load_lazy_names("check_for_engine_updates", "check_for_ffmpeg_updates", "check_for_repo_updates")
         print(json.dumps({
             "engine": check_for_engine_updates(),
             "ffmpeg": check_for_ffmpeg_updates(),
@@ -1886,6 +1969,7 @@ def main():
         return
     if not args.source:
         parser.error("the following arguments are required: --source/-s")
+    _load_runtime_dependencies()
     args.format, args.bitrate = validate_cli_args(args, parser)
 
     if args.list_playlist and not is_url(args.source):

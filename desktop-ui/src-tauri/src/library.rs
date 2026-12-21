@@ -10,7 +10,13 @@ use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-static TIMINGS_LOCK: Mutex<()> = Mutex::new(());
+struct TimingsCache {
+    path: PathBuf,
+    modified: Option<SystemTime>,
+    timings: HashMap<String, u64>,
+}
+
+static TIMINGS_LOCK: Mutex<Option<TimingsCache>> = Mutex::new(None);
 
 pub fn clean_windows_path(value: &str) -> String {
     let trimmed = value.trim();
@@ -34,58 +40,116 @@ fn timings_file() -> PathBuf {
     data_root().join("conversion_timings.json")
 }
 
-fn load_conversion_timings() -> HashMap<String, u64> {
-    let Ok(bytes) = fs::read(timings_file()) else {
-        return HashMap::new();
-    };
-    serde_json::from_slice(&bytes).unwrap_or_default()
+fn timings_modified(path: &Path) -> Option<SystemTime> {
+    fs::metadata(path)
+        .ok()
+        .and_then(|metadata| metadata.modified().ok())
 }
 
-pub fn record_conversion_timing(path: &Path, elapsed_ms: u64) {
-    let Ok(_guard) = TIMINGS_LOCK.lock() else {
+fn read_timings_file(path: &Path) -> (Option<SystemTime>, HashMap<String, u64>) {
+    let Ok(bytes) = fs::read(path) else {
+        return (None, HashMap::new());
+    };
+    let modified = timings_modified(path);
+    let timings = serde_json::from_slice(&bytes).unwrap_or_default();
+    (modified, timings)
+}
+
+fn ensure_timings_cache(cache: &mut Option<TimingsCache>, path: &Path) {
+    let modified = timings_modified(path);
+    let is_fresh = cache
+        .as_ref()
+        .is_some_and(|entry| entry.path == path && entry.modified == modified);
+    if !is_fresh {
+        let (modified, timings) = read_timings_file(path);
+        *cache = Some(TimingsCache {
+            path: path.to_path_buf(),
+            modified,
+            timings,
+        });
+    }
+}
+
+fn cached_timings(cache: &mut Option<TimingsCache>, path: &Path) -> HashMap<String, u64> {
+    ensure_timings_cache(cache, path);
+    cache
+        .as_ref()
+        .map(|entry| entry.timings.clone())
+        .unwrap_or_default()
+}
+
+fn load_conversion_timings() -> HashMap<String, u64> {
+    let path = timings_file();
+    let mut guard = match TIMINGS_LOCK.lock() {
+        Ok(guard) => guard,
+        Err(_) => return read_timings_file(&path).1,
+    };
+    cached_timings(&mut guard, &path)
+}
+
+fn record_timing_with_cache(
+    cache: &mut Option<TimingsCache>,
+    target: &Path,
+    path: &Path,
+    elapsed_ms: u64,
+) {
+    ensure_timings_cache(cache, target);
+    let Some(entry) = cache.as_mut() else {
         return;
     };
-    let mut timings = load_conversion_timings();
-    timings.insert(timing_key(path), elapsed_ms);
+    entry.timings.insert(timing_key(path), elapsed_ms);
     if path.is_dir() {
         if let Ok(entries) = fs::read_dir(path) {
-            for entry in entries.flatten() {
-                let child = entry.path();
+            for child_entry in entries.flatten() {
+                let child = child_entry.path();
                 if child.is_file() && library_file_extension(&child) && !is_metadata_path(&child) {
-                    timings.insert(timing_key(&child), elapsed_ms);
+                    entry.timings.insert(timing_key(&child), elapsed_ms);
                 }
             }
         }
     }
-    if timings.len() > 2000 {
-        let mut sorted_keys: Vec<String> = timings.keys().cloned().collect();
+    if entry.timings.len() > 2000 {
+        let mut sorted_keys: Vec<String> = entry.timings.keys().cloned().collect();
         sorted_keys.sort();
-        for key in sorted_keys.into_iter().take(timings.len() - 2000) {
-            timings.remove(&key);
+        for key in sorted_keys.into_iter().take(entry.timings.len() - 2000) {
+            entry.timings.remove(&key);
         }
     }
-    if let Ok(serialized) = serde_json::to_vec(&timings) {
-        let target = timings_file();
+    if let Ok(serialized) = serde_json::to_vec(&entry.timings) {
         if let Some(parent) = target.parent() {
             let _ = fs::create_dir_all(parent);
         }
         let temp = target.with_extension("json.tmp");
-        if fs::write(&temp, &serialized).is_ok() {
-            let _ = fs::rename(&temp, &target);
+        if fs::write(&temp, &serialized).is_ok() && fs::rename(&temp, target).is_ok() {
+            entry.path = target.to_path_buf();
+            entry.modified = timings_modified(target);
         }
     }
 }
 
-pub fn clear_conversion_timings() -> Result<(), String> {
-    let _guard = TIMINGS_LOCK
-        .lock()
-        .map_err(|_| "The conversion timing registry is unavailable.".to_string())?;
-    let path = timings_file();
-    if path.exists() {
-        fs::remove_file(path)
+pub fn record_conversion_timing(path: &Path, elapsed_ms: u64) {
+    let Ok(mut guard) = TIMINGS_LOCK.lock() else {
+        return;
+    };
+    let target = timings_file();
+    record_timing_with_cache(&mut guard, &target, path, elapsed_ms);
+}
+
+fn clear_timings_with_cache(cache: &mut Option<TimingsCache>, target: &Path) -> Result<(), String> {
+    if target.exists() {
+        fs::remove_file(target)
             .map_err(|error| format!("Could not clear temp conversion history: {error}"))?;
     }
+    *cache = None;
     Ok(())
+}
+
+pub fn clear_conversion_timings() -> Result<(), String> {
+    let mut guard = TIMINGS_LOCK
+        .lock()
+        .map_err(|_| "The conversion timing registry is unavailable.".to_string())?;
+    let target = timings_file();
+    clear_timings_with_cache(&mut guard, &target)
 }
 
 fn take_digit_run(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
@@ -1418,5 +1482,98 @@ mod tests {
         );
 
         fs::remove_dir_all(root).expect("clean resolve test root");
+    }
+
+    #[test]
+    fn conversion_timings_cache_hits_and_invalidates_on_write_and_clear() {
+        let root = std::env::temp_dir().join(format!(
+            "janec-timings-cache-{}-{}",
+            crate::paths::now_stamp(),
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).expect("create timings cache test folder");
+        let file = root.join("conversion_timings.json");
+        let media = root.join("track.mp3");
+        fs::write(&media, b"media").expect("write timing test media");
+        let key = timing_key(&media);
+
+        let mut cache: Option<TimingsCache> = None;
+
+        // Missing timing file starts as a cached empty map.
+        assert!(cached_timings(&mut cache, &file).is_empty());
+        assert_eq!(
+            cache.as_ref().map(|entry| entry.path.as_path()),
+            Some(file.as_path())
+        );
+        assert_eq!(cache.as_ref().and_then(|entry| entry.modified), None);
+
+        // Recording a conversion updates the in-memory cache and persists to disk.
+        record_timing_with_cache(&mut cache, &file, &media, 1234);
+        assert_eq!(
+            cache
+                .as_ref()
+                .and_then(|entry| entry.timings.get(&key).copied()),
+            Some(1234)
+        );
+        assert!(file.is_file());
+        assert!(cache.as_ref().and_then(|entry| entry.modified).is_some());
+
+        // Cache hit: corrupting the file without changing its modified timestamp
+        // still serves the cached map instead of re-reading and parsing disk.
+        let original_modified = fs::metadata(&file)
+            .expect("timings metadata")
+            .modified()
+            .expect("timings modified");
+        fs::write(&file, b"not json").expect("corrupt timings file");
+        let handle = fs::OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .expect("open timings file for timestamp reset");
+        handle
+            .set_modified(original_modified)
+            .expect("restore timings modified timestamp");
+        drop(handle);
+        assert_eq!(
+            cached_timings(&mut cache, &file).get(&key).copied(),
+            Some(1234)
+        );
+
+        // External write with a newer timestamp invalidates and reloads the cache.
+        let mut external = HashMap::new();
+        external.insert(key.clone(), 42u64);
+        fs::write(&file, serde_json::to_vec(&external).unwrap()).expect("write external timings");
+        let handle = fs::OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .expect("open timings file for timestamp bump");
+        handle
+            .set_modified(original_modified + Duration::from_secs(5))
+            .expect("bump timings modified timestamp");
+        drop(handle);
+        let reloaded = cached_timings(&mut cache, &file);
+        assert_eq!(reloaded.get(&key).copied(), Some(42));
+        assert_eq!(
+            cache
+                .as_ref()
+                .and_then(|entry| entry.timings.get(&key).copied()),
+            Some(42)
+        );
+
+        // Switching the timing file path invalidates the cache.
+        let other_file = root.join("other_timings.json");
+        fs::write(&other_file, b"{}").expect("write other timings file");
+        assert!(cached_timings(&mut cache, &other_file).is_empty());
+        assert_eq!(
+            cache.as_ref().map(|entry| entry.path.as_path()),
+            Some(other_file.as_path())
+        );
+
+        // Clearing the registry removes the file and clears the cache.
+        clear_timings_with_cache(&mut cache, &file).expect("clear timings cache");
+        assert!(!file.exists());
+        assert!(cache.is_none());
+        assert!(cached_timings(&mut cache, &file).is_empty());
+
+        fs::remove_dir_all(root).expect("clean timings cache test folder");
     }
 }

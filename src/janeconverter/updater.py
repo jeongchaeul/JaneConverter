@@ -7,11 +7,9 @@ import re
 import sys
 import shutil
 import subprocess
-import xml.etree.ElementTree as ET
 from typing import Optional, Dict, Any, Callable
 from urllib.parse import urlparse
 import json
-import requests
 
 from .binaries import get_ffmpeg_binary
 from .paths import BASE_DIR as REPO_DIR
@@ -24,6 +22,20 @@ GITHUB_RELEASES_ATOM_URL = f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/rel
 GITHUB_RELEASE_PREFIX = f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases/"
 LEGACY_GITHUB_RELEASE_PREFIX = "https://github.com/janecerys/JaneConverter/releases/"
 ATOM_NAMESPACE = "{http://www.w3.org/2005/Atom}"
+
+
+def _get_requests() -> Any:
+    import requests
+    return requests
+
+
+def __getattr__(name: str) -> Any:
+    if name == "requests":
+        requests_module = _get_requests()
+        globals()["requests"] = requests_module
+        return requests_module
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 def _run_git_cmd(args: list, timeout: float = 10.0) -> subprocess.CompletedProcess:
     no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -141,6 +153,9 @@ def _check_release_updates_via_atom(
     api_error: str,
 ) -> Dict[str, Any]:
     """Use GitHub's public Atom feed when the unauthenticated REST API is unavailable."""
+    import xml.etree.ElementTree as ET
+
+    requests = _get_requests()
     unavailable = {
         "has_update": False,
         "online": False,
@@ -232,6 +247,7 @@ def check_for_release_updates(timeout_seconds: float = 6.0) -> Dict[str, Any]:
     whether a newer consumer build exists. This endpoint is read-only and only
     reports a newer published release; it never downloads or installs anything.
     """
+    requests = _get_requests()
     current_version = __version__
     try:
         response = requests.get(
@@ -536,6 +552,7 @@ def check_for_engine_updates(timeout_seconds: float = 3.0) -> Dict[str, Any]:
     Queries PyPI API to check if a newer yt-dlp release is available.
     Fails gracefully if offline or request times out.
     """
+    requests = _get_requests()
     current_ver = get_current_engine_version()
     try:
         resp = requests.get("https://pypi.org/pypi/yt-dlp/json", timeout=timeout_seconds)
@@ -621,6 +638,7 @@ def check_for_ffmpeg_updates(timeout_seconds: float = 3.0) -> Dict[str, Any]:
     Checks if a newer FFmpeg build or release is available.
     Fails gracefully if offline, rate-limited, or request times out.
     """
+    requests = _get_requests()
     current_ver = get_current_ffmpeg_version()
     installed = current_ver not in ("not found", "unknown")
     release_url = "https://www.gyan.dev/ffmpeg/builds/" if os.name == "nt" else "https://ffmpeg.org/download.html"

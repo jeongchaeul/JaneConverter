@@ -4,6 +4,8 @@ Fetches media from across the internet (YouTube, SoundCloud, TikTok, Twitter/X,
 Facebook, Reddit, Vimeo, Twitch, adult sites, Spotify metadata matching, and Apple Music catalog matching) or local files.
 """
 
+from __future__ import annotations
+
 import os
 import re
 import shutil
@@ -12,12 +14,13 @@ import threading
 import unicodedata
 import urllib.parse
 from datetime import datetime
-from typing import Optional, Dict, Any, Callable
+from typing import TYPE_CHECKING, Optional, Dict, Any, Callable
+if TYPE_CHECKING:
+    import requests
 import ipaddress
 import socket
 import json
 import html
-import requests
 from .paths import WINDOWS_RESERVED_NAMES, clean_windows_path, get_ytdlp_cache_dir
 from .session_pacer import pace_request
 from .catalog_match import choose_catalog_match, match_score
@@ -40,9 +43,18 @@ def _get_yt_dlp() -> Any:
     return mod
 
 
+def _get_requests() -> Any:
+    import requests
+    return requests
+
+
 def __getattr__(name: str) -> Any:
     if name == "yt_dlp":
         return _get_yt_dlp()
+    if name == "requests":
+        requests_module = _get_requests()
+        globals()["requests"] = requests_module
+        return requests_module
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
@@ -429,6 +441,7 @@ _SAFE_THUMBNAIL_FORMATS = ["JPEG", "PNG", "WEBP", "GIF", "BMP", "MPO"]
 
 
 def _get_thumbnail_session() -> requests.Session:
+    requests = _get_requests()
     global _THUMBNAIL_SESSION
     with _THUMBNAIL_SESSION_LOCK:
         if _THUMBNAIL_SESSION is None:
@@ -589,6 +602,8 @@ def _fetch_tiktok_direct(
     Uses high-availability direct endpoints (TikWM / direct CDN stream) to fetch
     watermark-free media and metadata with zero reliance on web browser challenges.
     """
+    requests = _get_requests()
+
     def _rep(pct: float, msg: str, force: bool = False):
         if report:
             report(pct, msg, force=force)
@@ -952,7 +967,7 @@ def fetch_media_stream(
                 meta_album = am_meta.get("album") or ""
                 meta_year = am_meta.get("year") or ""
                 meta_thumb_url = am_meta.get("thumbnail") or ""
-            except (requests.RequestException, ValueError, KeyError):
+            except (_get_requests().RequestException, ValueError, KeyError):
                 pass
         elif source_type == "spotify":
             try:
@@ -962,7 +977,7 @@ def fetch_media_stream(
                 meta_album = sp_meta.get("album") or ""
                 meta_year = sp_meta.get("year") or ""
                 meta_thumb_url = sp_meta.get("thumbnail") or ""
-            except (requests.RequestException, ValueError, KeyError):
+            except (_get_requests().RequestException, ValueError, KeyError):
                 pass
 
         if meta_thumb_url:
@@ -1651,6 +1666,7 @@ def fetch_playlist_entries(
         }
 
         report(0.3, f"Fetching Spotify {kind} metadata...")
+        requests = _get_requests()
         resp = requests.get(embed_url, headers=headers, timeout=12)
         if resp.status_code != 200:
             raise RuntimeError(f"Spotify embed returned HTTP status {resp.status_code}")
