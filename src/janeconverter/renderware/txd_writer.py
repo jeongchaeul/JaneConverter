@@ -34,7 +34,14 @@ from .constants import (
     RW_TXD_DEVICE_D3D9,
     RW_VERSION_GTASA,
 )
-from .dxt import encode_dxt1_rgba, encode_dxt5_rgba, prepare_texture_mipmaps
+from .dxt import (
+    _meaningful_alpha,
+    compute_target_dimensions,
+    dxt_mip_chain_size,
+    encode_dxt1_rgba,
+    encode_dxt5_rgba,
+    prepare_texture_mipmaps,
+)
 
 # D3D8 stores a DXT type index in the native struct's compression byte, where
 # D3D9 stores the RenderWare flag bitfield. 0 means uncompressed.
@@ -231,6 +238,65 @@ def build_txd_bytes(
     return _chunk(RW_TEX_DICTIONARY, bytes(payload), rw_version)
 
 
+# Fixed byte overheads of the TXD container, matching _build_texture_native's
+# chunk layout: root chunk header + dictionary struct chunk + trailing
+# extension chunk (12 + 16 + 12), and per texture the TextureNative chunk
+# header + Struct chunk header + 88 byte fixed header + Extension chunk header
+# (12 + 12 + 88 + 12).
+_TXD_ROOT_OVERHEAD = 40
+_TEXTURE_NATIVE_OVERHEAD = 124
+
+
+def _rgba_mip_chain_size(width: int, height: int, generate_mipmaps: bool) -> int:
+    """Total size of uncompressed per-level prefixes plus BGRA payloads."""
+    total = 0
+    level_w, level_h = width, height
+    while True:
+        total += 4 + level_w * level_h * 4
+        if not generate_mipmaps or (level_w == 1 and level_h == 1):
+            break
+        level_w = max(level_w >> 1, 1)
+        level_h = max(level_h >> 1, 1)
+    return total
+
+
+def estimate_txd_size_bytes(
+    textures: list[tuple[str, Image.Image]],
+    max_dim: int = 512,
+    compress: bool = True,
+    generate_mipmaps: bool = True,
+    has_alpha_flags: list[bool] | None = None,
+) -> int:
+    """Return the exact byte size ``build_txd_bytes`` would produce.
+
+    Uses only chunk header overhead, 4 byte alignment, power-of-two target
+    dimensions and DXT1/DXT5 block counts, so the budget ladder can skip
+    resolutions that cannot fit without running block compression.
+    ``has_alpha_flags`` may carry precomputed ``_meaningful_alpha`` results per
+    texture so callers do not rebuild alpha histograms for every rung.
+    """
+    if not textures:
+        raise ValueError("a TexDictionary needs at least one texture")
+    if max_dim < 1:
+        raise ValueError("max_dim must be positive")
+
+    total = _TXD_ROOT_OVERHEAD
+    for index, (raw_name, image) in enumerate(textures):
+        if image is None:
+            raise ValueError(f"texture {raw_name!r} has no image data")
+        if has_alpha_flags is not None and index < len(has_alpha_flags):
+            has_alpha = bool(has_alpha_flags[index])
+        else:
+            has_alpha = _meaningful_alpha(image)
+        width, height = compute_target_dimensions(image.width, image.height, max_dim)
+        if compress:
+            levels_size = dxt_mip_chain_size(width, height, has_alpha, generate_mipmaps)
+        else:
+            levels_size = _rgba_mip_chain_size(width, height, generate_mipmaps)
+        total += _TEXTURE_NATIVE_OVERHEAD + levels_size
+    return total
+
+
 def _write_atomic(output_path: str, data: bytes) -> None:
     """Write bytes through a temp file in the target directory, then rename."""
     directory = os.path.dirname(os.path.abspath(output_path)) or "."
@@ -274,6 +340,12 @@ def write_txd_with_budget(
     if not textures:
         raise ValueError("a TexDictionary needs at least one texture")
 
+    has_alpha_flags: list[bool] = []
+    for raw_name, image in textures:
+        if image is None:
+            raise ValueError(f"texture {raw_name!r} has no image data")
+        has_alpha_flags.append(_meaningful_alpha(image))
+
     def _build(max_dim: int, generate_mipmaps: bool) -> bytes:
         return build_txd_bytes(
             textures,
@@ -285,38 +357,56 @@ def write_txd_with_budget(
             device_id=device_id,
         )
 
+    def _estimate(max_dim: int, generate_mipmaps: bool) -> int:
+        return estimate_txd_size_bytes(
+            textures,
+            max_dim=max_dim,
+            compress=True,
+            generate_mipmaps=generate_mipmaps,
+            has_alpha_flags=has_alpha_flags,
+        )
+
     warnings: list[str] = []
     ladder = (1024, 512, 256, 128, 64)
     smallest: tuple[int, int, bool] | None = None
 
-    for max_dim in ladder:
-        data = _build(max_dim, True)
-        size = len(data)
+    def _record_smallest(size: int, max_dim: int, mipmaps: bool) -> None:
+        nonlocal smallest
         if smallest is None or size < smallest[0]:
-            smallest = (size, max_dim, True)
-        if size <= max_size_bytes:
-            _write_atomic(output_path, data)
-            if max_dim < ladder[0]:
-                warnings.append(
-                    f"textures downscaled to {max_dim}x{max_dim} to fit the size budget"
-                )
-            return size, max_dim, warnings
+            smallest = (size, max_dim, mipmaps)
 
-        # Dropping the mip chain saves about a quarter at most, so only worth
-        # trying while the file is close to the budget.
-        if size <= max_size_bytes * 1.35:
-            data = _build(max_dim, False)
+    for max_dim in ladder:
+        estimated = _estimate(max_dim, True)
+        _record_smallest(estimated, max_dim, True)
+        if estimated <= max_size_bytes:
+            data = _build(max_dim, True)
             size = len(data)
-            if smallest is None or size < smallest[0]:
-                smallest = (size, max_dim, False)
             if size <= max_size_bytes:
                 _write_atomic(output_path, data)
                 if max_dim < ladder[0]:
                     warnings.append(
                         f"textures downscaled to {max_dim}x{max_dim} to fit the size budget"
                     )
-                warnings.append("mipmaps dropped to fit the size budget")
                 return size, max_dim, warnings
+            # A rare alpha-threshold flip after resizing can make the real file
+            # larger than estimated: keep walking down the ladder.
+
+        # Dropping the mip chain saves about a quarter at most, so only worth
+        # trying while the file is close to the budget.
+        if estimated <= max_size_bytes * 1.35:
+            estimated_no_mips = _estimate(max_dim, False)
+            _record_smallest(estimated_no_mips, max_dim, False)
+            if estimated_no_mips <= max_size_bytes:
+                data = _build(max_dim, False)
+                size = len(data)
+                if size <= max_size_bytes:
+                    _write_atomic(output_path, data)
+                    if max_dim < ladder[0]:
+                        warnings.append(
+                            f"textures downscaled to {max_dim}x{max_dim} to fit the size budget"
+                        )
+                    warnings.append("mipmaps dropped to fit the size budget")
+                    return size, max_dim, warnings
 
     # Nothing fit: emit the smallest attempt so the caller still gets a file.
     size, max_dim, mipmaps = smallest if smallest is not None else (0, ladder[-1], False)

@@ -26,6 +26,7 @@ from janeconverter.renderware import (
     RW_PRESETS,
     RwConvertResult,
     build_dff_bytes,
+    build_txd_bytes,
     convert_3d_to_renderware,
     encode_dxt1_rgba,
     encode_dxt5_rgba,
@@ -1114,6 +1115,174 @@ def test_texture_names_are_sanitized():
     assert sanitize_rw_name("C:\\some\\dir\\My Texture.PNG") == "My_Texture"
     assert sanitize_rw_name("") == "texture"
     assert len(sanitize_rw_name("x" * 80)) == 31
+
+
+# --- 2b. TXD size estimation and budget ladder ---------------------------
+
+
+def test_estimate_txd_size_bytes_matches_build_exactly():
+    from janeconverter.renderware.txd_writer import estimate_txd_size_bytes
+
+    cases = (
+        (
+            "opaque_square",
+            [("opaque", Image.new("RGB", (64, 64), (30, 90, 200)))],
+            512,
+            True,
+            True,
+        ),
+        (
+            "alpha_square",
+            [("alpha", Image.new("RGBA", (64, 64), (200, 40, 10, 80)))],
+            512,
+            True,
+            True,
+        ),
+        (
+            "opaque_nonsquare",
+            [("wide", Image.new("RGB", (128, 64), (10, 20, 30)))],
+            512,
+            True,
+            True,
+        ),
+        (
+            "alpha_nonsquare",
+            [("tall", Image.new("RGBA", (50, 100), (10, 20, 30, 90)))],
+            512,
+            True,
+            True,
+        ),
+        (
+            "small_odd",
+            [("odd", Image.new("RGB", (9, 5), (5, 6, 7)))],
+            512,
+            True,
+            True,
+        ),
+        (
+            "small_odd_alpha",
+            [("odd_alpha", Image.new("RGBA", (5, 9), (5, 6, 7, 120)))],
+            512,
+            True,
+            True,
+        ),
+        (
+            "downscaled_no_mipmaps",
+            [("big", Image.new("RGB", (256, 192), (90, 90, 90)))],
+            128,
+            True,
+            False,
+        ),
+        (
+            "uncompressed",
+            [("raw", Image.new("RGB", (32, 16), (1, 2, 3)))],
+            512,
+            False,
+            True,
+        ),
+        (
+            "multi_texture",
+            [
+                ("wide_opaque", Image.new("RGB", (96, 48), (10, 20, 30))),
+                ("alpha", Image.new("RGBA", (64, 64), (200, 40, 10, 80))),
+                ("opaque_rgba", Image.new("RGBA", (32, 32), (10, 10, 10, 255))),
+                ("odd_alpha", Image.new("RGBA", (9, 5), (5, 6, 7, 120))),
+            ],
+            256,
+            True,
+            True,
+        ),
+    )
+
+    for label, textures, max_dim, compress, generate_mipmaps in cases:
+        estimated = estimate_txd_size_bytes(
+            textures, max_dim, compress=compress, generate_mipmaps=generate_mipmaps
+        )
+        built = len(
+            build_txd_bytes(
+                textures,
+                max_dim=max_dim,
+                compress=compress,
+                generate_mipmaps=generate_mipmaps,
+            )
+        )
+        assert estimated == built, label
+
+
+def test_write_txd_with_budget_skips_wasted_dxt_passes(tmp_path, monkeypatch):
+    from janeconverter.renderware import txd_writer as txd_writer_module
+
+    # 41 x 512 textures (21 opaque, 20 translucent) with a 3.2 MiB budget:
+    # the 1024/512 rungs estimate far above the budget, so only 256 compresses.
+    textures = []
+    for index in range(41):
+        if index % 2 == 0:
+            textures.append(
+                (f"opaque_{index}", Image.new("RGB", (512, 512), (30, 90 + index % 5, 200)))
+            )
+        else:
+            textures.append(
+                (f"alpha_{index}", Image.new("RGBA", (512, 512), (200, 40, 10, 80)))
+            )
+
+    dxt1_calls: list[tuple[int, int]] = []
+    dxt5_calls: list[tuple[int, int]] = []
+    original_dxt1 = txd_writer_module.encode_dxt1_rgba
+    original_dxt5 = txd_writer_module.encode_dxt5_rgba
+
+    def spy_dxt1(rgba, width, height):
+        dxt1_calls.append((width, height))
+        return original_dxt1(rgba, width, height)
+
+    def spy_dxt5(rgba, width, height):
+        dxt5_calls.append((width, height))
+        return original_dxt5(rgba, width, height)
+
+    monkeypatch.setattr(txd_writer_module, "encode_dxt1_rgba", spy_dxt1)
+    monkeypatch.setattr(txd_writer_module, "encode_dxt5_rgba", spy_dxt5)
+
+    budget = int(3.2 * 1024 * 1024)
+    txd_path = str(tmp_path / "budget.txd")
+    size, max_dim, warnings = write_txd_with_budget(textures, txd_path, budget)
+
+    assert max_dim == 256
+    assert size <= budget
+    assert warnings == ["textures downscaled to 256x256 to fit the size budget"]
+    # The winning 256 rung with mipmaps encodes 9 levels per texture, and no
+    # higher-resolution pass (1024 or 512) ever runs through DXT compression.
+    assert len(dxt1_calls) == 21 * 9
+    assert len(dxt5_calls) == 20 * 9
+    assert all(width <= 256 and height <= 256 for width, height in dxt1_calls + dxt5_calls)
+    assert not any(width > 256 or height > 256 for width, height in dxt1_calls + dxt5_calls)
+
+    with open(txd_path, "rb") as handle:
+        written = handle.read()
+    expected = build_txd_bytes(
+        textures, max_dim=256, compress=True, generate_mipmaps=True
+    )
+    assert written == expected
+    assert size == len(expected)
+
+
+def test_write_txd_with_budget_output_matches_direct_build(tmp_path):
+    opaque = Image.new("RGB", (600, 600), (7, 90, 200))
+    translucent = Image.new("RGBA", (400, 300), (120, 200, 255, 80))
+    textures = [("opaque", opaque), ("glass", translucent)]
+
+    # Between the 256 and 512 estimates, so 512 must be skipped entirely.
+    from janeconverter.renderware.txd_writer import estimate_txd_size_bytes
+
+    budget = estimate_txd_size_bytes(textures, 256, True, True) + 123
+    txd_path = str(tmp_path / "direct.txd")
+    size, max_dim, warnings = write_txd_with_budget(textures, txd_path, budget)
+
+    assert max_dim == 256
+    assert warnings == ["textures downscaled to 256x256 to fit the size budget"]
+    with open(txd_path, "rb") as handle:
+        written = handle.read()
+    expected = build_txd_bytes(textures, max_dim=256, compress=True, generate_mipmaps=True)
+    assert written == expected
+    assert size == len(expected)
 
 
 # --- 3. native parsers ----------------------------------------------------
