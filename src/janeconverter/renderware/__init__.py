@@ -42,6 +42,7 @@ from .converter import (
 from .dff_writer import (
     build_dff_bytes,
     decimate_mesh_simple,
+    estimate_dff_size_bytes,
     write_dff_with_budget,
 )
 from .dxt import (
@@ -89,6 +90,7 @@ __all__ = [
     "inspect_rw_file",
     # writers
     "build_dff_bytes",
+    "estimate_dff_size_bytes",
     "build_txd_bytes",
     "write_dff_with_budget",
     "write_txd_with_budget",

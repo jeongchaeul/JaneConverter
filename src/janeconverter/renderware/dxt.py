@@ -37,6 +37,11 @@ _COLOR_INDEX = (1, 3, 2, 0)
 # Projection bucket -> DXT5 alpha index: 0 is a0, 7 is a1, 1..6 the blends
 # counted back from a1.
 _ALPHA_INDEX = (0, 7, 6, 5, 4, 3, 2, 1)
+# Constant alpha block: a0 == a1 keeps the exact value at index 0.
+_FLAT_ALPHA_BLOCK = tuple(
+    _ALPHA_HEAD_STRUCT.pack(value, value) + b"\x00\x00\x00\x00\x00\x00"
+    for value in range(256)
+)
 
 
 def nearest_power_of_two(val: int, max_dim: int = 1024, min_dim: int = 16) -> int:
@@ -140,6 +145,13 @@ def _color_block(
     _pack=_BLOCK_STRUCT.pack,
 ) -> bytes:
     """Encode one 4x4 block as an 8 byte DXT1 colour block."""
+    if r0 == r1 == r2 == r3:
+        pixel = r0[:4]
+        if r0 == pixel * 4:
+            # Uniform block: every pixel is the same colour, so c0 == c1
+            # selects the exact colour at index 0 without the channel work.
+            c = (_to5[pixel[0]] << 11) | (_to6[pixel[1]] << 5) | _to5[pixel[2]]
+            return _pack(c, c, 0)
     # Gather each channel into a contiguous 16 byte strand: 4 rows x 4 pixels.
     rs = r0[0::4] + r1[0::4] + r2[0::4] + r3[0::4]
     gs = r0[1::4] + r1[1::4] + r2[1::4] + r3[1::4]
@@ -187,14 +199,19 @@ def _alpha_block(
     r3: bytes,
     _alpha_index=_ALPHA_INDEX,
     _pack_head=_ALPHA_HEAD_STRUCT.pack,
+    _flat_alpha=_FLAT_ALPHA_BLOCK,
 ) -> bytes:
     """Encode one 4x4 block as an 8 byte DXT5 alpha block."""
+    if r0 == r1 == r2 == r3:
+        pixel = r0[:4]
+        if r0 == pixel * 4:
+            return _flat_alpha[pixel[3]]
     a = r0[3::4] + r1[3::4] + r2[3::4] + r3[3::4]
     amax = max(a)
     amin = min(a)
     if amax == amin:
         # Single alpha value: a0 == a1 keeps the exact value at index 0.
-        return _pack_head(amax, amax) + b"\x00\x00\x00\x00\x00\x00"
+        return _flat_alpha[amax]
 
     scale = (7 << 16) // (amax - amin)
     bits = 0
@@ -323,10 +340,19 @@ def prepare_texture_mipmaps(
     if image is None:
         raise ValueError("image is required")
 
-    converted = image.convert("RGBA")
+    # Pillow's Lanczos resize works channel by channel, so an RGB source can
+    # be resized first and expanded to RGBA afterwards: same bytes, one fewer
+    # full resolution copy and a three channel resample.
+    deferred_rgba = image.mode == "RGB"
+    if image.mode == "RGBA" or deferred_rgba:
+        converted = image
+    else:
+        converted = image.convert("RGBA")
     target_w, target_h = compute_target_dimensions(converted.width, converted.height, max_dim)
     if (target_w, target_h) != converted.size:
         converted = converted.resize((target_w, target_h), Image.LANCZOS)
+    if deferred_rgba:
+        converted = converted.convert("RGBA")
 
     has_alpha = _meaningful_alpha(converted)
     levels = [converted.tobytes()]

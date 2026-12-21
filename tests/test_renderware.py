@@ -28,8 +28,10 @@ from janeconverter.renderware import (
     build_dff_bytes,
     build_txd_bytes,
     convert_3d_to_renderware,
+    decimate_mesh_simple,
     encode_dxt1_rgba,
     encode_dxt5_rgba,
+    estimate_dff_size_bytes,
     get_rw_preset,
     inspect_rw_file,
     nearest_power_of_two,
@@ -1283,6 +1285,222 @@ def test_write_txd_with_budget_output_matches_direct_build(tmp_path):
     expected = build_txd_bytes(textures, max_dim=256, compress=True, generate_mipmaps=True)
     assert written == expected
     assert size == len(expected)
+
+
+# --- 2c. DFF size estimation, decimation and flat DXT blocks -------------
+
+
+def test_estimate_dff_size_bytes_matches_build_exactly():
+    legacy = RW_VERSION_GTA3
+    textured = make_grid_mesh("probe", size=6, texture_name="probe_tex")
+    plain = make_grid_mesh("plain", size=5, texture_name="")
+    colored = make_grid_mesh("colored", size=5, texture_name="col")
+    colored.vertex_colors = [
+        (index % 256, (index * 2) % 256, (index * 3) % 256, 255)
+        for index in range(colored.vertex_count)
+    ]
+    bare = MeshData(
+        name="bare",
+        vertices=[(float(i), float(i % 3), float(i % 5)) for i in range(30)],
+        normals=[],
+        uvs=[],
+        # Degenerate, out-of-range and short faces must be ignored by both.
+        faces=[(0, 1, 2, 0), (1, 2, 3, 2), (0, 0, 2, 0), (1, 2, 40, 0), (2, 3)],
+        materials=[],
+    )
+    multi = make_grid_mesh("multi", size=5, texture_name="t0")
+    multi.materials = [
+        MeshMaterial(name="a", texture_name="t0"),
+        MeshMaterial(name="b", texture_path="dir/b_tex.png"),
+        MeshMaterial(name="c"),
+    ]
+    multi.faces = [
+        (a, b, c, (a + b) % 5) for a, b, c, _material in multi.faces
+    ]
+
+    for version in (RW_VERSION_GTASA, RW_VERSION_GTAVC, legacy):
+        for mesh in (textured, plain, colored, bare, multi):
+            assert estimate_dff_size_bytes(mesh, version) == len(
+                build_dff_bytes(mesh, version)
+            ), (mesh.name, version)
+
+
+def test_decimate_mesh_simple_is_deterministic_and_keeps_first_vertex_color():
+    mesh = make_grid_mesh("dense", size=9)
+    mesh.vertex_colors = [
+        (index, (index * 2) % 256, (index * 3) % 256, 255)
+        for index in range(mesh.vertex_count)
+    ]
+    original_colors = dict(zip(mesh.vertices, mesh.vertex_colors))
+
+    first = decimate_mesh_simple(mesh, 0.4)
+    second = decimate_mesh_simple(mesh, 0.4)
+    assert first == second
+    assert 3 <= first.vertex_count < mesh.vertex_count
+    assert first.triangle_count > 0
+    assert first.vertex_colors is not None
+    assert len(first.vertex_colors) == first.vertex_count
+    for vertex, color in zip(first.vertices, first.vertex_colors):
+        # The colour belongs to the representative vertex of the cluster.
+        assert color == original_colors[vertex]
+    for face in first.faces:
+        assert all(0 <= face[index] < first.vertex_count for index in range(3))
+
+
+def test_write_dff_with_budget_uses_estimator_and_stays_valid(tmp_path, monkeypatch):
+    from janeconverter.renderware import dff_writer
+
+    mesh = make_grid_mesh("dense", size=120, texture_name="dense_tex")
+    dff_path = str(tmp_path / "estimated.dff")
+    budget = 96 * 1024
+
+    calls: list[int] = []
+    original_build = dff_writer.build_dff_bytes
+
+    def spy_build(candidate, rw_version=RW_VERSION_GTASA):
+        calls.append(len(candidate.vertices))
+        return original_build(candidate, rw_version)
+
+    monkeypatch.setattr(dff_writer, "build_dff_bytes", spy_build)
+    size, ratio, vertices, triangles, warnings = write_dff_with_budget(
+        mesh, dff_path, budget
+    )
+
+    assert size == os.path.getsize(dff_path)
+    assert size <= budget
+    assert ratio < 1.0
+    assert vertices < mesh.vertex_count
+    assert triangles > 0
+    assert warnings == []
+    # Rejected intermediate decimations are measured, not serialized.
+    assert calls == [vertices]
+    info = inspect_rw_file(dff_path)
+    assert info.errors == []
+    assert info.is_gtasa_compatible is True
+    assert info.vertex_count == vertices
+    assert info.triangle_count == triangles
+
+
+def _reference_dxt_encode(rgba: bytes, width: int, height: int, has_alpha: bool) -> bytes:
+    """Pre-fast-path DXT encoder used to pin the block output bit for bit."""
+    from janeconverter.renderware.dxt import (
+        _ALPHA_HEAD_STRUCT,
+        _ALPHA_INDEX,
+        _BLOCK_STRUCT,
+        _COLOR_INDEX,
+        _EXPAND5,
+        _EXPAND6,
+        _TO5,
+        _TO6,
+    )
+
+    stride = width * 4
+    blocks_w = (width + 3) // 4
+    blocks_h = (height + 3) // 4
+    out = bytearray()
+    for by in range(blocks_h):
+        for bx in range(blocks_w):
+            rows = []
+            for dy in range(4):
+                y = min(by * 4 + dy, height - 1)
+                row = bytearray()
+                for dx in range(4):
+                    x = min(bx * 4 + dx, width - 1)
+                    offset = y * stride + x * 4
+                    row += rgba[offset : offset + 4]
+                rows.append(bytes(row))
+            r0, r1, r2, r3 = rows
+
+            if has_alpha:
+                a = r0[3::4] + r1[3::4] + r2[3::4] + r3[3::4]
+                amax = max(a)
+                amin = min(a)
+                if amax == amin:
+                    out += _ALPHA_HEAD_STRUCT.pack(amax, amax) + b"\x00" * 6
+                else:
+                    scale = (7 << 16) // (amax - amin)
+                    bits = 0
+                    shift = 0
+                    for value in a:
+                        q = (((value - amin) * scale) + 0x8000) >> 16
+                        q = 7 if q > 7 else 0 if q < 0 else q
+                        bits |= _ALPHA_INDEX[q] << shift
+                        shift += 3
+                    out += _ALPHA_HEAD_STRUCT.pack(amax, amin) + bits.to_bytes(6, "little")
+
+            rs = r0[0::4] + r1[0::4] + r2[0::4] + r3[0::4]
+            gs = r0[1::4] + r1[1::4] + r2[1::4] + r3[1::4]
+            bs = r0[2::4] + r1[2::4] + r2[2::4] + r3[2::4]
+            c0 = (_TO5[max(rs)] << 11) | (_TO6[max(gs)] << 5) | _TO5[max(bs)]
+            c1 = (_TO5[min(rs)] << 11) | (_TO6[min(gs)] << 5) | _TO5[min(bs)]
+            if c0 < c1:
+                c0, c1 = c1, c0
+            if c0 == c1:
+                out += _BLOCK_STRUCT.pack(c0, c1, 0)
+                continue
+            er0 = _EXPAND5[c0 >> 11]
+            eg0 = _EXPAND6[(c0 >> 5) & 0x3F]
+            eb0 = _EXPAND5[c0 & 0x1F]
+            er1 = _EXPAND5[c1 >> 11]
+            eg1 = _EXPAND6[(c1 >> 5) & 0x3F]
+            eb1 = _EXPAND5[c1 & 0x1F]
+            dr = er0 - er1
+            dg = eg0 - eg1
+            db = eb0 - eb1
+            denom = dr * dr + dg * dg + db * db
+            bits = 0
+            if denom:
+                scale = (3 << 16) // denom
+                for i in range(16):
+                    t = (
+                        ((rs[i] - er1) * dr + (gs[i] - eg1) * dg + (bs[i] - eb1) * db)
+                        * scale
+                    ) >> 16
+                    t = 3 if t > 3 else 0 if t < 0 else t
+                    bits |= _COLOR_INDEX[t] << (i << 1)
+            out += _BLOCK_STRUCT.pack(c0, c1, bits)
+    return bytes(out)
+
+
+def test_flat_dxt_block_fast_path_is_bit_identical():
+    solid = Image.new("RGBA", (32, 32), (37, 129, 211, 255))
+    translucent = Image.new("RGBA", (32, 32), (200, 40, 10, 80))
+
+    gradient = Image.new("RGBA", (32, 32))
+    gradient_pixels = gradient.load()
+    for y in range(32):
+        for x in range(32):
+            gradient_pixels[x, y] = (
+                (x * 8) % 256,
+                (y * 8) % 256,
+                (x + y) * 4 % 256,
+                (x * 7) % 256,
+            )
+
+    mixed = Image.new("RGBA", (24, 24), (245, 235, 220, 255))
+    mixed_pixels = mixed.load()
+    for y in range(24):
+        for x in range(24):
+            if 8 <= x < 20 and 8 <= y < 16:
+                mixed_pixels[x, y] = (40, 60, 120, 255)
+            elif x >= 16 and y >= 16:
+                mixed_pixels[x, y] = (x * 9 % 256, y * 11 % 256, 30, (x + y) * 5 % 256)
+
+    for image in (solid, translucent, gradient, mixed):
+        rgba = image.tobytes()
+        width, height = image.size
+        assert encode_dxt1_rgba(rgba, width, height) == _reference_dxt_encode(
+            rgba, width, height, False
+        )
+        assert encode_dxt5_rgba(rgba, width, height) == _reference_dxt_encode(
+            rgba, width, height, True
+        )
+
+    # Solid 4x4 block takes the uniform fast path exactly.
+    flat = bytes((37, 129, 211, 255)) * 16
+    c0, c1, bits = struct.unpack("<HHI", encode_dxt1_rgba(flat, 4, 4))
+    assert c0 == c1
+    assert bits == 0
 
 
 # --- 3. native parsers ----------------------------------------------------

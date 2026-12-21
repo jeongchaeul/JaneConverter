@@ -89,6 +89,15 @@ def _pack_floats(values) -> bytes:
     return packed.tobytes()
 
 
+_IDENTITY_FRAME_BYTES = _pack_floats(
+    (1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0)
+)
+
+
+def _align4(value: int) -> int:
+    return (value + 3) & ~3
+
+
 def _pack_u16(values) -> bytes:
     packed = array("H", values)
     if sys.byteorder != "little":
@@ -124,10 +133,25 @@ def _pack_colors(colors: list[tuple[int, int, int, int]]) -> bytes:
     offset = 0
     for color in colors:
         red, green, blue, alpha = color
-        out[offset] = _clamp_byte(red)
-        out[offset + 1] = _clamp_byte(green)
-        out[offset + 2] = _clamp_byte(blue)
-        out[offset + 3] = _clamp_byte(alpha)
+        if (
+            type(red) is int
+            and type(green) is int
+            and type(blue) is int
+            and type(alpha) is int
+            and 0 <= red <= 255
+            and 0 <= green <= 255
+            and 0 <= blue <= 255
+            and 0 <= alpha <= 255
+        ):
+            out[offset] = red
+            out[offset + 1] = green
+            out[offset + 2] = blue
+            out[offset + 3] = alpha
+        else:
+            out[offset] = _clamp_byte(red)
+            out[offset + 1] = _clamp_byte(green)
+            out[offset + 2] = _clamp_byte(blue)
+            out[offset + 3] = _clamp_byte(alpha)
         offset += 4
     return bytes(out)
 
@@ -145,11 +169,18 @@ def _compute_normals(vertices, faces) -> list[tuple[float, float, float]]:
         nx = uy * vz - uz * vy
         ny = uz * vx - ux * vz
         nz = ux * vy - uy * vx
-        for index in (v0, v1, v2):
-            target = accumulators[index]
-            target[0] += nx
-            target[1] += ny
-            target[2] += nz
+        target = accumulators[v0]
+        target[0] += nx
+        target[1] += ny
+        target[2] += nz
+        target = accumulators[v1]
+        target[0] += nx
+        target[1] += ny
+        target[2] += nz
+        target = accumulators[v2]
+        target[0] += nx
+        target[1] += ny
+        target[2] += nz
 
     normals: list[tuple[float, float, float]] = []
     for nx, ny, nz in accumulators:
@@ -179,15 +210,49 @@ def _build_geometry(mesh: MeshData, rw_version: int) -> bytes:
             f"{MAX_VERTICES_PER_GEOMETRY}"
         )
 
-    positions = [(_finite(v[0]), _finite(v[1]), _finite(v[2])) for v in mesh.vertices]
+    isfinite = math.isfinite
+    verts = mesh.vertices
+    # Keep the caller's tuples when every coordinate is already finite; only
+    # rebuild the list when a NaN or infinity actually needs a fallback.
+    for vertex in verts:
+        if not (isfinite(vertex[0]) and isfinite(vertex[1]) and isfinite(vertex[2])):
+            positions = [
+                (
+                    v[0] if isfinite(v[0]) else 0.0,
+                    v[1] if isfinite(v[1]) else 0.0,
+                    v[2] if isfinite(v[2]) else 0.0,
+                )
+                for v in verts
+            ]
+            break
+    else:
+        positions = verts
 
     if len(mesh.normals) == vertex_count:
-        normals = [(_finite(n[0]), _finite(n[1]), _finite(n[2])) for n in mesh.normals]
+        raw_normals = mesh.normals
+        for normal in raw_normals:
+            if not (
+                isfinite(normal[0])
+                and isfinite(normal[1])
+                and isfinite(normal[2])
+            ):
+                normals = [
+                    (
+                        n[0] if isfinite(n[0]) else 0.0,
+                        n[1] if isfinite(n[1]) else 0.0,
+                        n[2] if isfinite(n[2]) else 0.0,
+                    )
+                    for n in raw_normals
+                ]
+                break
+        else:
+            normals = raw_normals
     else:
         normals = []
 
     face_material_count = max(1, len(mesh.materials))
     triangles: list[tuple[int, int, int, int]] = []
+    append_triangle = triangles.append
     for face in mesh.faces:
         if len(face) < 4:
             continue
@@ -199,7 +264,7 @@ def _build_geometry(mesh: MeshData, rw_version: int) -> bytes:
         material_index = int(material)
         if material_index < 0 or material_index >= face_material_count:
             material_index = 0
-        triangles.append((v0, v1, v2, material_index))
+        append_triangle((v0, v1, v2, material_index))
 
     if not triangles:
         raise ValueError("mesh has no usable triangles")
@@ -208,7 +273,19 @@ def _build_geometry(mesh: MeshData, rw_version: int) -> bytes:
         normals = _compute_normals(positions, triangles)
 
     if len(mesh.uvs) == vertex_count:
-        uvs = [(_finite(uv[0]), _finite(uv[1])) for uv in mesh.uvs]
+        raw_uvs = mesh.uvs
+        for uv in raw_uvs:
+            if not (isfinite(uv[0]) and isfinite(uv[1])):
+                uvs = [
+                    (
+                        pair[0] if isfinite(pair[0]) else 0.0,
+                        pair[1] if isfinite(pair[1]) else 0.0,
+                    )
+                    for pair in raw_uvs
+                ]
+                break
+        else:
+            uvs = raw_uvs
     else:
         uvs = [(0.0, 0.0)] * vertex_count
 
@@ -217,18 +294,35 @@ def _build_geometry(mesh: MeshData, rw_version: int) -> bytes:
     else:
         # Opaque white: SA multiplies prelit colour into the vertex, so black
         # here would render the model invisible.
-        colors = [(255, 255, 255, 255)] * vertex_count
+        colors = None
 
     # Bounding sphere from the bounding box centre.
-    xs = [p[0] for p in positions]
-    ys = [p[1] for p in positions]
-    zs = [p[2] for p in positions]
-    cx = (min(xs) + max(xs)) * 0.5
-    cy = (min(ys) + max(ys)) * 0.5
-    cz = (min(zs) + max(zs)) * 0.5
+    first = positions[0]
+    min_x = max_x = first[0]
+    min_y = max_y = first[1]
+    min_z = max_z = first[2]
+    for x, y, z in positions:
+        if x < min_x:
+            min_x = x
+        elif x > max_x:
+            max_x = x
+        if y < min_y:
+            min_y = y
+        elif y > max_y:
+            max_y = y
+        if z < min_z:
+            min_z = z
+        elif z > max_z:
+            max_z = z
+    cx = (min_x + max_x) * 0.5
+    cy = (min_y + max_y) * 0.5
+    cz = (min_z + max_z) * 0.5
     radius = 0.0
     for x, y, z in positions:
-        distance = (x - cx) ** 2 + (y - cy) ** 2 + (z - cz) ** 2
+        dx = x - cx
+        dy = y - cy
+        dz = z - cz
+        distance = dx * dx + dy * dy + dz * dz
         if distance > radius:
             radius = distance
     radius = math.sqrt(radius) if radius > 0.0 else 1e-4
@@ -240,22 +334,28 @@ def _build_geometry(mesh: MeshData, rw_version: int) -> bytes:
     # bytes and no third party parser can read the vertices any more.
     if has_surface_properties(rw_version):
         body += struct.pack("<fff", 1.0, 0.0, 1.0)
-    body += _pack_colors(colors)
+    if colors is None:
+        body += b"\xff" * (4 * vertex_count)
+    else:
+        body += _pack_colors(colors)
 
     # RenderWare stores V from the top left, the mesh side is OpenGL style.
     flat_uvs: list[float] = []
+    append_uv = flat_uvs.append
     for u, v in uvs:
-        flat_uvs.append(u)
-        flat_uvs.append(1.0 - v)
+        append_uv(u)
+        append_uv(1.0 - v)
     body += _pack_floats(flat_uvs)
 
-    corners: list[int] = []
+    corners = [0] * (len(triangles) * 4)
+    offset = 0
     for v0, v1, v2, material_index in triangles:
         # Fixed RenderWare order: vertex2, vertex1, material, vertex3.
-        corners.append(v1)
-        corners.append(v0)
-        corners.append(material_index)
-        corners.append(v2)
+        corners[offset] = v1
+        corners[offset + 1] = v0
+        corners[offset + 2] = material_index
+        corners[offset + 3] = v2
+        offset += 4
     body += _pack_u16(corners)
 
     # Morph target 0: bounding sphere, presence flags, then the vertex data.
@@ -263,17 +363,19 @@ def _build_geometry(mesh: MeshData, rw_version: int) -> bytes:
     body += struct.pack("<II", 1, 1)  # has_vertices, has_normals
 
     flat_positions: list[float] = []
+    append_position = flat_positions.append
     for x, y, z in positions:
-        flat_positions.append(x)
-        flat_positions.append(y)
-        flat_positions.append(z)
+        append_position(x)
+        append_position(y)
+        append_position(z)
     body += _pack_floats(flat_positions)
 
     flat_normals: list[float] = []
+    append_normal = flat_normals.append
     for nx, ny, nz in normals:
-        flat_normals.append(nx)
-        flat_normals.append(ny)
-        flat_normals.append(nz)
+        append_normal(nx)
+        append_normal(ny)
+        append_normal(nz)
     body += _pack_floats(flat_normals)
 
     parts = [
@@ -364,7 +466,7 @@ def _build_frame_list(frame_names: list[str], rw_version: int) -> bytes:
     frames = bytearray()
     for index, _name in enumerate(frame_names):
         # Identity 3x3 rotation (right, up, at) then zero translation.
-        frames += _pack_floats((1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0))
+        frames += _IDENTITY_FRAME_BYTES
         frames += struct.pack("<i", -1 if index == 0 else index - 1)
         frames += struct.pack("<I", 0)  # matrix flags
 
@@ -383,6 +485,88 @@ def _build_atomic(rw_version: int) -> bytes:
     body = _chunk(RW_STRUCT, struct.pack("<IIII", 1, 0, RPATOMIC_SA_DEFAULT, 0), rw_version)
     body += _chunk(RW_EXTENSION, b"", rw_version)
     return _chunk(RW_ATOMIC, body, rw_version)
+
+
+def _string_chunk_size(text: str) -> int:
+    """Byte length ``_string_chunk`` produces for ``text``."""
+    return 12 + _align4(len(text.encode("ascii", "replace")) + 1)
+
+
+def _material_total_size(material: MeshMaterial) -> int:
+    """Byte length ``_build_material`` produces for one material."""
+    # Material chunk header (12) + struct chunk (40) + extension chunk (12).
+    total = 64
+    texture_name = _material_texture_name(material)
+    if texture_name:
+        # Texture chunk: header (12) + struct chunk (16) + name string chunk +
+        # empty mask string chunk (16) + extension chunk (12).
+        total += 56 + _string_chunk_size(texture_name)
+    return total
+
+
+def estimate_dff_size_bytes(mesh: MeshData, rw_version: int = RW_VERSION_GTASA) -> int:
+    """Return the exact byte length ``build_dff_bytes`` produces for ``mesh``.
+
+    Linear in the mesh counts (vertices, triangles, materials, frame names and
+    BinMeshPLG splits), so the size budget ladder can reject an oversized
+    decimation without packing floats, colours or triangle indices. Mirrors the
+    chunk overhead and 4 byte alignment of the writer byte for byte.
+    """
+    if mesh is None:
+        raise ValueError("mesh is required")
+    vertex_count = len(mesh.vertices)
+    if vertex_count == 0:
+        raise ValueError("mesh has no vertices")
+    if vertex_count > MAX_VERTICES_PER_GEOMETRY:
+        raise ValueError(
+            f"mesh has {vertex_count} vertices, RenderWare geometry structs hold at most "
+            f"{MAX_VERTICES_PER_GEOMETRY}"
+        )
+
+    face_material_count = max(1, len(mesh.materials))
+    triangle_count = 0
+    split_materials: set[int] = set()
+    for face in mesh.faces:
+        if len(face) < 4:
+            continue
+        v0, v1, v2, material = face[0], face[1], face[2], face[3]
+        if not (0 <= v0 < vertex_count and 0 <= v1 < vertex_count and 0 <= v2 < vertex_count):
+            continue
+        if v0 == v1 or v1 == v2 or v0 == v2:
+            continue
+        triangle_count += 1
+        material_index = int(material)
+        if material_index < 0 or material_index >= face_material_count:
+            material_index = 0
+        split_materials.add(material_index)
+    if triangle_count == 0:
+        raise ValueError("mesh has no usable triangles")
+
+    # Geometry struct chunk: header + fixed body + surface properties (RW < 3.4)
+    # + colours, UVs, triangles, morph target and vertices.
+    geometry_struct = 12 + 40 + (12 if has_surface_properties(rw_version) else 0)
+    geometry_struct += 36 * vertex_count + 8 * triangle_count
+
+    materials = mesh.materials or [_DEFAULT_MATERIAL]
+    material_list = 28 + 4 * len(materials)
+    for material in materials:
+        material_list += _material_total_size(material)
+
+    # BinMeshPLG chunk plus the Geometry extension chunk that wraps it.
+    bin_mesh = 24 + 8 * len(split_materials) + 12 * triangle_count
+    geometry_extension = 12 + bin_mesh
+    geometry = 12 + geometry_struct + material_list + geometry_extension
+    geometry_list = 28 + geometry
+
+    frame_names = [_sanitize_name(mesh.name, ""), _sanitize_name(mesh.name, "_mesh")]
+    frame_list = 140
+    for name in frame_names:
+        frame_list += 12 + _string_chunk_size(name)
+
+    # Clump payload: struct chunk (24) + frame list + geometry list + atomic
+    # chunk (52) + top level extension (12). Every member is 4 byte aligned.
+    payload = 24 + frame_list + geometry_list + 52 + 12
+    return 12 + payload
 
 
 def build_dff_bytes(mesh: MeshData, rw_version: int = RW_VERSION_GTASA) -> bytes:
@@ -422,38 +606,94 @@ def decimate_mesh_simple(mesh: MeshData, ratio: float) -> MeshData:
         return mesh
 
     target = max(3, int(len(mesh.vertices) * ratio))
-    extents = [max(v[i] for v in mesh.vertices) - min(v[i] for v in mesh.vertices) for i in range(3)]
-    extent = max(extents) if extents else 0.0
+    sqrt = math.sqrt
+    floor = math.floor
+    verts = mesh.vertices
+    vert_iter = iter(verts)
+    first = next(vert_iter)
+    min_x = max_x = first[0]
+    min_y = max_y = first[1]
+    min_z = max_z = first[2]
+    for vertex in vert_iter:
+        x, y, z = vertex[0], vertex[1], vertex[2]
+        if x < min_x:
+            min_x = x
+        elif x > max_x:
+            max_x = x
+        if y < min_y:
+            min_y = y
+        elif y > max_y:
+            max_y = y
+        if z < min_z:
+            min_z = z
+        elif z > max_z:
+            max_z = z
+    extent = max(max_x - min_x, max_y - min_y, max_z - min_z)
     if extent <= 0.0:
         return mesh
 
-    cell = max(extent / max(math.sqrt(target), 1.0) * 0.5, 1e-6)
-    best: tuple[float, dict, list] | None = None
-    for _attempt in range(24):
+    def _cluster_pass(cell_value: float):
+        inv_cell = 1.0 / cell_value
         clusters: dict[tuple[int, int, int], int] = {}
-        new_indices: list[int] = []
-        for position in mesh.vertices:
+        indices: list[int] = []
+        append = indices.append
+        get = clusters.get
+        for position in verts:
             key = (
-                math.floor(position[0] / cell),
-                math.floor(position[1] / cell),
-                math.floor(position[2] / cell),
+                floor(position[0] * inv_cell),
+                floor(position[1] * inv_cell),
+                floor(position[2] * inv_cell),
             )
-            index = clusters.get(key)
+            index = get(key)
             if index is None:
                 index = len(clusters)
                 clusters[key] = index
-            new_indices.append(index)
-        if best is None or len(clusters) <= target:
-            best = (cell, clusters, new_indices)
-            if len(clusters) <= target:
-                break
-        cell *= 1.25
+            append(index)
+        return len(clusters), clusters, indices
 
-    if best is None:
-        return mesh
+    # A triangulated surface covers two dimensions, so the cluster count falls
+    # as 1/cell^2 and extent / sqrt(target) lands on the ratio in one pass for
+    # evenly distributed meshes instead of overshooting by 2x per axis.
+    cell = max(extent / max(sqrt(target), 1.0), 1e-6)
+    count, clusters, new_indices = _cluster_pass(cell)
+    best: tuple[float, dict, list] = (cell, clusters, new_indices)
+    if count > target:
+        lower_cell = cell
+        upper_cell = None
+        upper_result = None
+        for _attempt in range(12):
+            # Scale by the measured excess; sqrt converges in one or two
+            # passes on surface meshes and still grows geometrically on clouds.
+            scale = sqrt(count / target)
+            if scale < 1.05:
+                scale = 1.05
+            next_cell = cell * scale
+            count, clusters, new_indices = _cluster_pass(next_cell)
+            cell = next_cell
+            if count <= target:
+                upper_cell = cell
+                upper_result = (count, clusters, new_indices)
+                break
+            lower_cell = cell
+            best = (cell, clusters, new_indices)
+        if upper_result is not None:
+            # Tighten the bracket between the last over-target cell and the
+            # first fitting one so the result stays close to the target ratio.
+            best = (upper_cell, upper_result[1], upper_result[2])
+            for _attempt in range(4):
+                middle = (lower_cell + upper_cell) * 0.5
+                count, clusters, new_indices = _cluster_pass(middle)
+                if count <= target:
+                    upper_cell = middle
+                    best = (middle, clusters, new_indices)
+                else:
+                    lower_cell = middle
+                if upper_cell - lower_cell <= upper_cell * 0.08:
+                    break
+
     _cell, clusters, new_indices = best
     new_count = len(clusters)
-    if new_count >= len(mesh.vertices):
+    if new_count >= len(verts):
         return mesh
 
     # Collapse the parallel arrays through the cluster representatives.
@@ -461,45 +701,50 @@ def decimate_mesh_simple(mesh: MeshData, ratio: float) -> MeshData:
     new_normals: list[tuple[float, float, float]] = [(0.0, 0.0, 1.0)] * new_count
     new_uvs: list[tuple[float, float]] = [(0.0, 0.0)] * new_count
     filled = [False] * new_count
-    source_normals = mesh.normals if len(mesh.normals) == len(mesh.vertices) else None
-    source_uvs = mesh.uvs if len(mesh.uvs) == len(mesh.vertices) else None
+    source_normals = mesh.normals if len(mesh.normals) == len(verts) else None
+    source_uvs = mesh.uvs if len(mesh.uvs) == len(verts) else None
+    source_colors = (
+        mesh.vertex_colors
+        if mesh.vertex_colors and len(mesh.vertex_colors) == len(verts)
+        else None
+    )
+    colors = [(0, 0, 0, 255)] * new_count if source_colors is not None else None
 
     for old_index, new_index in enumerate(new_indices):
         if filled[new_index]:
             continue
         filled[new_index] = True
-        new_vertices[new_index] = mesh.vertices[old_index]
+        new_vertices[new_index] = verts[old_index]
         if source_normals is not None:
             new_normals[new_index] = source_normals[old_index]
         if source_uvs is not None:
             new_uvs[new_index] = source_uvs[old_index]
+        if colors is not None:
+            colors[new_index] = source_colors[old_index]
 
+    old_count = len(new_indices)
     seen: set[tuple[int, int, int, int]] = set()
+    add_seen = seen.add
     new_faces: list[tuple[int, int, int, int]] = []
+    append_face = new_faces.append
     for face in mesh.faces:
         if len(face) < 4:
             continue
         v0, v1, v2, material = face[0], face[1], face[2], face[3]
-        if not (0 <= v0 < len(new_indices) and 0 <= v1 < len(new_indices) and 0 <= v2 < len(new_indices)):
+        if not (0 <= v0 < old_count and 0 <= v1 < old_count and 0 <= v2 < old_count):
             continue
         a, b, c = new_indices[v0], new_indices[v1], new_indices[v2]
         if a == b or b == c or a == c:
             continue
-        key = (a, b, c, int(material))
+        material_index = int(material)
+        key = (a, b, c, material_index)
         if key in seen:
             continue
-        seen.add(key)
-        new_faces.append((a, b, c, int(material)))
+        add_seen(key)
+        append_face((a, b, c, material_index))
 
     if not new_faces:
         return mesh
-
-    colors = None
-    if mesh.vertex_colors and len(mesh.vertex_colors) == len(mesh.vertices):
-        colors = [(0, 0, 0, 255)] * new_count
-        for old_index, new_index in enumerate(new_indices):
-            if new_index < new_count and filled[new_index]:
-                colors[new_index] = mesh.vertex_colors[old_index]
 
     return MeshData(
         name=mesh.name,
@@ -563,12 +808,19 @@ def write_dff_with_budget(
             f"{MAX_VERTICES_PER_GEOMETRY} vertex geometry limit"
         )
 
-    data = build_dff_bytes(current, rw_version)
+    estimated = estimate_dff_size_bytes(current, rw_version)
+    data = build_dff_bytes(current, rw_version) if estimated <= max_size_bytes else None
     attempts = 0
-    while len(data) > max_size_bytes and attempts < 12:
+    while (
+        (len(data) if data is not None else estimated) > max_size_bytes
+        and attempts < 12
+    ):
         # DFF size tracks the vertex and triangle counts, so scale the budget
-        # ratio by how far over the limit the last attempt landed.
-        shortfall = max_size_bytes / float(len(data))
+        # ratio by how far over the limit the last attempt landed. The estimate
+        # mirrors the serialized size exactly, so rejected decimations never
+        # need to pack bytes.
+        current_size = len(data) if data is not None else estimated
+        shortfall = max_size_bytes / float(current_size)
         ratio *= min(max(shortfall * 0.92, 0.25), 0.95)
         if ratio * original_count < 3:
             break
@@ -576,8 +828,15 @@ def write_dff_with_budget(
         if len(candidate.vertices) >= len(current.vertices):
             break
         current = candidate
-        data = build_dff_bytes(current, rw_version)
         attempts += 1
+        estimated = estimate_dff_size_bytes(current, rw_version)
+        if estimated <= max_size_bytes:
+            data = build_dff_bytes(current, rw_version)
+        else:
+            data = None
+
+    if data is None:
+        data = build_dff_bytes(current, rw_version)
 
     if len(data) > max_size_bytes:
         warnings.append(
