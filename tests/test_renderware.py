@@ -45,15 +45,37 @@ from janeconverter.renderware import (
 from janeconverter.renderware import blender_setup
 from janeconverter.renderware import converter as converter_module
 from janeconverter.renderware.constants import (
+    RPGEOMETRYLIGHT,
+    RPGEOMETRYNATIVE,
+    RPGEOMETRYNORMALS,
+    RPGEOMETRYPOSITIONS,
+    RPGEOMETRYPRELIT,
+    RPGEOMETRYTEXTURED,
+    RPGEOMETRYTEXTURED2,
+    RPGEOMETRY_SA_STATIC,
+    RW_ATOMIC,
+    RW_CLUMP,
+    RW_EXTENSION,
+    RW_FRAME_LIST,
+    RW_FRAME_NAME,
     RW_GEOMETRY,
     RW_GEOMETRY_LIST,
+    RW_MATERIAL,
+    RW_MATERIAL_LIST,
     RW_PLATFORM_D3D9,
+    RW_STRING,
     RW_STRUCT,
+    RW_TEXTURE,
     RW_TXD_DEVICE_D3D8,
     RW_VERSION_GTA3,
     RW_VERSION_GTASA,
     RW_VERSION_GTAVC,
+    is_gtasa_version,
     rw_version_label,
+)
+from janeconverter.renderware.geometry_layout import (
+    geometry_uv_set_count,
+    has_surface_properties,
 )
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -530,6 +552,388 @@ def test_verifier_rejects_the_pre_fix_geometry_order(tmp_path, monkeypatch, vers
     )
     assert verdict["preview_verified"] is False
     assert any("deep stream validation" in note for note in verdict["warnings"])
+
+
+# --- 1c. custom exporter DFF compatibility --------------------------------
+
+
+def _raw_chunk(chunk_type: int, payload: bytes, library: int = 0) -> bytes:
+    """Chunk header plus exact payload bytes, without alignment padding."""
+    return struct.pack("<III", chunk_type, len(payload), library) + payload
+
+
+def build_geometry_struct_payload(
+    *,
+    flags: int,
+    vertex_count: int,
+    triangle_count: int,
+    rw_version: int = RW_VERSION_GTASA,
+    morph_targets: int = 1,
+    has_vertices: int = 1,
+    has_normals: int = 1,
+    uv_sets: int | None = None,
+    surface_properties: tuple[float, float, float] = (1.0, 0.0, 1.0),
+) -> bytes:
+    """Pack a Geometry Struct body with the optional blocks selected by flags."""
+    if uv_sets is None:
+        uv_sets = geometry_uv_set_count(flags)
+    body = bytearray()
+    body += struct.pack("<IIII", flags, triangle_count, vertex_count, morph_targets)
+    if has_surface_properties(rw_version):
+        body += struct.pack("<fff", *surface_properties)
+    is_native = bool(flags & RPGEOMETRYNATIVE)
+    if not is_native:
+        if flags & RPGEOMETRYPRELIT:
+            body += b"\xff" * (4 * vertex_count)
+        if uv_sets > 0:
+            body += b"\x00" * (8 * vertex_count * uv_sets)
+        for index in range(triangle_count):
+            base = (index * 3) % max(vertex_count, 1)
+            if vertex_count:
+                corners = (
+                    base % vertex_count,
+                    (base + 1) % vertex_count,
+                    index % 4,
+                    (base + 2) % vertex_count,
+                )
+            else:
+                corners = (0, 0, index % 4, 0)
+            body += struct.pack("<HHHH", *corners)
+    morph_count = morph_targets if morph_targets > 0 else 1
+    for _morph_index in range(morph_count):
+        body += struct.pack("<ffff", 0.0, 0.0, 0.0, 1.0)
+        body += struct.pack("<II", has_vertices, has_normals)
+        if not is_native:
+            if has_vertices:
+                body += b"\x00" * (12 * vertex_count)
+            if has_normals:
+                body += b"\x00" * (12 * vertex_count)
+    return bytes(body)
+
+
+def build_custom_material_list(
+    texture_name: str, rw_version: int = RW_VERSION_GTASA
+) -> bytes:
+    """A minimal MaterialList whose texture name string chunk is unaligned."""
+    material_body = _raw_chunk(
+        RW_STRUCT,
+        struct.pack("<I", 0)
+        + bytes((255, 255, 255, 255))
+        + struct.pack("<Ii", 0, 1 if texture_name else 0)
+        + struct.pack("<fff", 1.0, 0.0, 1.0),
+        rw_version,
+    )
+    if texture_name:
+        texture_body = _raw_chunk(RW_STRUCT, struct.pack("<I", 0), 0)
+        texture_body += _raw_chunk(
+            RW_STRING, texture_name.encode("ascii") + b"\x00", 0
+        )
+        texture_body += _raw_chunk(RW_STRING, b"\x00", 0)
+        texture_body += _raw_chunk(RW_EXTENSION, b"", rw_version)
+        material_body += _raw_chunk(RW_TEXTURE, texture_body, rw_version)
+    material_body += _raw_chunk(RW_EXTENSION, b"", rw_version)
+    material = _raw_chunk(RW_MATERIAL, material_body, rw_version)
+    list_struct = _raw_chunk(
+        RW_STRUCT, struct.pack("<II", 1, 0), rw_version
+    )
+    return _raw_chunk(RW_MATERIAL_LIST, list_struct + material, rw_version)
+
+
+def build_custom_dff(
+    geometry_struct: bytes,
+    *,
+    rw_version: int = RW_VERSION_GTASA,
+    geometry_tail: bytes = b"",
+    material_list: bytes = b"",
+    frame_list_tail: bytes = b"",
+    atomic_count: int = 1,
+) -> bytes:
+    """Wrap one Geometry Struct in a minimal Clump the inspector can walk."""
+    geometry_body = _raw_chunk(RW_STRUCT, geometry_struct, rw_version)
+    if material_list:
+        geometry_body += material_list
+    geometry_body += geometry_tail
+    geometry = _raw_chunk(RW_GEOMETRY, geometry_body, rw_version)
+
+    geometry_list_body = _raw_chunk(RW_STRUCT, struct.pack("<I", 1), rw_version)
+    geometry_list_body += geometry
+    geometry_list = _raw_chunk(RW_GEOMETRY_LIST, geometry_list_body, rw_version)
+
+    frame_entry = struct.pack(
+        "<12fiI",
+        1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, -1, 0,
+    )
+    frame_list_body = _raw_chunk(
+        RW_STRUCT, struct.pack("<I", 1) + frame_entry, rw_version
+    )
+    frame_list_body += frame_list_tail
+    frame_list = _raw_chunk(RW_FRAME_LIST, frame_list_body, rw_version)
+
+    atomic_body = _raw_chunk(RW_STRUCT, struct.pack("<IIII", 1, 0, 6, 0), rw_version)
+    atomic = _raw_chunk(RW_ATOMIC, atomic_body, rw_version)
+
+    clump_body = _raw_chunk(
+        RW_STRUCT, struct.pack("<III", atomic_count, 0, 0), rw_version
+    )
+    clump_body += frame_list + geometry_list + atomic
+    clump_body += _raw_chunk(RW_EXTENSION, b"", rw_version)
+    return _raw_chunk(RW_CLUMP, clump_body, rw_version)
+
+
+def write_and_inspect(tmp_path, name: str, data: bytes):
+    path = str(tmp_path / name)
+    with open(path, "wb") as handle:
+        handle.write(data)
+    return inspect_rw_file(path), path
+
+
+@pytest.mark.parametrize("stamp", [0x18030000, 0x18030003, 0x1803FF00])
+def test_gtasa_version_accepts_alternate_writer_build_stamps(stamp):
+    assert is_gtasa_version(RW_VERSION_GTASA)
+    assert is_gtasa_version(stamp)
+    assert not is_gtasa_version(RW_VERSION_GTAVC)
+    assert not is_gtasa_version(RW_VERSION_GTA3)
+    assert rw_version_label(stamp) == "3.6.0.3"
+
+
+def test_geometry_uv_set_count_decodes_flag_bits():
+    assert geometry_uv_set_count(0) == 0
+    assert geometry_uv_set_count(RPGEOMETRYTEXTURED) == 1
+    assert geometry_uv_set_count(RPGEOMETRYTEXTURED2) == 2
+    assert geometry_uv_set_count(RPGEOMETRYTEXTURED | RPGEOMETRYTEXTURED2) == 2
+    assert geometry_uv_set_count(2 << 16) == 2
+    assert geometry_uv_set_count((4 << 16) | RPGEOMETRYTEXTURED) == 4
+
+
+def test_custom_dff_with_textured2_two_uv_sets_is_compatible(tmp_path):
+    flags = RPGEOMETRY_SA_STATIC | RPGEOMETRYTEXTURED2
+    struct_bytes = build_geometry_struct_payload(
+        flags=flags, vertex_count=4, triangle_count=2, uv_sets=2
+    )
+    info, _path = write_and_inspect(
+        tmp_path, "textured2.dff", build_custom_dff(struct_bytes)
+    )
+    assert info.errors == []
+    assert info.is_gtasa_compatible is True
+    assert info.vertex_count == 4
+    assert info.triangle_count == 2
+
+
+def test_custom_dff_with_explicit_num_texcoords_is_compatible(tmp_path):
+    flags = (
+        RPGEOMETRY_SA_STATIC & ~RPGEOMETRYTEXTURED & ~RPGEOMETRYTEXTURED2
+    ) | (2 << 16)
+    struct_bytes = build_geometry_struct_payload(
+        flags=flags, vertex_count=4, triangle_count=2
+    )
+    info, _path = write_and_inspect(
+        tmp_path, "num_texcoords.dff", build_custom_dff(struct_bytes)
+    )
+    assert info.errors == []
+    assert info.is_gtasa_compatible is True
+
+
+def test_custom_dff_without_vertex_normals_is_compatible(tmp_path):
+    flags = RPGEOMETRY_SA_STATIC & ~RPGEOMETRYNORMALS
+    struct_bytes = build_geometry_struct_payload(
+        flags=flags, vertex_count=4, triangle_count=2, has_normals=0
+    )
+    info, _path = write_and_inspect(
+        tmp_path, "no_normals.dff", build_custom_dff(struct_bytes)
+    )
+    assert info.errors == []
+    assert info.is_gtasa_compatible is True
+    assert any("has_normals=0" in warning for warning in info.warnings)
+
+
+def test_custom_dff_without_prelit_is_compatible(tmp_path):
+    flags = RPGEOMETRY_SA_STATIC & ~RPGEOMETRYPRELIT
+    struct_bytes = build_geometry_struct_payload(
+        flags=flags, vertex_count=4, triangle_count=2
+    )
+    info, _path = write_and_inspect(
+        tmp_path, "no_prelit.dff", build_custom_dff(struct_bytes)
+    )
+    assert info.errors == []
+    assert info.is_gtasa_compatible is True
+
+
+def test_custom_dff_with_native_geometry_is_compatible(tmp_path):
+    flags = RPGEOMETRY_SA_STATIC | RPGEOMETRYNATIVE
+    struct_bytes = build_geometry_struct_payload(
+        flags=flags, vertex_count=4, triangle_count=2
+    )
+    native_plugin = _raw_chunk(0x010E, struct.pack("<III", 1, 0, 0) + b"\x00" * 16)
+    geometry_tail = _raw_chunk(
+        RW_EXTENSION, native_plugin, RW_VERSION_GTASA
+    )
+    info, _path = write_and_inspect(
+        tmp_path,
+        "native.dff",
+        build_custom_dff(struct_bytes, geometry_tail=geometry_tail),
+    )
+    assert info.errors == []
+    assert info.is_gtasa_compatible is True
+    assert info.vertex_count == 4
+    assert info.triangle_count == 2
+
+
+@pytest.mark.parametrize("stamp", [0x18030003, 0x1803FF00])
+def test_custom_dff_with_alternate_gtasa_build_stamp_is_compatible(tmp_path, stamp):
+    struct_bytes = build_geometry_struct_payload(
+        flags=RPGEOMETRY_SA_STATIC,
+        vertex_count=4,
+        triangle_count=2,
+        rw_version=stamp,
+    )
+    material_list = build_custom_material_list("custom_tex", stamp)
+    info, _path = write_and_inspect(
+        tmp_path,
+        f"stamp_{stamp:08X}.dff",
+        build_custom_dff(
+            struct_bytes,
+            rw_version=stamp,
+            material_list=material_list,
+        ),
+    )
+    assert info.errors == []
+    assert info.is_gtasa_compatible is True
+    assert info.rw_version_hex == f"0x{stamp:08X}"
+    assert info.rw_version_label == "3.6.0.3"
+    assert info.texture_names == ["custom_tex"]
+    assert not any("is not 0x1803FFFF" in warning for warning in info.warnings)
+
+
+def test_custom_dff_with_unaligned_extension_chunk_is_compatible(tmp_path):
+    struct_bytes = build_geometry_struct_payload(
+        flags=RPGEOMETRY_SA_STATIC, vertex_count=4, triangle_count=2
+    )
+    unaligned = _raw_chunk(RW_EXTENSION, b"\x01\x02\x03\x04\x05", RW_VERSION_GTASA)
+    following = _raw_chunk(RW_EXTENSION, b"", RW_VERSION_GTASA)
+    assert len(unaligned) % 4 != 0
+    info, _path = write_and_inspect(
+        tmp_path,
+        "unaligned.dff",
+        build_custom_dff(struct_bytes, geometry_tail=unaligned + following),
+    )
+    assert info.errors == []
+    assert info.is_gtasa_compatible is True
+    assert info.geometry_count == 1
+    assert info.atomic_count == 1
+
+
+def test_custom_dff_with_unaligned_frame_list_and_explicit_uv_count_is_compatible(tmp_path):
+    """Frame names shift the FrameList end off a 4 byte boundary, as in many
+    third-party ped exports, and the Geometry omits prelit colours while
+    declaring its single UV set in flag bits 16..23."""
+    flags = (
+        RPGEOMETRYPOSITIONS
+        | RPGEOMETRYTEXTURED
+        | RPGEOMETRYNORMALS
+        | RPGEOMETRYLIGHT
+        | (1 << 16)
+    )
+    struct_bytes = build_geometry_struct_payload(
+        flags=flags, vertex_count=4, triangle_count=2
+    )
+    frame_list_tail = _raw_chunk(
+        RW_EXTENSION,
+        _raw_chunk(RW_FRAME_NAME, b"bone\x00", 0),
+        RW_VERSION_GTASA,
+    )
+    assert len(frame_list_tail) % 4 != 0
+    info, _path = write_and_inspect(
+        tmp_path,
+        "unaligned_frames.dff",
+        build_custom_dff(
+            struct_bytes,
+            material_list=build_custom_material_list("unaligned_tex"),
+            frame_list_tail=frame_list_tail,
+        ),
+    )
+    assert info.errors == []
+    assert info.is_gtasa_compatible is True
+    assert info.frame_count == 1
+    assert info.geometry_count == 1
+    assert info.vertex_count == 4
+    assert info.triangle_count == 2
+    assert info.material_names == ["unaligned_tex"]
+
+
+def test_verify_pair_ignores_inspector_default_budget_when_given_larger_budget(
+    tmp_path, monkeypatch
+):
+    """The verifier enforces the caller's max_size_bytes, not the inspector's
+    default 3.2 MiB cap, so that stale note must not leak into the verdict."""
+    from janeconverter.renderware import inspector as inspector_module
+
+    mesh = make_grid_mesh("budget", size=4, texture_name="budget_tex")
+    dff_path = str(tmp_path / "budget.dff")
+    txd_path = str(tmp_path / "budget.txd")
+    budget = 3 * 1024 * 1024
+    write_dff_with_budget(mesh, dff_path, budget)
+    write_txd_with_budget(
+        [("budget_tex", Image.new("RGB", (32, 32), (1, 2, 3)))], txd_path, budget
+    )
+
+    monkeypatch.setattr(inspector_module, "DEFAULT_MAX_SIZE_BYTES", 64)
+    assert any("SA budget" in note for note in inspect_rw_file(dff_path).warnings)
+    verdict = verify_rw_pair(dff_path, txd_path, budget)
+    assert verdict["verified"] is True
+    assert verdict["errors"] == []
+    assert not any("SA budget" in note for note in verdict["warnings"])
+
+
+def test_custom_dff_zero_vertices_and_multiple_morph_targets_parse(tmp_path):
+    empty_struct = build_geometry_struct_payload(
+        flags=RPGEOMETRYTEXTURED, vertex_count=0, triangle_count=0
+    )
+    empty_info, _path = write_and_inspect(
+        tmp_path, "empty.dff", build_custom_dff(empty_struct)
+    )
+    assert empty_info.errors == []
+    assert empty_info.is_gtasa_compatible is True
+    assert empty_info.vertex_count == 0
+    assert empty_info.triangle_count == 0
+
+    multi_struct = build_geometry_struct_payload(
+        flags=RPGEOMETRY_SA_STATIC,
+        vertex_count=4,
+        triangle_count=2,
+        morph_targets=2,
+    )
+    multi_info, _path = write_and_inspect(
+        tmp_path, "multi_morph.dff", build_custom_dff(multi_struct)
+    )
+    assert multi_info.errors == []
+    assert multi_info.is_gtasa_compatible is True
+
+
+def test_custom_dff_truncated_geometry_struct_still_fails(tmp_path):
+    valid_struct = build_geometry_struct_payload(
+        flags=RPGEOMETRY_SA_STATIC, vertex_count=4, triangle_count=2
+    )
+    truncated = valid_struct[:-20]
+    info, _path = write_and_inspect(
+        tmp_path, "truncated_struct.dff", build_custom_dff(truncated)
+    )
+    assert info.errors
+    assert info.is_gtasa_compatible is False
+
+
+def test_custom_dff_wrong_field_order_still_fails(tmp_path):
+    mesh = make_grid_mesh("wrong_order", size=4, texture_name="wrong_order_tex")
+    data = bytearray(build_dff_bytes(mesh))
+    start, end = geometry_struct_bounds(data)
+    data[start:end] = _reorder_struct_the_broken_way(
+        bytes(data[start:end]), mesh.vertex_count, mesh.triangle_count, False
+    )
+    path = str(tmp_path / "wrong_order.dff")
+    with open(path, "wb") as handle:
+        handle.write(data)
+    info = inspect_rw_file(path)
+    assert info.errors
+    assert info.is_gtasa_compatible is False
 
 
 def test_txd_roundtrip_platform_and_format(tmp_path):

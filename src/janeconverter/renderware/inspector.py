@@ -96,9 +96,9 @@ def _iter_chunks(data: bytes, start: int, end: int, errors: list[str]):
             )
             return
         yield chunk_type, data_start, data_end, library
+        # RenderWare 3.x chunks are packed byte-aligned back-to-back; rounding
+        # up here breaks custom files with unaligned plugin/string chunks.
         pos = data_end
-        if pos & 3:
-            pos = (pos + 3) & ~3
 
 
 def _read_fixed_string(data: bytes, start: int, size: int) -> str:

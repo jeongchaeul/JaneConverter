@@ -81,7 +81,7 @@ def _iter_children(data: bytes, start: int, end: int):
         if data_end > limit:
             return
         yield chunk_type, data_start, data_end, library
-        pos = (data_end + 3) & ~3
+        pos = data_end
 
 
 def _root_bounds(data: bytes, expected_type: int, label: str) -> tuple[int, list[str]]:
@@ -469,6 +469,11 @@ def verify_rw_pair(
         if note.startswith("RenderWare version ") and rw_version is not None:
             return False
         if note.startswith("native texture platform id is") and platform_id is not None:
+            return False
+        if note.startswith("file is ") and note.endswith(" byte SA budget"):
+            # The inspector always measures against the default 3.2 MiB cap.
+            # The verifier enforces the caller's max_size_bytes itself, so
+            # forwarding this note would contradict an explicit larger budget.
             return False
         return True
 

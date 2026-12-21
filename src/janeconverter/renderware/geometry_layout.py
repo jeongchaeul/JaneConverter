@@ -48,6 +48,9 @@ RW_VERSION_NUMBER_3_4_0_0 = 0x34000
 RPGEOMETRY_PRELIT = 0x00000008
 RPGEOMETRY_TEXTURED = 0x00000004
 RPGEOMETRY_TEXTURED2 = 0x00000080
+RPGEOMETRY_NATIVE = 0x01000000
+# Bits 16..23 of the flags word hold an explicit texture coordinate set count.
+RPGEOMETRY_UV_COUNT_MASK = 0x00FF0000
 
 GEOMETRY_HEADER_SIZE = 16
 SURFACE_PROPERTIES_SIZE = 12
@@ -79,9 +82,48 @@ def geometry_struct_header_size(version: int) -> int:
     return 52 if has_surface_properties(version) else 40
 
 
-def geometry_struct_size(version: int, vertex_count: int, triangle_count: int) -> int:
-    """Exact byte count of a one-morph-target, prelit, textured struct."""
-    return geometry_struct_header_size(version) + 36 * vertex_count + 8 * triangle_count
+def geometry_uv_set_count(flags: int) -> int:
+    """Number of texture coordinate sets stored in a Geometry struct.
+
+    RenderWare 3.6 supports up to 8 UV channels. An explicit count in bits
+    16..23 wins; otherwise ``RPGEOMETRYTEXTURED2`` means two sets and
+    ``RPGEOMETRYTEXTURED`` means one.
+    """
+    num = (flags & RPGEOMETRY_UV_COUNT_MASK) >> 16
+    if num > 0:
+        return num
+    if flags & RPGEOMETRY_TEXTURED2:
+        return 2
+    if flags & RPGEOMETRY_TEXTURED:
+        return 1
+    return 0
+
+
+def geometry_struct_size(
+    version: int,
+    vertex_count: int,
+    triangle_count: int,
+    *,
+    uv_sets: int = 1,
+    has_prelit: bool = True,
+    has_vertices: bool = True,
+    has_normals: bool = True,
+) -> int:
+    """Exact byte count of a non-native, single-morph-target struct."""
+    total = GEOMETRY_HEADER_SIZE
+    if has_surface_properties(version):
+        total += SURFACE_PROPERTIES_SIZE
+    if has_prelit:
+        total += 4 * vertex_count
+    if uv_sets > 0:
+        total += 8 * vertex_count * uv_sets
+    total += TRIANGLE_SIZE * triangle_count
+    total += BOUNDING_SPHERE_SIZE + MORPH_FLAGS_SIZE
+    if has_vertices:
+        total += 12 * vertex_count
+    if has_normals:
+        total += 12 * vertex_count
+    return total
 
 
 def _truncated(label: str, at: int, end: int, needed: int) -> str:
@@ -114,6 +156,8 @@ def validate_geometry_struct(
         "triangle_index_violations": 0,
         "struct_size": end - start,
         "expected_size": None,
+        "is_native": False,
+        "uv_set_count": 0,
     }
     problems: list[str] = []
     notes: list[str] = []
@@ -132,21 +176,10 @@ def validate_geometry_struct(
     info["vertices"] = vertices
     info["morph_targets"] = morph_targets
 
-    # Exact canonical size for the layout this writer produces: one morph
-    # target, prelit colours and texture coordinates present.
-    if (
-        morph_targets == 1
-        and flags & RPGEOMETRY_PRELIT
-        and flags & (RPGEOMETRY_TEXTURED | RPGEOMETRY_TEXTURED2)
-    ):
-        expected = geometry_struct_size(version, vertices, triangles)
-        info["expected_size"] = expected
-        if size != expected:
-            problems.append(
-                f"Geometry struct holds {size} bytes, the "
-                f"{unpacked_rw_version(version):X} layout for {vertices} vertices "
-                f"and {triangles} triangles needs exactly {expected}"
-            )
+    is_native = bool(flags & RPGEOMETRY_NATIVE)
+    uv_sets = geometry_uv_set_count(flags)
+    info["is_native"] = is_native
+    info["uv_set_count"] = uv_sets
 
     cursor = start + GEOMETRY_HEADER_SIZE
     if has_surface_properties(version):
@@ -158,44 +191,50 @@ def validate_geometry_struct(
         info["surface_properties"] = struct.unpack_from("<fff", data, cursor)
         cursor += SURFACE_PROPERTIES_SIZE
 
-    if flags & RPGEOMETRY_PRELIT:
-        colors_end = cursor + 4 * vertices
-        if colors_end > end:
+    # Native geometries store prelit colours, UVs, triangles and the vertex
+    # bodies inside the NativeDataPLG extension chunk instead of this Struct.
+    if not is_native:
+        if flags & RPGEOMETRY_PRELIT:
+            colors_end = cursor + 4 * vertices
+            if colors_end > end:
+                problems.append(
+                    _truncated("the prelit colours", cursor, end, 4 * vertices)
+                )
+                return info, problems, notes
+            cursor = colors_end
+
+        if uv_sets > 0:
+            uv_bytes = 8 * vertices * uv_sets
+            uv_end = cursor + uv_bytes
+            if uv_end > end:
+                problems.append(
+                    _truncated("the texture coordinates", cursor, end, uv_bytes)
+                )
+                return info, problems, notes
+            cursor = uv_end
+
+        triangles_end = cursor + TRIANGLE_SIZE * triangles
+        if triangles_end > end:
             problems.append(
-                _truncated("the prelit colours", cursor, end, 4 * vertices)
+                _truncated("the triangle list", cursor, end, TRIANGLE_SIZE * triangles)
             )
             return info, problems, notes
-        cursor = colors_end
-
-    if flags & (RPGEOMETRY_TEXTURED | RPGEOMETRY_TEXTURED2):
-        uv_end = cursor + 8 * vertices
-        if uv_end > end:
-            problems.append(_truncated("the texture coordinates", cursor, end, 8 * vertices))
-            return info, problems, notes
-        cursor = uv_end
-
-    triangles_end = cursor + TRIANGLE_SIZE * triangles
-    if triangles_end > end:
-        problems.append(
-            _truncated("the triangle list", cursor, end, TRIANGLE_SIZE * triangles)
-        )
-        return info, problems, notes
-    for index in range(triangles):
-        corner0, corner1, _material, corner2 = struct.unpack_from(
-            "<HHHH", data, cursor + TRIANGLE_SIZE * index
-        )
-        for vertex_index in (corner0, corner1, corner2):
-            if vertex_index > info["max_triangle_index"]:
-                info["max_triangle_index"] = vertex_index
-            if vertex_index >= vertices:
-                info["triangle_index_violations"] += 1
-    if info["triangle_index_violations"]:
-        problems.append(
-            f"{info['triangle_index_violations']} triangle corner index(es) point past "
-            f"the {vertices} vertices (highest index "
-            f"{info['max_triangle_index']})"
-        )
-    cursor = triangles_end
+        for index in range(triangles):
+            corner0, corner1, _material, corner2 = struct.unpack_from(
+                "<HHHH", data, cursor + TRIANGLE_SIZE * index
+            )
+            for vertex_index in (corner0, corner1, corner2):
+                if vertex_index > info["max_triangle_index"]:
+                    info["max_triangle_index"] = vertex_index
+                if vertex_index >= vertices:
+                    info["triangle_index_violations"] += 1
+        if info["triangle_index_violations"]:
+            problems.append(
+                f"{info['triangle_index_violations']} triangle corner index(es) point past "
+                f"the {vertices} vertices (highest index "
+                f"{info['max_triangle_index']})"
+            )
+        cursor = triangles_end
 
     morph_count = morph_targets if morph_targets > 0 else 1
     for morph_index in range(morph_count):
@@ -213,29 +252,52 @@ def validate_geometry_struct(
             info["sphere"] = sphere
             info["has_vertices"] = has_vertices
             info["has_normals"] = has_normals
-        if has_vertices:
-            if cursor + 12 * vertices > end:
-                problems.append(
-                    _truncated("the vertex positions", cursor, end, 12 * vertices)
+        if not is_native:
+            if has_vertices:
+                if cursor + 12 * vertices > end:
+                    problems.append(
+                        _truncated("the vertex positions", cursor, end, 12 * vertices)
+                    )
+                    return info, problems, notes
+                cursor += 12 * vertices
+            elif vertices:
+                notes.append(
+                    f"morph target {morph_index} declares has_vertices=0, so a loader "
+                    f"finds no positions for its {vertices} vertices"
                 )
-                return info, problems, notes
-            cursor += 12 * vertices
-        elif vertices:
-            notes.append(
-                f"morph target {morph_index} declares has_vertices=0, so a loader "
-                f"finds no positions for its {vertices} vertices"
-            )
-        if has_normals:
-            if cursor + 12 * vertices > end:
-                problems.append(
-                    _truncated("the vertex normals", cursor, end, 12 * vertices)
+            if has_normals:
+                if cursor + 12 * vertices > end:
+                    problems.append(
+                        _truncated("the vertex normals", cursor, end, 12 * vertices)
+                    )
+                    return info, problems, notes
+                cursor += 12 * vertices
+            elif vertices:
+                notes.append(
+                    f"morph target {morph_index} declares has_normals=0, so the mesh "
+                    f"has no lighting normals"
                 )
-                return info, problems, notes
-            cursor += 12 * vertices
-        elif vertices:
-            notes.append(
-                f"morph target {morph_index} declares has_normals=0, so the mesh "
-                f"has no lighting normals"
+
+    # Compare against the exact layout inferred from the actual flags once the
+    # walk has read them. A single-UV prelit mesh with positions and normals
+    # still reports the canonical size wording; custom layouts (extra UV sets,
+    # omitted normals or positions) compute their own expected byte count.
+    if not is_native and morph_targets == 1:
+        expected = geometry_struct_size(
+            version,
+            vertices,
+            triangles,
+            uv_sets=uv_sets,
+            has_prelit=bool(flags & RPGEOMETRY_PRELIT),
+            has_vertices=bool(info["has_vertices"]),
+            has_normals=bool(info["has_normals"]),
+        )
+        info["expected_size"] = expected
+        if size != expected:
+            problems.append(
+                f"Geometry struct holds {size} bytes, the "
+                f"{unpacked_rw_version(version):X} layout for {vertices} vertices "
+                f"and {triangles} triangles needs exactly {expected}"
             )
 
     trailing = end - cursor

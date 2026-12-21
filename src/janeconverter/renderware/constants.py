@@ -162,8 +162,14 @@ def rw_version_label(version: int) -> str:
 
 
 def is_gtasa_version(version: int) -> bool:
-    """True when the stamp is exactly what SA's PC D3D9 build accepts."""
-    return (version & 0xFFFFFFFF) == RW_VERSION_GTASA
+    """True for any RenderWare 3.6.0.3 build stamp (high 16 bits ``0x1803``).
+
+    The low 16 bits are exporter-specific build/revision ids (stock SA assets
+    use ``0xFFFF`` while Kam's, ZModeler, 3ds Max and mobile builds write
+    ``0x0000``, ``0x0003``, ``0xFF00`` and others), so comparing the whole
+    32 bit word falsely rejects valid custom San Andreas models.
+    """
+    return (version & 0xFFFF0000) == (RW_VERSION_GTASA & 0xFFFF0000)
 
 
 # --- Target presets -------------------------------------------------------
