@@ -1813,7 +1813,7 @@ def main():
     parser.add_argument("--rw-inspect", default=None, help="Inspect a RenderWare .dff or .txd file and output JSON metadata")
     parser.add_argument("--rw-convert", default=None, help="Convert a 3D asset (.obj .stl .pmx .pmd .fbx .glb .gltf .dae .ply .blend .x3d) into a RenderWare .dff + .txd pair")
     parser.add_argument("--rw-output-dir", default=None, help="Optional destination folder for the converted .dff and .txd files")
-    parser.add_argument("--rw-max-size-mb", type=float, default=None, help="Combined .dff + .txd size budget in MB for the RenderWare pair (default: the preset budget, 3.2 MB, or 8.0 MB for rw36)")
+    parser.add_argument("--rw-max-size-mb", type=float, default=None, help="Combined .dff + .txd size budget in MB for the RenderWare pair (default: the preset budget, 3.2 MB, or 8.0 MB for rw36/samp_skin)")
     parser.add_argument("--rw-verify-preview", action="store_true", help="Deeply validate the written RenderWare stream after conversion")
     parser.add_argument(
         "--rw-preset",

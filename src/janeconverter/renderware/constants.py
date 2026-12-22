@@ -231,7 +231,7 @@ RW_PRESETS: dict[str, dict] = {
         "rw_version_label": "3.6.0.3",
         "platform_id": RW_PLATFORM_D3D9,
         "device_id": RW_TXD_DEVICE_D3D9,
-        "default_max_size_mb": 2.0,
+        "default_max_size_mb": 8.0,
         "rigged": True,
     },
 }

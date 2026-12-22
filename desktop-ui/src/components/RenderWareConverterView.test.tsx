@@ -279,7 +279,7 @@ describe("RenderWareConverterView", () => {
     expect(container.textContent).toContain("Target: Generic RenderWare 3.6");
   });
 
-  it("selects the samp_skin preset with its 2.0 MB budget and forwards it", async () => {
+  it("selects the samp_skin preset with its 8.0 MB budget and forwards it", async () => {
     bridge.choose3dModelFile.mockResolvedValue("D:\\Projects\\ped.pmx");
     bridge.rwConvert.mockResolvedValue({
       success: true,
@@ -288,7 +288,7 @@ describe("RenderWareConverterView", () => {
       txdPath: "D:\\Projects\\converted\\ped.txd",
       dffSizeBytes: 512000,
       txdSizeBytes: 256000,
-      maxSizeBytes: 2097152,
+      maxSizeBytes: 8388608,
       withinSizeBudget: true,
       vertexCount: 1200,
       triangleCount: 900,
@@ -317,9 +317,9 @@ describe("RenderWareConverterView", () => {
     });
     expect(presetButton?.getAttribute("aria-pressed")).toBe("true");
     expect(container.textContent).toContain("RenderWare 3.6.0.3 · D3D9 · Rigged");
-    expect(container.textContent).toContain("2.0 MB default");
+    expect(container.textContent).toContain("8.0 MB default");
     const budget = container.querySelector('input[type="number"]') as HTMLInputElement | null;
-    expect(budget?.value).toBe("2");
+    expect(budget?.value).toBe("8");
 
     const browseBtn = Array.from(container.querySelectorAll("button")).find((button) =>
       button.textContent?.includes("Browse 3D model"),
@@ -336,7 +336,7 @@ describe("RenderWareConverterView", () => {
     expect(bridge.rwConvert).toHaveBeenCalledWith(
       "D:\\Projects\\ped.pmx",
       undefined,
-      2,
+      8,
       undefined,
       true,
       "samp_skin",

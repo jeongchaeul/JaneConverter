@@ -75,7 +75,7 @@ const RENDERWARE_PRESETS: RenderWarePreset[] = [
     label: "GTA SA / SA-MP Ped Skin",
     engine: "RenderWare 3.6.0.3 · D3D9 · Rigged",
     badge: "GTA SA / SA-MP Ped Skin · RW 3.6.0.3",
-    budgetMb: 2.0,
+    budgetMb: 8.0,
   },
 ];
 

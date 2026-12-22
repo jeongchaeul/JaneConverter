@@ -2385,7 +2385,7 @@ def test_rw_presets_table_is_complete():
         "gtavc": ("GTA: Vice City", RW_VERSION_GTAVC, "3.4.0.3", 8, 1, 3.2),
         "gta3": ("GTA III", RW_VERSION_GTA3, "3.3.0.2", 8, 1, 3.2),
         "rw36": ("Generic RenderWare 3.6", RW_VERSION_GTASA, "3.6.0.3", 9, 2, 8.0),
-        "samp_skin": ("GTA SA / SA-MP Ped Skin", RW_VERSION_GTASA, "3.6.0.3", 9, 2, 2.0),
+        "samp_skin": ("GTA SA / SA-MP Ped Skin", RW_VERSION_GTASA, "3.6.0.3", 9, 2, 8.0),
     }
     for preset_id, (label, version, version_label, platform, device, budget) in expected.items():
         preset = get_rw_preset(preset_id)
@@ -3372,9 +3372,9 @@ def test_samp_skin_pmx_conversion_roundtrip(tmp_path):
     )
     assert result.success is True, result.error
     assert result.preset == "samp_skin"
-    assert result.max_size_bytes == int(2.0 * 1024 * 1024)
+    assert result.max_size_bytes == int(8.0 * 1024 * 1024)
     assert result.within_size_budget is True
-    assert result.dff_size_bytes + result.txd_size_bytes <= int(2.0 * 1024 * 1024)
+    assert result.dff_size_bytes + result.txd_size_bytes <= int(8.0 * 1024 * 1024)
 
     info = inspect_rw_file(result.dff_path)
     assert info.is_gtasa_compatible is True
@@ -3426,9 +3426,9 @@ def test_samp_skin_obj_fallback_weights_and_budget(tmp_path):
     )
     assert result.success is True, result.error
     assert result.preset == "samp_skin"
-    assert result.max_size_bytes == int(2.0 * 1024 * 1024)
+    assert result.max_size_bytes == int(8.0 * 1024 * 1024)
     assert result.within_size_budget is True
-    assert result.dff_size_bytes + result.txd_size_bytes <= int(2.0 * 1024 * 1024)
+    assert result.dff_size_bytes + result.txd_size_bytes <= int(8.0 * 1024 * 1024)
     info = inspect_rw_file(result.dff_path)
     assert info.is_gtasa_compatible is True
     assert info.frame_count == 33
@@ -3476,7 +3476,7 @@ def test_cli_rw_preset_samp_skin(tmp_path, capsys):
     payload = json.loads(capsys.readouterr().out.strip())
     assert payload["preset"] == "samp_skin"
     assert payload["success"] is True, payload["error"]
-    assert payload["maxSizeBytes"] == int(2.0 * 1024 * 1024)
+    assert payload["maxSizeBytes"] == int(8.0 * 1024 * 1024)
     info = inspect_rw_file(payload["dffPath"])
     assert info.frame_count == 33
     assert info.errors == []
