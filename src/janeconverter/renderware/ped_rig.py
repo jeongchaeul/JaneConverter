@@ -11,6 +11,13 @@ row-major order (translation in row 3, homogeneous ``1.0`` in element 15) so
 ``inverse_bind @ world == identity``. ``serialize_inverse_bind_matrix`` zeroes
 the fourth column and element 15 when packing ``SkinPLG`` bytes, which is the
 exact quirk stock San Andreas DFFs carry.
+
+Every bone also carries a real orientation. A stock ped frame is not identity
+rotated: ``.ifp`` animation quaternions compose against the bone-local rest
+rotation, so an identity rig lays the model out sideways in SA-MP. Root keeps
+the verified stock orientation and every other bone aims its local X axis at
+its first child, which makes ``SkinPLG`` inverse bind matrices carry the
+rotation the engine expects.
 """
 
 from __future__ import annotations
@@ -145,6 +152,22 @@ BONE_R_TOE = 31
 SA_TARGET_HEIGHT = 1.75
 SA_GROUND_Z = -0.92
 
+# Root world rotation, verified against stock ``emmet.dff``. Row-major 3x3 whose
+# rows are the bone's local X, Y and Z axes in world space: X points along world
+# +Y, Y along world +Z and Z along world +X.
+SA_ROOT_WORLD_ROTATION: tuple[float, ...] = (
+    0.0, 1.0, 0.0,
+    0.0, 0.0, 1.0,
+    1.0, 0.0, 0.0,
+)
+
+# Row-major identity 3x3, used when a bone has no direction of its own.
+IDENTITY_ROTATION: tuple[float, ...] = (
+    1.0, 0.0, 0.0,
+    0.0, 1.0, 0.0,
+    0.0, 0.0, 1.0,
+)
+
 
 def identity_matrix() -> list[float]:
     return [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
@@ -157,6 +180,64 @@ def translation_matrix(position: Sequence[float]) -> list[float]:
         0.0, 1.0, 0.0, 0.0,
         0.0, 0.0, 1.0, 0.0,
         float(position[0]), float(position[1]), float(position[2]), 1.0,
+    ]
+
+
+def transpose3(rotation: Sequence[float]) -> tuple[float, ...]:
+    """Transpose of a row-major 3x3 rotation (its inverse when orthonormal)."""
+    return (
+        rotation[0], rotation[3], rotation[6],
+        rotation[1], rotation[4], rotation[7],
+        rotation[2], rotation[5], rotation[8],
+    )
+
+
+def matmul3(a: Sequence[float], b: Sequence[float]) -> tuple[float, ...]:
+    """Row-major 3x3 product; each row of the result is a row of ``a`` through ``b``."""
+    a0, a1, a2 = a[0], a[1], a[2]
+    a3, a4, a5 = a[3], a[4], a[5]
+    a6, a7, a8 = a[6], a[7], a[8]
+    return (
+        a0 * b[0] + a1 * b[3] + a2 * b[6],
+        a0 * b[1] + a1 * b[4] + a2 * b[7],
+        a0 * b[2] + a1 * b[5] + a2 * b[8],
+        a3 * b[0] + a4 * b[3] + a5 * b[6],
+        a3 * b[1] + a4 * b[4] + a5 * b[7],
+        a3 * b[2] + a4 * b[5] + a5 * b[8],
+        a6 * b[0] + a7 * b[3] + a8 * b[6],
+        a6 * b[1] + a7 * b[4] + a8 * b[7],
+        a6 * b[2] + a7 * b[5] + a8 * b[8],
+    )
+
+
+def rotate3(vector: Sequence[float], rotation: Sequence[float]) -> tuple[float, ...]:
+    """Row-vector transform ``vector @ rotation``."""
+    x, y, z = float(vector[0]), float(vector[1]), float(vector[2])
+    return (
+        x * rotation[0] + y * rotation[3] + z * rotation[6],
+        x * rotation[1] + y * rotation[4] + z * rotation[7],
+        x * rotation[2] + y * rotation[5] + z * rotation[8],
+    )
+
+
+def cross3(a: Sequence[float], b: Sequence[float]) -> tuple[float, ...]:
+    """Cross product ``a x b``."""
+    ax, ay, az = a[0], a[1], a[2]
+    bx, by, bz = b[0], b[1], b[2]
+    return (
+        ay * bz - az * by,
+        az * bx - ax * bz,
+        ax * by - ay * bx,
+    )
+
+
+def compose_matrix(rotation: Sequence[float], translation: Sequence[float]) -> list[float]:
+    """Row-major rigid 4x4 from a 3x3 rotation and a row-3 translation."""
+    return [
+        rotation[0], rotation[1], rotation[2], 0.0,
+        rotation[3], rotation[4], rotation[5], 0.0,
+        rotation[6], rotation[7], rotation[8], 0.0,
+        float(translation[0]), float(translation[1]), float(translation[2]), 1.0,
     ]
 
 
@@ -213,13 +294,82 @@ class SaSkeleton:
     bones: tuple[SABone, ...]
     positions: tuple[tuple[float, float, float], ...]
     local_translations: tuple[tuple[float, float, float], ...]
+    local_matrices: tuple[tuple[float, ...], ...]
     world_matrices: tuple[tuple[float, ...], ...]
     inverse_bind_matrices: tuple[tuple[float, ...], ...]
 
 
+def _first_child_index(index: int) -> int | None:
+    """First bone in ``SA_BONES`` order whose parent frame is bone ``index``'s."""
+    frame_index = SA_BONES[index].frame_index
+    for child_index, child in enumerate(SA_BONES):
+        if child.parent_frame == frame_index:
+            return child_index
+    return None
+
+
+def _bone_world_rotations(
+    positions: Sequence[tuple[float, float, float]],
+) -> tuple[tuple[float, ...], ...]:
+    """World rotation per bone, rows being the bone's local X, Y, Z axes.
+
+    Root keeps the stock San Andreas orientation. Every other bone points its X
+    axis at the position of its first child; a leaf bone (``L Toe0``, ``Jaw``,
+    a brow, a breast) has no direction of its own, so it inherits its parent's
+    world rotation unchanged and its local rotation stays the identity.
+    """
+    rotations: list[tuple[float, ...]] = []
+    for index, bone in enumerate(SA_BONES):
+        if index == BONE_ROOT:
+            rotations.append(SA_ROOT_WORLD_ROTATION)
+            continue
+        parent_rotation = rotations[bone.parent_frame - 1]
+        child_index = _first_child_index(index)
+        if child_index is None:
+            rotations.append(parent_rotation)
+            continue
+        origin = positions[index]
+        target = positions[child_index]
+        dx = target[0] - origin[0]
+        dy = target[1] - origin[1]
+        dz = target[2] - origin[2]
+        length = math.sqrt(dx * dx + dy * dy + dz * dz)
+        if length < 1e-6:
+            rotations.append(parent_rotation)
+            continue
+        x_axis = (dx / length, dy / length, dz / length)
+        # Orthogonalise a reference axis against X to build a stable Y, then
+        # complete the right-handed frame with Z.
+        if abs(x_axis[1]) < 0.95:
+            ref_x, ref_y, ref_z = 0.0, 1.0, 0.0
+            dot = x_axis[1]
+        else:
+            ref_x, ref_y, ref_z = 0.0, 0.0, 1.0
+            dot = x_axis[2]
+        yx = ref_x - dot * x_axis[0]
+        yy = ref_y - dot * x_axis[1]
+        yz = ref_z - dot * x_axis[2]
+        y_length = math.sqrt(yx * yx + yy * yy + yz * yz)
+        if y_length < 1e-9:
+            rotations.append(parent_rotation)
+            continue
+        y_axis = (yx / y_length, yy / y_length, yz / y_length)
+        z_axis = cross3(x_axis, y_axis)
+        rotations.append(
+            (
+                x_axis[0], x_axis[1], x_axis[2],
+                y_axis[0], y_axis[1], y_axis[2],
+                z_axis[0], z_axis[1], z_axis[2],
+            )
+        )
+    return tuple(rotations)
+
+
 def _build_skeleton() -> SaSkeleton:
     positions = tuple((float(p[0]), float(p[1]), float(p[2])) for p in SA_BONE_POSITIONS)
+    world_rotations = _bone_world_rotations(positions)
     local_translations: list[tuple[float, float, float]] = []
+    local_matrices: list[tuple[float, ...]] = []
     world_matrices: list[tuple[float, ...]] = []
     inverse_bind_matrices: list[tuple[float, ...]] = []
 
@@ -227,20 +377,25 @@ def _build_skeleton() -> SaSkeleton:
     for index, bone in enumerate(SA_BONES):
         px, py, pz = positions[index]
         if bone.parent_frame <= 0:
+            parent_rotation = IDENTITY_ROTATION
             parent_world = frame0_world
-            parent_position = (0.0, 0.0, 0.0)
+            offset = (px, py, pz)
         else:
             parent_index = bone.parent_frame - 1
+            parent_rotation = world_rotations[parent_index]
             parent_world = world_matrices[parent_index]
             parent_position = positions[parent_index]
-        local = (
-            px - parent_position[0],
-            py - parent_position[1],
-            pz - parent_position[2],
-        )
+            offset = (px - parent_position[0], py - parent_position[1], pz - parent_position[2])
+        # Local rotation takes the bone's world axes back into parent space, and
+        # the local translation is the parent-space offset: t = (p - t_p) @ R_p^T.
+        parent_inverse_rotation = transpose3(parent_rotation)
+        local_rotation = matmul3(world_rotations[index], parent_inverse_rotation)
+        local = rotate3(offset, parent_inverse_rotation)
+        local_matrix = compose_matrix(local_rotation, local)
         local_translations.append(local)
+        local_matrices.append(tuple(local_matrix))
         # Row-vector composition: local @ parent gives the cumulative world matrix.
-        world = matmul4(translation_matrix(local), parent_world)
+        world = matmul4(local_matrix, parent_world)
         world_matrices.append(tuple(world))
         inverse_bind_matrices.append(tuple(invert_rigid_matrix(world)))
 
@@ -248,6 +403,7 @@ def _build_skeleton() -> SaSkeleton:
         bones=SA_BONES,
         positions=positions,
         local_translations=tuple(local_translations),
+        local_matrices=tuple(local_matrices),
         world_matrices=tuple(world_matrices),
         inverse_bind_matrices=tuple(inverse_bind_matrices),
     )

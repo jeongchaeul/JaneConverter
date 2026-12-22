@@ -174,6 +174,28 @@ def mesh_from_payload(payload: dict, fallback_name: str = "mesh") -> MeshData:
 # --- Blender backend ------------------------------------------------------
 
 
+def _case_insensitive_file(directory: str, basename: str) -> str:
+    """Return ``directory/basename`` matched case-insensitively, or ``""``."""
+    wanted = basename.lower()
+    try:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if entry.name.lower() != wanted:
+                    continue
+                try:
+                    if entry.is_file():
+                        return entry.path
+                except OSError:
+                    continue
+    except OSError:
+        return ""
+    return ""
+
+
+# Texture folders converted models commonly keep their images in.
+_TEXTURE_SUBDIRECTORIES = ("tex", "textures", "texture", "images", "img", "Textures")
+
+
 def _resolve_source_path(raw: str, base_dir: str) -> str:
     """Resolve a texture reference as written by a .mtl, .pmx or Blender."""
     text = str(raw or "").strip().strip('"')
@@ -190,6 +212,33 @@ def _resolve_source_path(raw: str, base_dir: str) -> str:
         candidate = os.path.join(parent, text)
         if os.path.isfile(candidate):
             return candidate
+
+    # Converted models keep their images in tex/, textures/, images/ and friends.
+    for subdirectory in _TEXTURE_SUBDIRECTORIES:
+        folder = os.path.join(base_dir, subdirectory)
+        if not os.path.isdir(folder):
+            continue
+        candidate = os.path.join(folder, text)
+        if os.path.isfile(candidate):
+            return candidate
+
+    # Filename case differs from what the source declared (common on Windows
+    # authored assets moved from case-sensitive systems): match the basename.
+    basename = os.path.basename(text)
+    if basename:
+        match = _case_insensitive_file(base_dir, basename)
+        if match:
+            return match
+        try:
+            with os.scandir(base_dir) as entries:
+                for entry in entries:
+                    if not entry.is_dir():
+                        continue
+                    match = _case_insensitive_file(entry.path, basename)
+                    if match:
+                        return match
+        except OSError:
+            return ""
     return ""
 
 

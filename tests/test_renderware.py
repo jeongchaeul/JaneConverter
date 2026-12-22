@@ -10,6 +10,7 @@ with its subprocess mocked out. No Blender install and no network are required.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import struct
@@ -101,6 +102,7 @@ from janeconverter.renderware.ped_rig import (
     build_sa_ped_rig,
     compute_ped_rig,
     map_pmx_bones_to_sa,
+    matmul3,
     matmul4,
 )
 
@@ -3045,6 +3047,166 @@ def test_canonical_sa_bone_table_and_inverse_bind_matrices():
             assert abs(actual - wanted) < 1e-5, index
 
 
+def _is_identity_rotation(rotation) -> bool:
+    """True when a 9 float row-major 3x3 is the identity within float32 noise."""
+    identity = (1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+    return all(abs(actual - wanted) < 1e-6 for actual, wanted in zip(rotation, identity))
+
+
+def _rigged_frame_worlds(data: bytes):
+    """Parse the 33 FrameList frames and compose their world matrices."""
+    clump_children = list(_packed_chunks(data, 12, len(data)))
+    assert clump_children[1][0] == RW_FRAME_LIST
+    frame_children = list(_packed_chunks(data, clump_children[1][1], clump_children[1][2]))
+    assert frame_children[0][0] == RW_STRUCT
+    struct_start = frame_children[0][1]
+    frame_count = struct.unpack_from("<I", data, struct_start)[0]
+    assert frame_count == 33
+    cursor = struct_start + 4
+    parents: list[int] = []
+    rotations: list[tuple[float, ...]] = []
+    translations: list[tuple[float, float, float]] = []
+    for _ in range(frame_count):
+        matrix = struct.unpack_from("<12f", data, cursor)
+        parents.append(struct.unpack_from("<i", data, cursor + 48)[0])
+        cursor += 56
+        rotations.append(tuple(matrix[0:9]))
+        translations.append((matrix[9], matrix[10], matrix[11]))
+
+    worlds: list[tuple[float, ...]] = [
+        (1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+    ]
+    for index in range(1, frame_count):
+        rotation = rotations[index]
+        translation = translations[index]
+        local = [
+            rotation[0], rotation[1], rotation[2], 0.0,
+            rotation[3], rotation[4], rotation[5], 0.0,
+            rotation[6], rotation[7], rotation[8], 0.0,
+            translation[0], translation[1], translation[2], 1.0,
+        ]
+        worlds.append(tuple(matmul4(local, worlds[parents[index]])))
+    return parents, rotations, translations, worlds
+
+
+def _skin_plg_bind_matrices(data: bytes):
+    """Return the 32 SkinPLG inverse bind matrices straight out of the DFF."""
+    clump_children = list(_packed_chunks(data, 12, len(data)))
+    assert clump_children[2][0] == RW_GEOMETRY_LIST
+    geo_list = list(_packed_chunks(data, clump_children[2][1], clump_children[2][2]))
+    geometry = list(_packed_chunks(data, geo_list[1][1], geo_list[1][2]))
+    assert geometry[0][0] == RW_STRUCT
+    vertex_count = struct.unpack_from("<IIII", data, geometry[0][1])[2]
+    extension = list(_packed_chunks(data, geometry[2][1], geometry[2][2]))
+    skin_start, skin_end = next(
+        (start, end) for chunk_type, start, end in extension if chunk_type == RW_SKIN_PLG
+    )
+    payload = data[skin_start:skin_end]
+    num_bones, num_used = struct.unpack_from("<BB", payload, 0)
+    assert num_bones == SA_BONE_COUNT
+    offset = 4 + num_used + vertex_count * 4 + vertex_count * 16
+    matrices = struct.unpack_from(f"<{SA_BONE_COUNT * 16}f", payload, offset)
+    return [matrices[index * 16 : (index + 1) * 16] for index in range(SA_BONE_COUNT)]
+
+
+def test_rigged_frames_carry_gta_ped_bone_orientations():
+    data = build_dff_bytes(make_grid_mesh("rigged_orient", size=5), RW_VERSION_GTASA, rigged=True)
+    parents, rotations, translations, worlds = _rigged_frame_worlds(data)
+    identity = (1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+
+    # Frame 0 is the scene root and stays identity at the origin.
+    assert rotations[0] == pytest.approx((1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0))
+    assert translations[0] == pytest.approx((0.0, 0.0, 0.0))
+
+    # The Root bone carries the verified stock emmet.dff axes: local X along
+    # world +Y, local Y along world +Z, local Z along world +X.
+    assert rotations[1] == pytest.approx(
+        (0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0)
+    )
+
+    # A bone whose world orientation equals its parent's has an identity local
+    # matrix. That covers the ten leaves (Jaw, both brows, both finger tips,
+    # both breasts, Belly, both toes), which have no direction of their own and
+    # inherit, plus the vertical torso chain (Spine, Spine1, Neck), which aims
+    # its X axis at +Z exactly like Pelvis does. 19 of the 32 frames therefore
+    # carry a non-identity local rotation, and the ten leaves are a subset.
+    def frame_world_rotation(frame: int):
+        if frame == 0:
+            return (1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+        world = SA_SKELETON.world_matrices[frame - 1]
+        return (
+            world[0], world[1], world[2],
+            world[4], world[5], world[6],
+            world[8], world[9], world[10],
+        )
+
+    leaf_frames = {
+        index + 1
+        for index, bone in enumerate(SA_BONES)
+        if not any(other.parent_frame == bone.frame_index for other in SA_BONES)
+    }
+    assert len(leaf_frames) == 10
+    inherited = {
+        frame
+        for frame in range(1, 33)
+        if all(
+            abs(actual - wanted) < 1e-9
+            for actual, wanted in zip(
+                frame_world_rotation(frame), frame_world_rotation(parents[frame])
+            )
+        )
+    }
+    assert leaf_frames <= inherited
+    oriented = [
+        frame for frame in range(1, 33) if not _is_identity_rotation(rotations[frame])
+    ]
+    assert {frame for frame in range(1, 33) if frame not in oriented} == inherited
+    assert len(oriented) == 19
+
+    # Every bone's composed world rotation matches the 4x4 the skeleton holds.
+    for index in range(1, 33):
+        world = worlds[index]
+        expected = SA_SKELETON.world_matrices[index - 1]
+        assert world[0:3] == pytest.approx(expected[0:3], abs=1e-5)
+        assert world[4:7] == pytest.approx(expected[4:7], abs=1e-5)
+        assert world[8:11] == pytest.approx(expected[8:11], abs=1e-5)
+
+    # Stock ped bind matrices are never identity rotated: 32 out of 32 carry a
+    # real orientation, which is what stops SA-MP laying the ped out sideways.
+    bind_matrices = _skin_plg_bind_matrices(data)
+    assert len(bind_matrices) == SA_BONE_COUNT
+    rotated_binds = [
+        index
+        for index, matrix in enumerate(bind_matrices)
+        if not _is_identity_rotation(
+            (
+                matrix[0], matrix[1], matrix[2],
+                matrix[4], matrix[5], matrix[6],
+                matrix[8], matrix[9], matrix[10],
+            )
+        )
+    ]
+    assert len(rotated_binds) == SA_BONE_COUNT
+
+    # Every written frame and its serialized bind matrix cancel out.
+    for index in range(SA_BONE_COUNT):
+        restored = list(bind_matrices[index])
+        restored[15] = 1.0
+        assert matmul4(worlds[index + 1], restored) == pytest.approx(identity, abs=1e-4)
+
+    # L UpperArm's local X axis points at L Forearm, so an animation that swings
+    # the arm rotates about the elbow the way the stock skeleton does.
+    upper_arm = next(index for index, bone in enumerate(SA_BONES) if bone.name == "L UpperArm")
+    forearm = next(index for index, bone in enumerate(SA_BONES) if bone.name == "L Forearm")
+    origin = SA_SKELETON.positions[upper_arm]
+    target = SA_SKELETON.positions[forearm]
+    delta = (target[0] - origin[0], target[1] - origin[1], target[2] - origin[2])
+    length = math.sqrt(delta[0] ** 2 + delta[1] ** 2 + delta[2] ** 2)
+    direction = (delta[0] / length, delta[1] / length, delta[2] / length)
+    axis_x = worlds[upper_arm + 1][0:3]
+    assert sum(a * b for a, b in zip(axis_x, direction)) > 0.99
+
+
 def test_compute_ped_rig_keeps_already_sa_scale_mesh_untouched():
     vertices = [
         (-0.2, 0.0, -0.92),
@@ -3186,6 +3348,7 @@ def _assert_samp_skin_layout(data: bytes):
     cursor = frame_struct_start + 4
     frame_parents = []
     frame_flags = []
+    frame_rotations = []
     local_positions = []
     for _ in range(33):
         matrix = struct.unpack_from("<12f", data, cursor)
@@ -3193,23 +3356,43 @@ def _assert_samp_skin_layout(data: bytes):
         cursor += 56
         frame_parents.append(parent)
         frame_flags.append(flags)
+        frame_rotations.append(tuple(matrix[0:9]))
         local_positions.append((matrix[9], matrix[10], matrix[11]))
     assert cursor == frame_children[0][2]
     assert frame_parents[0] == -1
     assert frame_flags[0] == 0x00020003
+    assert frame_rotations[0] == pytest.approx(
+        (1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+    )
     assert local_positions[0] == pytest.approx((0.0, 0.0, 0.0))
     world_positions = [(0.0, 0.0, 0.0)]
+    world_rotations = [(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)]
     for index, bone in enumerate(SA_BONES, start=1):
         assert frame_parents[index] == bone.parent_frame
         assert frame_flags[index] == 0x00000003
         parent_world = world_positions[bone.parent_frame]
+        parent_rotation = world_rotations[bone.parent_frame]
         local = local_positions[index]
+        # Row vectors: a local offset reaches world space through the parent
+        # rotation, so the composing matrices are not addition-only.
+        rotated = (
+            local[0] * parent_rotation[0]
+            + local[1] * parent_rotation[3]
+            + local[2] * parent_rotation[6],
+            local[0] * parent_rotation[1]
+            + local[1] * parent_rotation[4]
+            + local[2] * parent_rotation[7],
+            local[0] * parent_rotation[2]
+            + local[1] * parent_rotation[5]
+            + local[2] * parent_rotation[8],
+        )
         world = (
-            parent_world[0] + local[0],
-            parent_world[1] + local[1],
-            parent_world[2] + local[2],
+            parent_world[0] + rotated[0],
+            parent_world[1] + rotated[1],
+            parent_world[2] + rotated[2],
         )
         world_positions.append(world)
+        world_rotations.append(matmul3(frame_rotations[index], parent_rotation))
         assert world == pytest.approx(SA_SKELETON.positions[index - 1], abs=1e-5)
 
     frame_extensions = frame_children[1:]
@@ -3326,18 +3509,35 @@ def _assert_samp_skin_layout(data: bytes):
     assert num_used_bones == len(used_bones)
     matrices = struct.unpack_from(f"<{32 * 16}f", skin, position)
     position += matrices_size
+    identity = (1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0)
     for bone_index in range(32):
         matrix = matrices[bone_index * 16 : (bone_index + 1) * 16]
         assert matrix[3] == 0.0
         assert matrix[7] == 0.0
         assert matrix[11] == 0.0
         assert matrix[15] == 0.0
-        assert matrix[0:3] == pytest.approx((1.0, 0.0, 0.0))
-        assert matrix[4:7] == pytest.approx((0.0, 1.0, 0.0))
-        assert matrix[8:11] == pytest.approx((0.0, 0.0, 1.0))
-        bone_position = SA_SKELETON.positions[bone_index]
+        # The bind 3x3 is the transpose of the bone's world rotation. Stock ped
+        # bind matrices are never identity rotated, and the frames above have to
+        # agree with them or the engine skins against the wrong rest pose.
+        bone_rotation = world_rotations[bone_index + 1]
+        assert matrix[0:3] == pytest.approx(
+            (bone_rotation[0], bone_rotation[3], bone_rotation[6]), abs=1e-5
+        )
+        assert matrix[4:7] == pytest.approx(
+            (bone_rotation[1], bone_rotation[4], bone_rotation[7]), abs=1e-5
+        )
+        assert matrix[8:11] == pytest.approx(
+            (bone_rotation[2], bone_rotation[5], bone_rotation[8]), abs=1e-5
+        )
+        # Restoring the homogeneous element gives the true rigid inverse, so the
+        # bone's world matrix and its bind matrix have to cancel out.
+        restored = list(matrix)
+        restored[15] = 1.0
+        product = matmul4(SA_SKELETON.world_matrices[bone_index], restored)
+        assert product == pytest.approx(identity, abs=1e-4)
+        # Translation is minus the bone's world origin through the bind rotation.
         assert matrix[12:15] == pytest.approx(
-            (-bone_position[0], -bone_position[1], -bone_position[2]), abs=1e-5
+            SA_SKELETON.inverse_bind_matrices[bone_index][12:15], abs=1e-5
         )
     assert position + 12 == len(skin)
     assert skin[position:] == b"\x00" * 12

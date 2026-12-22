@@ -696,19 +696,24 @@ def _build_rigged_geometry(mesh: MeshData, rw_version: int, rig: PedRig) -> byte
 
 
 def _build_rigged_frame_list(rw_version: int) -> bytes:
-    """33-frame hierarchy: unnamed root plus the 32 HAnim bones."""
+    """33-frame hierarchy: unnamed root plus the 32 HAnim bones.
+
+    Every bone frame carries the real local rest matrix (rotation and offset)
+    rather than an identity 3x3, because ``.ifp`` quaternions compose against
+    the bone-local rest rotation and identity frames lay the ped out sideways.
+    """
     frames = bytearray()
     # Frame 0: unnamed scene root at origin, parent -1, matflag 0x00020003.
     frames += _pack_floats((1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0))
     frames += struct.pack("<iI", -1, 0x00020003)
     for index, bone in enumerate(SA_BONES):
-        local = SA_SKELETON.local_translations[index]
+        local = SA_SKELETON.local_matrices[index]
         frames += _pack_floats(
             (
-                1.0, 0.0, 0.0,
-                0.0, 1.0, 0.0,
-                0.0, 0.0, 1.0,
                 local[0], local[1], local[2],
+                local[4], local[5], local[6],
+                local[8], local[9], local[10],
+                local[12], local[13], local[14],
             )
         )
         frames += struct.pack("<iI", bone.parent_frame, 0x00000003)
