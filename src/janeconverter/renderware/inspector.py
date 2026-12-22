@@ -216,12 +216,39 @@ def _parse_material_list(
     data: bytes, start: int, end: int, findings: _Findings, errors: list[str]
 ) -> None:
     material_index = 0
+    expected_materials = 0
     for chunk_type, data_start, data_end, _library in _iter_chunks(data, start, end, errors):
         if chunk_type == RW_STRUCT:
+            size = data_end - data_start
+            if size < 4:
+                errors.append("MaterialList struct is truncated")
+                continue
+            count = struct.unpack_from("<I", data, data_start)[0]
+            if size < 4 + 4 * count:
+                errors.append(
+                    f"MaterialList struct declares {count} slots but only "
+                    f"{size - 4} bytes of slot indices remain"
+                )
+                continue
+            indices = struct.unpack_from(f"<{count}i", data, data_start + 4)
+            for slot, index in enumerate(indices):
+                if index == -1:
+                    expected_materials += 1
+                elif index < 0 or index >= slot:
+                    errors.append(
+                        f"MaterialList slot {slot} has invalid index {index} "
+                        f"(expected -1 for a new Material chunk or 0..{slot - 1} "
+                        f"to reuse an earlier material)"
+                    )
             continue
         if chunk_type == RW_MATERIAL:
             _parse_material(data, data_start, data_end, findings, errors, material_index)
             material_index += 1
+    if material_index != expected_materials:
+        errors.append(
+            f"MaterialList holds {material_index} Material chunk(s) but its slot "
+            f"indices request {expected_materials}"
+        )
 
 
 def _parse_geometry(

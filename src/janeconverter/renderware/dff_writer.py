@@ -415,7 +415,11 @@ def _build_geometry(mesh: MeshData, rw_version: int) -> bytes:
     parts = [
         _chunk(RW_STRUCT, bytes(body), rw_version),
         _build_material_list(mesh.materials or [_DEFAULT_MATERIAL], rw_version),
-        _chunk(RW_EXTENSION, _build_bin_mesh_plg(triangles, rw_version), rw_version),
+        _chunk(
+            RW_EXTENSION,
+            _build_bin_mesh_plg(triangles, rw_version, library=rw_version),
+            rw_version,
+        ),
     ]
     return _chunk(RW_GEOMETRY, b"".join(parts), rw_version)
 
@@ -446,7 +450,7 @@ def _build_material(material: MeshMaterial, rw_version: int) -> bytes:
     parts = [_chunk(RW_STRUCT, bytes(body), rw_version)]
     if texture_name:
         texture_body = bytearray()
-        texture_body += _chunk(RW_STRUCT, struct.pack("<I", RW_TEXTURE_FILTER_FLAGS), 0)
+        texture_body += _chunk(RW_STRUCT, struct.pack("<I", RW_TEXTURE_FILTER_FLAGS), rw_version)
         texture_body += _string_chunk(texture_name)
         texture_body += _string_chunk("")
         texture_body += _chunk(RW_EXTENSION, b"", rw_version)
@@ -462,9 +466,10 @@ def _string_chunk(text: str) -> bytes:
 
 def _build_material_list(materials: list[MeshMaterial], rw_version: int) -> bytes:
     count = len(materials)
-    # Struct chunk: material count followed by the per-slot material index
-    # table (-1 would mean "use the default material").
-    struct_payload = struct.pack("<I", count) + _pack_u32(range(count))
+    # Struct chunk: uint32 material count followed by int32 slot indices.
+    # -1 (0xFFFFFFFF) instructs RenderWare to read a new RW_MATERIAL chunk for
+    # that slot, while an index >= 0 aliases an already loaded material slot.
+    struct_payload = struct.pack("<I", count) + _pack_u32([0xFFFFFFFF] * count)
     body = bytearray()
     body += _chunk(RW_STRUCT, struct_payload, rw_version)
     for material in materials:

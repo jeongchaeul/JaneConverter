@@ -390,6 +390,66 @@ def test_dff_roundtrip_is_gtasa_compatible(tmp_path):
     assert info.triangle_count == mesh.triangle_count
 
 
+def material_list_struct_bounds(data: bytes):
+    """Offsets of the first MaterialList Struct payload in a Clump stream."""
+    clump_end = struct.unpack_from("<I", data, 4)[0] + 12
+
+    def first_packed(start: int, end: int, chunk_type: int):
+        for found_type, data_start, data_end in _packed_chunks(data, start, end):
+            if found_type == chunk_type:
+                return data_start, data_end
+        raise AssertionError(f"chunk 0x{chunk_type:02X} not found")
+
+    geo_start, geo_end = first_packed(12, clump_end, RW_GEOMETRY_LIST)
+    geometry_start, geometry_end = first_packed(geo_start, geo_end, RW_GEOMETRY)
+    list_start, list_end = first_packed(geometry_start, geometry_end, RW_MATERIAL_LIST)
+    return first_packed(list_start, list_end, RW_STRUCT)
+
+
+@pytest.mark.parametrize("rigged", [False, True])
+def test_build_dff_writes_minus_one_material_list_slot_indices(rigged):
+    mesh = make_grid_mesh("matlist", size=4, texture_name="matlist_tex")
+    mesh.materials.append(MeshMaterial(name="Mat2", texture_name="matlist_tex2"))
+    data = build_dff_bytes(mesh, RW_VERSION_GTASA, rigged=rigged)
+    start, end = material_list_struct_bounds(data)
+    count = struct.unpack_from("<I", data, start)[0]
+    assert count == 2
+    assert struct.unpack_from(f"<{count}i", data, start + 4) == (-1, -1)
+    assert data[start + 4 : end] == b"\xff\xff\xff\xff" * 2
+
+
+def test_inspect_rw_file_rejects_self_referencing_material_list_indices(tmp_path):
+    mesh = make_grid_mesh("bad_matlist", size=4, texture_name="bad_tex")
+    mesh.materials.append(MeshMaterial(name="Mat2", texture_name="bad_tex2"))
+    data = bytearray(build_dff_bytes(mesh))
+    start, _end = material_list_struct_bounds(data)
+    count = struct.unpack_from("<I", data, start)[0]
+    data[start + 4 : start + 4 + 4 * count] = struct.pack(f"<{count}i", *range(count))
+    info, _path = write_and_inspect(tmp_path, "bad_matlist.dff", bytes(data))
+    assert info.is_gtasa_compatible is False
+    assert any(
+        "MaterialList slot 0 has invalid index 0" in error for error in info.errors
+    )
+    assert any(
+        "MaterialList slot 1 has invalid index 1" in error for error in info.errors
+    )
+
+
+def test_custom_dff_material_list_alias_slot_is_compatible(tmp_path):
+    struct_bytes = build_geometry_struct_payload(
+        flags=RPGEOMETRY_SA_STATIC, vertex_count=4, triangle_count=2
+    )
+    material_list = build_custom_material_list("alias_tex", indices=(-1, 0))
+    info, _path = write_and_inspect(
+        tmp_path,
+        "alias.dff",
+        build_custom_dff(struct_bytes, material_list=material_list),
+    )
+    assert info.errors == []
+    assert info.is_gtasa_compatible is True
+    assert info.material_names == ["alias_tex"]
+
+
 # --- 1b. Geometry struct byte layout -------------------------------------
 
 
@@ -633,7 +693,9 @@ def build_geometry_struct_payload(
 
 
 def build_custom_material_list(
-    texture_name: str, rw_version: int = RW_VERSION_GTASA
+    texture_name: str,
+    rw_version: int = RW_VERSION_GTASA,
+    indices: tuple[int, ...] = (-1,),
 ) -> bytes:
     """A minimal MaterialList whose texture name string chunk is unaligned."""
     material_body = _raw_chunk(
@@ -655,7 +717,10 @@ def build_custom_material_list(
     material_body += _raw_chunk(RW_EXTENSION, b"", rw_version)
     material = _raw_chunk(RW_MATERIAL, material_body, rw_version)
     list_struct = _raw_chunk(
-        RW_STRUCT, struct.pack("<II", 1, 0), rw_version
+        RW_STRUCT,
+        struct.pack("<I", len(indices))
+        + struct.pack(f"<{len(indices)}i", *indices),
+        rw_version,
     )
     return _raw_chunk(RW_MATERIAL_LIST, list_struct + material, rw_version)
 
