@@ -57,6 +57,9 @@ from janeconverter.renderware.constants import (
     RPGEOMETRYTEXTURED,
     RPGEOMETRYTEXTURED2,
     RPGEOMETRY_SA_STATIC,
+    RASTER_4444,
+    RASTER_565,
+    RASTER_FORMAT_MIPMAP,
     RW_ATOMIC,
     RW_BIN_MESH_PLG,
     RW_CLUMP,
@@ -76,7 +79,9 @@ from janeconverter.renderware.constants import (
     RW_SKIN_PLG,
     RW_STRING,
     RW_STRUCT,
+    RW_TEX_DICTIONARY,
     RW_TEXTURE,
+    RW_TEXTURE_NATIVE,
     RW_TXD_DEVICE_D3D8,
     RW_VERSION_GTA3,
     RW_VERSION_GTASA,
@@ -3475,3 +3480,254 @@ def test_cli_rw_preset_samp_skin(tmp_path, capsys):
     info = inspect_rw_file(payload["dffPath"])
     assert info.frame_count == 33
     assert info.errors == []
+
+
+# --- 11. GTA SA / SA-MP chunk version and material dedup fixes -----------
+
+
+_CONTAINER_CHUNK_TYPES = frozenset(
+    {
+        RW_CLUMP,
+        RW_FRAME_LIST,
+        RW_GEOMETRY_LIST,
+        RW_ATOMIC,
+        RW_GEOMETRY,
+        RW_MATERIAL_LIST,
+        RW_MATERIAL,
+        RW_TEXTURE,
+        RW_EXTENSION,
+        RW_TEX_DICTIONARY,
+        RW_TEXTURE_NATIVE,
+    }
+)
+
+
+def _collect_chunk_headers(data: bytes, start: int, end: int, out: list) -> None:
+    """Recursively collect ``(chunk_type, library)`` from every chunk header."""
+    pos = start
+    limit = min(end, len(data))
+    while pos + 12 <= limit:
+        chunk_type, chunk_size, library = struct.unpack_from("<III", data, pos)
+        data_start = pos + 12
+        data_end = data_start + chunk_size
+        if data_end > limit:
+            break
+        out.append((chunk_type, library))
+        if chunk_type in _CONTAINER_CHUNK_TYPES:
+            _collect_chunk_headers(data, data_start, data_end, out)
+        pos = data_end
+
+
+@pytest.mark.usefixtures("no_blender")
+def test_all_written_chunks_carry_a_nonzero_library_version(tmp_path):
+    texture = write_png(str(tmp_path / "audit_tex.png"), 32, 32, (20, 40, 60), mode="RGB")
+    obj_path = write_obj_with_mtl(str(tmp_path), "audit_static", texture)
+    static_result = convert_3d_to_renderware(
+        obj_path, output_dir=str(tmp_path / "static_out")
+    )
+    assert static_result.success is True, static_result.error
+
+    pmx_path = tmp_path / "audit_rigged.pmx"
+    pmx_path.write_bytes(build_pmx_rigged_bytes())
+    write_png(str(tmp_path / "skin.png"), 32, 32, (180, 130, 100), mode="RGB")
+    rigged_result = convert_3d_to_renderware(
+        str(pmx_path), output_dir=str(tmp_path / "rigged_out"), preset="samp_skin"
+    )
+    assert rigged_result.success is True, rigged_result.error
+
+    targets = {
+        "static_dff": static_result.dff_path,
+        "samp_skin_dff": rigged_result.dff_path,
+        "static_txd": static_result.txd_path,
+        "samp_skin_txd": rigged_result.txd_path,
+    }
+    for label, path in targets.items():
+        with open(path, "rb") as handle:
+            data = handle.read()
+        headers: list[tuple[int, int]] = []
+        _collect_chunk_headers(data, 0, len(data), headers)
+        assert headers, label
+        zero_chunks = [chunk_type for chunk_type, library in headers if library == 0]
+        assert zero_chunks == [], f"{label} emitted zero library chunks: {zero_chunks}"
+
+
+@pytest.mark.parametrize(
+    "mode,expected",
+    [("RGB", RASTER_565), ("RGBA", RASTER_4444)],
+)
+def test_compressed_txd_writes_the_dxt_raster_format(tmp_path, mode, expected):
+    image = Image.new("RGB", (64, 64), (30, 90, 200))
+    if mode == "RGBA":
+        alpha = Image.new("L", (64, 64), 255)
+        alpha.paste(40, (0, 0, 64, 32))
+        image = image.convert("RGBA")
+        image.putalpha(alpha)
+    path = str(tmp_path / f"raster_{mode}.txd")
+    write_txd_with_budget([(f"raster_{mode}", image)], path, 1 << 20)
+    with open(path, "rb") as handle:
+        data = handle.read()
+    start, _end = native_texture_struct_bounds(data)
+    raster_format = struct.unpack_from("<I", data, start + 72)[0]
+    assert (raster_format & ~RASTER_FORMAT_MIPMAP) == expected
+    assert data[start + 76 : start + 80] == (b"DXT5" if mode == "RGBA" else b"DXT1")
+
+
+@pytest.mark.usefixtures("no_blender")
+def test_output_stem_is_capped_for_img_directory_entries(tmp_path):
+    texture = write_png(str(tmp_path / "tex.png"), 16, 16, (60, 120, 180), mode="RGB")
+    long_stem = "Remielle-White-NoHandChestCollision"
+    obj_path = write_obj_with_mtl(str(tmp_path), long_stem, texture)
+    result = convert_3d_to_renderware(obj_path, output_dir=str(tmp_path / "out"))
+    assert result.success is True, result.error
+    dff_name = os.path.basename(result.dff_path)
+    txd_name = os.path.basename(result.txd_path)
+    assert len(dff_name) <= 23
+    assert len(txd_name) <= 23
+    assert len(os.path.splitext(dff_name)[0]) <= 19
+    assert len(os.path.splitext(txd_name)[0]) <= 19
+    assert dff_name.endswith(".dff")
+    assert txd_name.endswith(".txd")
+
+    short_obj = write_obj_with_mtl(str(tmp_path), "short", texture)
+    short_result = convert_3d_to_renderware(
+        short_obj, output_dir=str(tmp_path / "short_out")
+    )
+    assert short_result.success is True, short_result.error
+    assert os.path.basename(short_result.dff_path) == "short.dff"
+    assert os.path.basename(short_result.txd_path) == "short.txd"
+
+
+def _write_multi_material_obj(
+    directory: str,
+    stem: str,
+    material_specs: list[tuple[str, str, str]],
+) -> str:
+    """Write a quad strip with one quad per ``(name, map_kd, kd)`` spec."""
+    obj_path = os.path.join(directory, f"{stem}.obj")
+    mtl_path = os.path.join(directory, f"{stem}.mtl")
+    with open(mtl_path, "w", encoding="utf-8") as handle:
+        for name, texture, kd in material_specs:
+            handle.write(f"newmtl {name}\n")
+            if kd:
+                handle.write(f"Kd {kd}\n")
+            if texture:
+                handle.write(f"map_Kd {texture}\n")
+
+    count = len(material_specs)
+    lines = [f"mtllib {stem}.mtl"]
+    for column in range(count + 1):
+        u = column / float(max(count, 1))
+        lines.append(f"v {column:.4f} 0.0 0.0")
+        lines.append(f"v {column:.4f} 0.0 1.0")
+        lines.append(f"vt {u:.4f} 0.0")
+        lines.append(f"vt {u:.4f} 1.0")
+    lines.append("vn 0.0 1.0 0.0")
+    for index, (name, _texture, _kd) in enumerate(material_specs):
+        bottom_left = 2 * index + 1
+        top_left = bottom_left + 1
+        bottom_right = bottom_left + 2
+        top_right = bottom_left + 3
+        lines.append(f"usemtl {name}")
+        lines.append(
+            f"f {bottom_left}/{bottom_left}/1 {top_left}/{top_left}/1 "
+            f"{top_right}/{top_right}/1"
+        )
+        lines.append(
+            f"f {bottom_left}/{bottom_left}/1 {top_right}/{top_right}/1 "
+            f"{bottom_right}/{bottom_right}/1"
+        )
+    with open(obj_path, "w", encoding="utf-8") as handle:
+        handle.write("\n".join(lines) + "\n")
+    return obj_path
+
+
+def _find_bin_mesh_plg_payloads(data: bytes) -> list[bytes]:
+    """Return the payload bytes of every BinMeshPLG chunk in a static DFF."""
+    root_size = struct.unpack_from("<I", data, 4)[0]
+    found: list[bytes] = []
+
+    def walk(start: int, end: int) -> None:
+        for chunk_type, data_start, data_end in _packed_chunks(data, start, end):
+            if chunk_type == RW_BIN_MESH_PLG:
+                found.append(data[data_start:data_end])
+            elif chunk_type in (RW_GEOMETRY_LIST, RW_GEOMETRY, RW_EXTENSION):
+                walk(data_start, data_end)
+
+    walk(12, root_size + 12)
+    return found
+
+
+@pytest.mark.usefixtures("no_blender")
+def test_shared_textures_and_identical_materials_are_deduplicated(tmp_path):
+    tex_a = write_png(str(tmp_path / "shared_a.png"), 32, 32, (180, 40, 90), mode="RGB")
+    tex_b = write_png(str(tmp_path / "shared_b.png"), 32, 32, (40, 90, 180), mode="RGB")
+    specs = []
+    for index in range(10):
+        texture = tex_a if index % 2 == 0 else tex_b
+        specs.append((f"Mat{index}", os.path.basename(texture), "0.80 0.80 0.80"))
+    obj_path = _write_multi_material_obj(str(tmp_path), "shared", specs)
+
+    result = convert_3d_to_renderware(obj_path, output_dir=str(tmp_path / "out"))
+    assert result.success is True, result.error
+    assert result.verified is True
+    assert result.texture_count == 2
+
+    txd_info = inspect_rw_file(result.txd_path)
+    assert txd_info.errors == []
+    assert len(txd_info.textures) == 2
+    assert len(set(txd_info.texture_names)) == 2
+
+    dff_info = inspect_rw_file(result.dff_path)
+    assert dff_info.errors == []
+    assert dff_info.is_gtasa_compatible is True
+    assert len(dff_info.material_names) == 2
+    assert sorted(dff_info.material_names) == sorted(txd_info.texture_names)
+
+    with open(result.dff_path, "rb") as handle:
+        data = handle.read()
+    start, _end = material_list_struct_bounds(data)
+    assert struct.unpack_from("<I", data, start)[0] == 2
+    split_counts = [
+        struct.unpack_from("<I", payload, 4)[0]
+        for payload in _find_bin_mesh_plg_payloads(data)
+    ]
+    assert split_counts == [2]
+
+    verdict = verify_rw_pair(result.dff_path, result.txd_path, result.max_size_bytes)
+    assert verdict["verified"] is True
+    assert verdict["errors"] == []
+
+
+@pytest.mark.usefixtures("no_blender")
+def test_consolidation_keeps_distinct_colors_and_textures(tmp_path):
+    write_png(str(tmp_path / "same.png"), 32, 32, (30, 120, 210), mode="RGB")
+    specs = [
+        ("MatA", "same.png", "0.20 0.40 0.60"),
+        ("MatB", "same.png", "0.90 0.10 0.10"),
+    ]
+    obj_path = _write_multi_material_obj(str(tmp_path), "distinct", specs)
+    result = convert_3d_to_renderware(obj_path, output_dir=str(tmp_path / "out"))
+    assert result.success is True, result.error
+    assert result.texture_count == 1
+    assert len(inspect_rw_file(result.txd_path).textures) == 1
+    dff_info = inspect_rw_file(result.dff_path)
+    assert dff_info.errors == []
+    assert len(dff_info.material_names) == 2
+
+
+@pytest.mark.usefixtures("no_blender")
+def test_untextured_materials_share_one_swatch_per_color(tmp_path):
+    specs = [
+        ("RedA", "", "0.80 0.10 0.10"),
+        ("RedB", "", "0.80 0.10 0.10"),
+        ("BlueA", "", "0.10 0.10 0.80"),
+        ("BlueB", "", "0.10 0.10 0.80"),
+    ]
+    obj_path = _write_multi_material_obj(str(tmp_path), "swatches", specs)
+    result = convert_3d_to_renderware(obj_path, output_dir=str(tmp_path / "out"))
+    assert result.success is True, result.error
+    assert result.texture_count == 2
+    assert len(inspect_rw_file(result.txd_path).textures) == 2
+    dff_info = inspect_rw_file(result.dff_path)
+    assert dff_info.errors == []
+    assert len(dff_info.material_names) == 2

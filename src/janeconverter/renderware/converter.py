@@ -233,28 +233,23 @@ def _run_blender_extraction(blender_path: str, input_path: str, work_dir: str) -
 # --- texture handling -----------------------------------------------------
 
 
-def _unique_texture_names(materials: list[MeshMaterial]) -> list[str]:
-    """One sanitized, collision free RenderWare name per material slot.
+def _alloc_texture_name(source: str, used: set[str]) -> str:
+    """Sanitized, collision free RenderWare texture name registered in ``used``.
 
     The name is written back onto the material so the ``.dff`` material and the
     ``.txd`` entry always agree, which is what stops SA rendering the surface
     untextured.
     """
-    used: set[str] = set()
-    names: list[str] = []
-    for material in materials:
-        source = material.texture_name or material.texture_path or material.name or "texture"
-        base = sanitize_rw_name(source)
-        candidate = base
-        counter = 1
-        while candidate.lower() in used:
-            suffix = f"_{counter}"
-            candidate = base[: max(1, MAX_TEX_NAME_LEN - 1 - len(suffix))] + suffix
-            counter += 1
-        candidate = candidate[: MAX_TEX_NAME_LEN - 1]
-        used.add(candidate.lower())
-        names.append(candidate)
-    return names
+    base = sanitize_rw_name(source)
+    candidate = base
+    counter = 1
+    while candidate.lower() in used:
+        suffix = f"_{counter}"
+        candidate = base[: max(1, MAX_TEX_NAME_LEN - 1 - len(suffix))] + suffix
+        counter += 1
+    candidate = candidate[: MAX_TEX_NAME_LEN - 1]
+    used.add(candidate.lower())
+    return candidate
 
 
 def _load_texture_image(path: str) -> Optional[Image.Image]:
@@ -267,44 +262,112 @@ def _load_texture_image(path: str) -> Optional[Image.Image]:
         return None
 
 
+def _material_color_key(material: MeshMaterial) -> tuple[int, int, int, int]:
+    """Normalised RGBA tuple matching what the DFF material struct stores."""
+    color = material.color or (255, 255, 255, 255)
+    red = _clamp_byte(color[0])
+    green = _clamp_byte(color[1])
+    blue = _clamp_byte(color[2])
+    alpha = _clamp_byte(color[3]) if len(color) > 3 else 255
+    return (red, green, blue, alpha)
+
+
 def _swatch_image(color) -> Image.Image:
     """Solid 64x64 RGBA swatch standing in for a material with no image."""
-    red, green, blue, alpha = _payload_color(color)
+    red, green, blue, alpha = color if color else (255, 255, 255, 255)
     return Image.new("RGBA", (SWATCH_SIZE, SWATCH_SIZE), (red, green, blue, alpha))
 
 
 def _build_texture_set(
     mesh: MeshData, base_dir: str
 ) -> tuple[list[tuple[str, Image.Image]], list[str]]:
-    """Pair every material slot with an image and a matching RenderWare name."""
-    names = _unique_texture_names(mesh.materials)
+    """Pair every material slot with an image and a matching RenderWare name.
+
+    Materials that resolve to the same source image file share one texture
+    entry, and untextured materials with the same diffuse colour share one
+    synthesized 64x64 swatch, so the dictionary never carries duplicates.
+    """
     warnings: list[str] = []
     textures: list[tuple[str, Image.Image]] = []
+    used_names: set[str] = set()
+    name_by_source: dict[str, str] = {}
+    name_by_swatch: dict[tuple[int, int, int, int], str] = {}
     synthesized = 0
 
-    for material, name in zip(mesh.materials, names):
-        material.texture_name = name
-        image = _load_texture_image(_resolve_source_path(material.texture_path, base_dir))
-        if image is None:
-            image = _swatch_image(material.color)
+    if not mesh.materials:
+        fallback = sanitize_rw_name(mesh.name or "model")
+        mesh.materials = [MeshMaterial(name="material_0", texture_name=fallback)]
+
+    for material in mesh.materials:
+        source_hint = (
+            material.texture_name or material.texture_path or material.name or "texture"
+        )
+        resolved = _resolve_source_path(material.texture_path, base_dir)
+        image = _load_texture_image(resolved)
+        if image is not None:
+            key = os.path.normcase(os.path.abspath(resolved))
+            name = name_by_source.get(key)
+            if name is None:
+                name = _alloc_texture_name(source_hint, used_names)
+                name_by_source[key] = name
+                textures.append((name, image))
+            material.texture_name = name
+            continue
+
+        color = _material_color_key(material)
+        name = name_by_swatch.get(color)
+        if name is None:
+            name = _alloc_texture_name(source_hint, used_names)
+            name_by_swatch[color] = name
+            textures.append((name, _swatch_image(color)))
             synthesized += 1
             warnings.append(
                 f"material {material.name!r} has no texture image on disk; "
                 f"wrote a {SWATCH_SIZE}x{SWATCH_SIZE} colour swatch named {name!r}"
             )
-        textures.append((name, image))
+        material.texture_name = name
 
-    if not textures:
-        fallback = sanitize_rw_name(mesh.name or "model")
-        mesh.materials = [MeshMaterial(name="material_0", texture_name=fallback)]
-        textures = [(fallback, _swatch_image((255, 255, 255, 255)))]
-        synthesized += 1
     if synthesized and synthesized == len(textures):
         warnings.append(
             "every texture was synthesized from material colour; the source asset "
             "carried no texture images"
         )
     return textures, warnings
+
+
+def _consolidate_materials(mesh: MeshData) -> None:
+    """Collapse materials that share texture name and colour into one slot.
+
+    Every face that referenced a collapsed slot is remapped to the surviving
+    slot, so the DFF carries one material per unique ``(texture_name, color)``
+    pair and BinMeshPLG emits one split per surviving material.
+    """
+    if not mesh.materials:
+        return
+    canonical: dict[tuple[str, tuple[int, int, int, int]], int] = {}
+    remap: list[int] = []
+    kept: list[MeshMaterial] = []
+    for material in mesh.materials:
+        key = (material.texture_name or "", _material_color_key(material))
+        index = canonical.get(key)
+        if index is None:
+            index = len(kept)
+            canonical[key] = index
+            kept.append(material)
+        remap.append(index)
+    if len(kept) == len(mesh.materials):
+        return
+    mesh.materials = kept
+    new_faces = []
+    for face in mesh.faces:
+        if len(face) < 4:
+            new_faces.append(face)
+            continue
+        material_index = int(face[3])
+        if material_index < 0 or material_index >= len(remap):
+            material_index = 0
+        new_faces.append((face[0], face[1], face[2], remap[material_index]))
+    mesh.faces = new_faces
 
 
 # --- backend selection ----------------------------------------------------
@@ -422,7 +485,13 @@ def convert_3d_to_renderware(
     source = os.path.abspath(os.path.expanduser(str(input_path or "")))
     extension = os.path.splitext(source)[1].lower()
     budget_bytes = max(MIN_SIZE_BYTES, int(max(float(max_size_mb), 0.0) * 1024 * 1024))
-    stem = sanitize_rw_name(os.path.splitext(os.path.basename(source))[0] or "model")
+    # GTA SA IMG CDirectory entries are 24 byte null terminated buffers: 19
+    # ASCII characters of stem plus the ".dff"/".txd" extension and a NUL.
+    stem = (
+        sanitize_rw_name(os.path.splitext(os.path.basename(source))[0] or "model")[:19]
+        .rstrip("._-")
+        or "model"
+    )
 
     warnings: list[str] = []
     work_dir = ""
@@ -504,6 +573,7 @@ def convert_3d_to_renderware(
             mesh, os.path.dirname(source)
         )
         warnings.extend(texture_warnings)
+        _consolidate_materials(mesh)
 
         # The .dff and .txd pair shares one budget: the mesh may take at most
         # 55 percent of it, never eating into a 25 percent reserve for the

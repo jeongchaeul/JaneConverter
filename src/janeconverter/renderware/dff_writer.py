@@ -451,17 +451,17 @@ def _build_material(material: MeshMaterial, rw_version: int) -> bytes:
     if texture_name:
         texture_body = bytearray()
         texture_body += _chunk(RW_STRUCT, struct.pack("<I", RW_TEXTURE_FILTER_FLAGS), rw_version)
-        texture_body += _string_chunk(texture_name)
-        texture_body += _string_chunk("")
+        texture_body += _string_chunk(texture_name, rw_version)
+        texture_body += _string_chunk("", rw_version)
         texture_body += _chunk(RW_EXTENSION, b"", rw_version)
         parts.append(_chunk(RW_TEXTURE, bytes(texture_body), rw_version))
     parts.append(_chunk(RW_EXTENSION, b"", rw_version))
     return _chunk(RW_MATERIAL, b"".join(parts), rw_version)
 
 
-def _string_chunk(text: str) -> bytes:
+def _string_chunk(text: str, rw_version: int = RW_VERSION_GTASA) -> bytes:
     """RW string chunk: null terminated and padded, size counts the padding."""
-    return _chunk(RW_STRING, text.encode("ascii", "replace") + b"\x00", 0)
+    return _chunk(RW_STRING, text.encode("ascii", "replace") + b"\x00", rw_version)
 
 
 def _build_material_list(materials: list[MeshMaterial], rw_version: int) -> bytes:
@@ -478,7 +478,7 @@ def _build_material_list(materials: list[MeshMaterial], rw_version: int) -> byte
 
 
 def _build_bin_mesh_plg(
-    triangles: list[tuple[int, int, int, int]], rw_version: int, library: int = 0
+    triangles: list[tuple[int, int, int, int]], rw_version: int, library: int
 ) -> bytes:
     """BinMeshPLG in triangle list mode, one split per material."""
     splits: dict[int, list[int]] = {}
@@ -776,7 +776,7 @@ def _build_frame_list(frame_names: list[str], rw_version: int) -> bytes:
     for name in frame_names:
         body += _chunk(
             RW_EXTENSION,
-            _chunk(RW_FRAME_NAME, name.encode("ascii", "replace") + b"\x00", 0),
+            _chunk(RW_FRAME_NAME, name.encode("ascii", "replace") + b"\x00", rw_version),
             rw_version,
         )
     return _chunk(RW_FRAME_LIST, bytes(body), rw_version)

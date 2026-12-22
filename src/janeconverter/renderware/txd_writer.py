@@ -18,7 +18,8 @@ from PIL import Image
 from .constants import (
     D3DFMT_A8R8G8B8,
     MAX_TEX_NAME_LEN,
-    RASTER_888,
+    RASTER_4444,
+    RASTER_565,
     RASTER_8888,
     RASTER_FORMAT_MIPMAP,
     RW_EXTENSION,
@@ -88,7 +89,7 @@ def _fixed_name_field(name: str) -> bytes:
     return encoded[: MAX_TEX_NAME_LEN - 1].ljust(MAX_TEX_NAME_LEN, b"\x00")
 
 
-def _chunk(chunk_type: int, payload: bytes, library: int = 0) -> bytes:
+def _chunk(chunk_type: int, payload: bytes, library: int) -> bytes:
     """Write a chunk header plus payload, padded to a 4 byte boundary."""
     padding = -len(payload) % 4
     return (
@@ -131,10 +132,11 @@ def _build_texture_native(
                 payloads.append(encode_dxt5_rgba(level, level_w, level_h))
             else:
                 payloads.append(encode_dxt1_rgba(level, level_w, level_h))
-        # SA's own compressed TXDs report 0x0500 for DXT1 and 0x0600 for DXT5;
-        # the engine takes the real format from the fourCC, so these bits are
-        # advisory but keep the file looking like a stock export.
-        raster_format = RASTER_888 if has_alpha else RASTER_8888
+        # Matches stock SA compressed TXDs (bb.txd / emmet.txd): the raster
+        # format advertises the 16 bit source layout, RASTER_565 for DXT1 and
+        # RASTER_4444 for DXT5, while the engine reads the real format from the
+        # fourCC. Never leave these as 0x0600/0x0500 (RASTER_888/RASTER_8888).
+        raster_format = RASTER_4444 if has_alpha else RASTER_565
         format_field = d3d_format
         if platform_id == RW_PLATFORM_D3D8:
             # The D3D8 native struct stores the DXT type index in its single
@@ -180,7 +182,7 @@ def _build_texture_native(
         body += struct.pack("<I", len(payload))
         body += payload
 
-    native = _chunk(RW_STRUCT, bytes(body), 0) + _chunk(RW_EXTENSION, b"", rw_version)
+    native = _chunk(RW_STRUCT, bytes(body), rw_version) + _chunk(RW_EXTENSION, b"", rw_version)
     return _chunk(RW_TEXTURE_NATIVE, native, rw_version)
 
 
