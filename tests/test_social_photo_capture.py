@@ -1113,3 +1113,88 @@ def test_fetch_twitter_manifest_handles_cookiejar_without_len(monkeypatch):
     assert manifest is not None
     assert len(manifest["photos"]) == 1
     assert closed == [True]
+
+
+def _relay_json(payload):
+    import json as _json
+
+    return _json.dumps(payload).replace('"', '\\"')
+
+
+def _api_media_entity(media_id, tweet_id, width, height, kind="photo", slot=1):
+    entity = {
+        "__typename": "ApiMediaEntity",
+        "expanded_url": f"https://x.com/creator/status/{tweet_id}/{kind}/{slot}",
+        "id_str": str(media_id),
+        "media_url_https": f"https://pbs.twimg.com/media/{media_id}.jpg",
+        "original_info": {"height": height, "width": width},
+        "type": kind,
+    }
+    if kind != "photo":
+        entity["video_info"] = {"duration_millis": 15045}
+    return entity
+
+
+def _relay_status_page(focal_id, focal_legacy, quoted_legacy=None):
+    result = {"__typename": "Tweet", "core": {}, "legacy": focal_legacy}
+    if quoted_legacy is not None:
+        result["quoted_status_result"] = {"result": {"legacy": quoted_legacy}}
+    record = {"id": f"VHdlZXRSZXN1bHRzOj{focal_id}=", "rest_id": focal_id, "result": result}
+    payload = {"data": {"tweet_result_by_rest_id": record}}
+    return (
+        '<html><head><meta property="og:title" content="Focal Post on X"/></head><body>'
+        f'<script>result:$R[49]={{kind:0,value:"{_relay_json(payload)}"}}</script>'
+        '<script>{"media_url_https":"https://pbs.twimg.com/media/Recommendation1.jpg",'
+        '"original_info":{"height":768,"width":576},"type":"photo"}</script>'
+        "</body></html>"
+    )
+
+
+def test_parse_twitter_html_scopes_photos_to_the_focal_post_only():
+    from janeconverter.social_photo_capture import _parse_twitter_html
+
+    focal_legacy = {
+        "entities": {
+            "media": [
+                {"expanded_url": "https://x.com/creator/status/2135024930454651058/photo/1"},
+                {"expanded_url": "https://x.com/creator/status/2135024930454651058/photo/2"},
+            ]
+        },
+        "media_entities2": [
+            _api_media_entity("HaEh1rJaMAABB-X", 2135024930454651058, 1381, 1139, slot=1),
+            _api_media_entity("HaEh2nma8AAHVTR", 2135024930454651058, 1272, 1237, slot=2),
+        ],
+        "rest_id": "2135024930454651058",
+    }
+    quoted_legacy = {
+        "extended_entities": {
+            "media": [_api_media_entity("HaGOLedbIAAMVM0", 2135144035841122599, 576, 768, kind="video")]
+        }
+    }
+
+    html = _relay_status_page("2135024930454651058", focal_legacy, quoted_legacy)
+    manifest = _parse_twitter_html(html, "https://x.com/_MRBGSD/status/2135024930454651058")
+
+    assert manifest is not None
+    assert manifest["media_kind"] == "photo"
+    assert [photo["id"] for photo in manifest["photos"]] == ["HaEh1rJaMAABB-X", "HaEh2nma8AAHVTR"]
+    assert manifest["photos"][0]["width"] == 1381
+    assert manifest["photos"][0]["height"] == 1139
+
+
+def test_parse_twitter_html_focal_post_video_still_reports_video():
+    from janeconverter.social_photo_capture import _parse_twitter_html
+
+    focal_legacy = {
+        "extended_entities": {
+            "media": [_api_media_entity("HaGOLedbIAAMVM0", 2135144035841122599, 576, 768, kind="video")]
+        },
+        "rest_id": "2135144035841122599",
+    }
+
+    html = _relay_status_page("2135144035841122599", focal_legacy)
+    manifest = _parse_twitter_html(html, "https://x.com/48pict/status/2135144035841122599")
+
+    assert manifest is not None
+    assert manifest["media_kind"] == "video"
+    assert not manifest.get("photos")

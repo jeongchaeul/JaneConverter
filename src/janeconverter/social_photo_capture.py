@@ -1246,6 +1246,149 @@ def is_twitter_post_url(url: str) -> bool:
         return False
 
 
+_TWITTER_FOCAL_ANCHOR = re.compile(r'\\?"tweet_result_by_rest_id\\?"')
+_TWITTER_MEDIA_ARRAY = re.compile(r'\\?"(?:media|media_entities2?)\\?"\s*:\s*\[')
+_TWITTER_VIDEO_TYPE = re.compile(r'\\?"type\\?"\s*:\s*\\?"(?:video|animated_gif)\\?"')
+_TWITTER_MEDIA_URL = re.compile(
+    r'\\?"media_url_https\\?"\s*:\s*\\?"https://pbs\.twimg\.com/media/([a-zA-Z0-9_-]+)'
+)
+_TWITTER_ORIGINAL_INFO = re.compile(
+    r'\\?"original_info\\?"\s*:\s*\{\s*\\?"(height|width)\\?"\s*:\s*(\d+)\s*,\s*'
+    r'\\?"(height|width)\\?"\s*:\s*(\d+)'
+)
+
+
+def _balanced_json_slice(text: str, start: int) -> str:
+    """Return the balanced object/array slice beginning at ``start`` (relay payloads use \\" escapes)."""
+    if start < 0 or start >= len(text) or text[start] not in "{[":
+        return ""
+    expected: list[str] = []
+    in_string = False
+    index = start
+    length = len(text)
+    while index < length:
+        char = text[index]
+        if in_string:
+            if char == "\\":
+                index += 2
+                continue
+            if char == '"':
+                in_string = False
+            index += 1
+            continue
+        if char == "\\" and index + 1 < length and text[index + 1] == '"':
+            in_string = True
+            index += 2
+            continue
+        if char == '"':
+            in_string = True
+            index += 1
+            continue
+        if char in "{[":
+            expected.append("}" if char == "{" else "]")
+        elif char in "}]":
+            if expected and char == expected[-1]:
+                expected.pop()
+                if not expected:
+                    return text[start : index + 1]
+        index += 1
+    return text[start:]
+
+
+def _twitter_media_entries(media_slice: str) -> list[str]:
+    """Split a ``media`` array slice into its top-level element objects.
+
+    Media entities nest objects (``features``, ``original_info``, ``video_info``) but their values never
+    carry stray braces, so a plain depth count separates the entries without tripping over the
+    relay-escaped quotes (every quote in the payload is written as ``\\"``).
+    """
+    entries: list[str] = []
+    depth = 0
+    start = -1
+    for index, char in enumerate(media_slice):
+        if char == "{":
+            if depth == 0:
+                start = index
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0 and start >= 0:
+                entries.append(media_slice[start : index + 1])
+                start = -1
+    return entries
+
+
+def _twitter_focal_media_slices(html: str, tweet_id: str) -> list[str]:
+    """Isolate the focal tweet's own ``media`` arrays so quoted or recommended tweets never leak in.
+
+    X status pages embed a ``tweet_result_by_rest_id`` record for the post being viewed. Everything
+    after its ``quoted_status_result`` belongs to the quoted post, so the region is cut there.
+    """
+    if not html or not tweet_id:
+        return []
+    marker = re.compile(r'\\?"rest_id\\?"\s*:\s*\\?"' + re.escape(tweet_id) + r'\\?"')
+    for anchor in _TWITTER_FOCAL_ANCHOR.finditer(html):
+        brace = html.find("{", anchor.end())
+        if brace < 0 or not marker.search(html, anchor.end(), brace + 600):
+            continue
+        region = _balanced_json_slice(html, brace)
+        if not region:
+            continue
+        quoted = re.search(r'\\?"quoted_status_result\\?"\s*:\s*\{', region)
+        if quoted:
+            region = region[: quoted.start()]
+        slices: list[str] = []
+        for media in _TWITTER_MEDIA_ARRAY.finditer(region):
+            array_slice = _balanced_json_slice(region, media.end() - 1)
+            if array_slice and (
+                _TWITTER_MEDIA_URL.search(array_slice) or _TWITTER_VIDEO_TYPE.search(array_slice)
+            ):
+                slices.append(array_slice)
+        if slices:
+            return slices
+    return []
+
+
+def _parse_twitter_focal_media(
+    media_slices: list[str],
+    tweet_id: str = "",
+) -> tuple[list[dict[str, Any]], bool]:
+    """Classify the focal tweet's own media entries: photos (with real dimensions) and any video signal."""
+    photos: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    has_video = False
+    owner_pattern = re.compile(r'\\?"expanded_url\\?"\s*:\s*\\?"https?://(?:www\.)?(?:x|twitter)\.com/[^/]+/status(?:es)?/(\d+)')
+    for array_slice in media_slices:
+        for entry in _twitter_media_entries(array_slice):
+            owner = owner_pattern.search(entry)
+            if owner and tweet_id and owner.group(1) != tweet_id:
+                continue
+            if _TWITTER_VIDEO_TYPE.search(entry):
+                has_video = True
+                continue
+            url_match = _TWITTER_MEDIA_URL.search(entry)
+            if not url_match:
+                continue
+            photo_id = url_match.group(1)
+            if photo_id in seen:
+                continue
+            seen.add(photo_id)
+            width, height = 2048, 2048
+            info = _TWITTER_ORIGINAL_INFO.search(entry)
+            if info:
+                first_key, first_val, second_key, second_val = info.groups()
+                dims = {first_key: int(first_val), second_key: int(second_val)}
+                width = max(dims.get("width", width), 1)
+                height = max(dims.get("height", height), 1)
+            photos.append({
+                "id": photo_id,
+                "url": f"https://pbs.twimg.com/media/{photo_id}?format=jpg&name=orig",
+                "width": width,
+                "height": height,
+            })
+    return photos, has_video
+
+
 def _parse_twitter_html(html: str, target_url: str) -> Optional[dict[str, Any]]:
     """Extract photo metadata or video signal from rendered Twitter / X HTML."""
     if not html:
@@ -1286,6 +1429,32 @@ def _parse_twitter_html(html: str, target_url: str) -> Optional[dict[str, Any]]:
             tombstone_ids.add(m.group(1))
         for m in re.finditer(r'https://pbs\.twimg\.com/media/([a-zA-Z0-9_-]+)[^\s"\'<>]*name=240x240', html):
             tombstone_ids.add(m.group(1))
+
+    tweet_id_match = re.search(r"/status(?:es)?/(\d+)", str(target_url or ""))
+    focal_slices = _twitter_focal_media_slices(
+        html, tweet_id_match.group(1) if tweet_id_match else ""
+    )
+    if focal_slices:
+        # Scope strictly to the focal tweet: quoted tweets, replies and recommendations on the
+        # same page carry their own media and must never be mistaken for this post's media.
+        focal_photos, focal_video = _parse_twitter_focal_media(
+            focal_slices, tweet_id_match.group(1) if tweet_id_match else ""
+        )
+        focal_photos = [p for p in focal_photos if p["id"] not in tombstone_ids]
+        if focal_photos:
+            return {
+                "platform": "twitter",
+                "title": clean_title,
+                "photos": focal_photos,
+                "media_kind": "photo",
+            }
+        if focal_video:
+            return {
+                "platform": "twitter",
+                "title": clean_title,
+                "media_kind": "video",
+            }
+        return None
 
     has_video = bool(
         re.search(r'\\?"type\\?":\s*\\?"(?:video|animated_gif)\\?"', html)
