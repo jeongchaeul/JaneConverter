@@ -162,6 +162,29 @@ where
     Some(remaining)
 }
 
+/// Resolves the working directory a `--headless` run should hand to the engine.
+///
+/// A Linux AppImage mounts its payload on a read only squashfs path such as
+/// `/tmp/.mount_JaneCoxxxxxx`, so `paths::project_root()` is not a writable
+/// directory there and any relative path the caller typed would resolve
+/// against the mounted image instead of their shell. The AppImage runtime
+/// exports `OWD` with the directory the user launched the image from, which is
+/// exactly the directory their relative paths refer to. Every other launch
+/// shape (plain binary, `cargo run`, packaged install) keeps the caller's real
+/// working directory.
+pub fn resolve_headless_working_dir(
+    appimage: Option<&std::ffi::OsStr>,
+    owd: Option<&std::ffi::OsStr>,
+    cwd: Option<PathBuf>,
+) -> Option<PathBuf> {
+    if let (Some(appimage), Some(owd)) = (appimage, owd) {
+        if !appimage.is_empty() && !owd.is_empty() {
+            return Some(PathBuf::from(owd));
+        }
+    }
+    cwd
+}
+
 /// Handles `--headless` before any GUI setup or instance guard work, forwarding
 /// the remaining arguments to the Python engine with inherited standard streams
 /// so the caller can read stdout/stderr and supply stdin.
@@ -170,8 +193,11 @@ pub fn try_headless() {
         return;
     };
     let python = paths::find_python();
+    let packaged = paths::packaged_engine(&python);
+    let project_root = paths::project_root();
     let mut command = std::process::Command::new(&python);
-    if !paths::packaged_engine(&python) {
+    let mut python_path_dirs: Vec<PathBuf> = Vec::new();
+    if !packaged {
         let is_uv = python
             .file_name()
             .and_then(|name| name.to_str())
@@ -179,18 +205,52 @@ pub fn try_headless() {
                 name.eq_ignore_ascii_case("uv") || name.eq_ignore_ascii_case("uv.exe")
             });
         if is_uv {
-            command.args(["run", "--locked", "python", "-m", "janeconverter.cli"]);
+            // `--project` makes `uv` read `pyproject.toml` and `uv.lock` from
+            // the checkout, so `--locked` and the package import both hold from
+            // any caller directory. Without it `uv` would look in the caller's
+            // directory and fail outside the repository.
+            command
+                .arg("run")
+                .arg("--project")
+                .arg(&project_root)
+                .arg("--locked")
+                .args(["python", "-m", "janeconverter.cli"]);
         } else {
+            // A bare interpreter has no project discovery of its own, so expose
+            // the checkout's `src` on `PYTHONPATH` while preserving whatever
+            // the caller already had there.
             command.args(["-m", "janeconverter.cli"]);
+            python_path_dirs.push(project_root.join("src"));
         }
     }
+    if !python_path_dirs.is_empty() {
+        if let Some(existing) = std::env::var_os("PYTHONPATH") {
+            python_path_dirs.extend(std::env::split_paths(&existing));
+        }
+        if let Ok(joined) = std::env::join_paths(python_path_dirs) {
+            command.env("PYTHONPATH", joined);
+        }
+    }
+    let cwd = std::env::current_dir().ok();
+    // `OWD` arrives from the environment, so only honor a resolved directory
+    // that still exists. Anything else keeps the caller's real directory.
+    let working_dir = match resolve_headless_working_dir(
+        std::env::var_os("APPIMAGE").as_deref(),
+        std::env::var_os("OWD").as_deref(),
+        cwd.clone(),
+    ) {
+        Some(dir) if dir.is_dir() => Some(dir),
+        _ => cwd.filter(|dir| dir.is_dir()),
+    };
     command
         .args(&args)
-        .current_dir(paths::project_root())
         .env("PYTHONUNBUFFERED", "1")
         .stdin(std::process::Stdio::inherit())
         .stdout(std::process::Stdio::inherit())
         .stderr(std::process::Stdio::inherit());
+    if let Some(dir) = working_dir {
+        command.current_dir(dir);
+    }
     paths::prepare_command(&mut command);
     // `prepare_command` sets CREATE_NO_WINDOW on Windows for GUI-spawned
     // children. Headless mode keeps inherited stdio handles, which still point
@@ -667,5 +727,53 @@ mod tests {
                 ("G_SLICE", "always-malloc"),
             ]
         );
+    }
+
+    #[test]
+    fn headless_working_dir_prefers_appimage_owd() {
+        let appimage = std::ffi::OsStr::new("/tmp/.mount_JaneCo123456/janeconverter-desktop");
+        let owd = std::ffi::OsStr::new("/home/jane/projects");
+        let cwd = PathBuf::from("/tmp/.mount_JaneCo123456");
+        assert_eq!(
+            resolve_headless_working_dir(Some(appimage), Some(owd), Some(cwd)),
+            Some(PathBuf::from("/home/jane/projects"))
+        );
+    }
+
+    #[test]
+    fn headless_working_dir_ignores_owd_without_appimage() {
+        let owd = std::ffi::OsStr::new("/home/jane/projects");
+        let cwd = PathBuf::from("/home/jane/media");
+        assert_eq!(
+            resolve_headless_working_dir(None, Some(owd), Some(cwd.clone())),
+            Some(cwd)
+        );
+    }
+
+    #[test]
+    fn headless_working_dir_falls_back_to_cwd_without_owd() {
+        let appimage = std::ffi::OsStr::new("/tmp/.mount_JaneCo123456/janeconverter-desktop");
+        let cwd = PathBuf::from("D:\\work");
+        assert_eq!(
+            resolve_headless_working_dir(Some(appimage), None, Some(cwd.clone())),
+            Some(cwd.clone())
+        );
+        assert_eq!(
+            resolve_headless_working_dir(
+                Some(appimage),
+                Some(std::ffi::OsStr::new("")),
+                Some(cwd.clone())
+            ),
+            Some(cwd.clone())
+        );
+        assert_eq!(
+            resolve_headless_working_dir(
+                Some(std::ffi::OsStr::new("")),
+                Some(std::ffi::OsStr::new("/home/jane")),
+                Some(cwd.clone())
+            ),
+            Some(cwd.clone())
+        );
+        assert_eq!(resolve_headless_working_dir(None, None, None), None);
     }
 }
