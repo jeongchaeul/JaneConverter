@@ -1612,6 +1612,30 @@ def test_parse_obj_with_mtl(tmp_path):
     assert mesh.materials[0].color[:3] == (204, 61, 20)
 
 
+def test_parse_obj_with_shift_jis_mtl(tmp_path):
+    """MMD OBJ exports are Shift-JIS; a UTF-8 read garbles 丁 and 髪D."""
+    png_path = write_png(str(tmp_path / "丁.png"), 16, 16, (200, 100, 40), mode="RGB")
+    obj_path = os.path.join(str(tmp_path), "skin.obj")
+    mtl_path = os.path.join(str(tmp_path), "skin.mtl")
+    with open(mtl_path, "wb") as handle:
+        handle.write("newmtl 丁\n".encode("cp932"))
+        handle.write("Kd 1 1 1\n".encode("cp932"))
+        handle.write("map_Kd 丁.png\n".encode("cp932"))
+    with open(obj_path, "wb") as handle:
+        handle.write("mtllib skin.mtl\n".encode("cp932"))
+        handle.write(b"v 0 0 0\nv 1 0 0\nv 0 1 0\n")
+        handle.write(b"vt 0 0\nvt 1 0\nvt 0 1\n")
+        handle.write("usemtl 丁\n".encode("cp932"))
+        handle.write("f 1/1 2/2 3/3\n".encode("cp932"))
+
+    mesh = parse_obj_file(obj_path)
+    assert mesh.vertex_count == 3
+    assert len(mesh.materials) == 1
+    assert mesh.materials[0].name == "丁"
+    assert mesh.materials[0].texture_path == "丁.png"
+    assert mesh.materials[0].texture_name == "丁"
+
+
 def test_parse_stl_binary(tmp_path):
     stl_path = str(tmp_path / "tri.stl")
     with open(stl_path, "wb") as handle:

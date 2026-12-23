@@ -155,12 +155,38 @@ def _strip_quotes(token: str) -> str:
     return token
 
 
+# Wavefront text from Japanese MMD tools is routinely Shift-JIS, not UTF-8.
+_OBJ_TEXT_ENCODINGS = ("utf-8-sig", "cp932", "latin-1")
+
+
+def _read_text_lines(path: str) -> list[str]:
+    """Read a Wavefront text file, detecting UTF-8 versus Shift-JIS.
+
+    MMD exporters write ``.obj``/``.mtl`` in cp932, so a hard UTF-8 read with
+    ``errors="replace"`` turns a material name like ``丁`` or ``髪D`` into
+    U+FFFD. The declared ``map_Kd`` basename then matches no file on disk, the
+    resolver returns nothing, and every material falls back to a blank colour
+    swatch, which is what produces a nearly empty ``.txd``. Decoding is chosen
+    by trying each encoding in order and keeping the first that decodes
+    cleanly; ``latin-1`` never fails, so it is the last resort.
+    """
+    with open(path, "rb") as handle:
+        raw = handle.read()
+    if raw[:3] == b"\xef\xbb\xbf":
+        raw = raw[3:]
+    for encoding in _OBJ_TEXT_ENCODINGS:
+        try:
+            return raw.decode(encoding).splitlines()
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", "replace").splitlines()
+
+
 def _parse_mtl(path: str) -> dict[str, dict]:
     """Read a .mtl into ``{name: {"texture": path, "color": (r, g, b, a)}}``."""
     materials: dict[str, dict] = {}
     try:
-        with open(path, "r", encoding="utf-8", errors="replace") as handle:
-            lines = handle.readlines()
+        lines = _read_text_lines(path)
     except OSError:
         return materials
 
@@ -200,8 +226,7 @@ def _parse_mtl(path: str) -> dict[str, dict]:
 def parse_obj_file(path: str) -> MeshData:
     """Parse a Wavefront .obj (with .mtl textures) into a triangulated mesh."""
     try:
-        with open(path, "r", encoding="utf-8-sig", errors="replace") as handle:
-            lines = handle.readlines()
+        lines = _read_text_lines(path)
     except OSError as exc:
         raise MeshParseError(f"cannot read OBJ file: {exc}") from exc
 
