@@ -1071,8 +1071,15 @@ def _extract_mesh(
     prefer_blender: bool,
     work_dir: str,
     warnings: list[str],
+    needs_rig: bool = False,
 ) -> tuple[MeshData, str]:
-    """Pick a backend, cascade on failure, and return ``(mesh, backend_name)``."""
+    """Pick a backend, cascade on failure, and return ``(mesh, backend_name)``.
+
+    ``needs_rig`` marks a rigged target (``samp_skin``). The Blender extractor
+    payload carries no bone channel at all, so for MMD sources it would drop
+    the whole skeleton. Those sources therefore go straight to the native
+    readers, which do decode the bone table and per-vertex weights.
+    """
     wants_blender = False
 
     if extension in BLENDER_REQUIRED_EXTENSIONS:
@@ -1084,8 +1091,11 @@ def _extract_mesh(
         wants_blender = True
     elif extension in MMD_EXTENSIONS:
         # mmd_tools gives a far better rigless import, but the native readers
-        # are always available as the fallback.
-        if blender_path and blender_info and blender_info.get("addons", {}).get("mmd_tools"):
+        # are always available as the fallback. A rigged target must not take
+        # the Blender route, because its payload has no weights.
+        if needs_rig:
+            wants_blender = False
+        elif blender_path and blender_info and blender_info.get("addons", {}).get("mmd_tools"):
             wants_blender = True
     elif extension in NATIVE_PARSE_EXTENSIONS:
         wants_blender = bool(blender_path) and prefer_blender
@@ -1256,6 +1266,7 @@ def convert_3d_to_renderware(
                 prefer_blender,
                 work_dir,
                 warnings,
+                needs_rig=rigged,
             )
         except (RwConvertError, MeshParseError, OSError) as exc:
             return _failure(str(exc), "blender" if resolved_blender else "native")

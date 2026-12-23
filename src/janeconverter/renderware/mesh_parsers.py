@@ -752,18 +752,24 @@ def _parse_pmx_bones(
             parent = cursor.signed_index(bone_index_size)
             cursor.i32()  # deform layer
             flags = cursor.u16()
+            # 0x0001 set means the tail reference is a bone index; clear means
+            # it is a 12 byte Vec3 connection offset. Matches mmd_tools
+            # ``Bone.load`` and the PMX 2.0 spec.
             if flags & 0x0001:
-                cursor.skip(12)  # tail position offset
-            else:
                 cursor.signed_index(bone_index_size)  # tail bone index
+            else:
+                cursor.skip(12)  # tail position offset
+            # 0x0100 rotate-inherit and 0x0200 translate-inherit share one
+            # payload. 0x0080 is a passive modifier bit (local parent inherit)
+            # and carries no payload, so it must never be treated as inherit.
             if flags & 0x0300:  # inherit rotation / translation
                 cursor.signed_index(bone_index_size)
                 cursor.f32()
-            if flags & 0x0400:  # fixed axis
+            if flags & 0x0400:  # fixed axis, Vec3
                 cursor.skip(12)
-            if flags & 0x0800:  # local coordinate axes
+            if flags & 0x0800:  # local coordinate axes, 2 x Vec3
                 cursor.skip(24)
-            if flags & 0x2000:  # external parent deform
+            if flags & 0x2000:  # external parent deform, int key
                 cursor.i32()
             if flags & 0x0020:  # IK chain
                 cursor.signed_index(bone_index_size)  # target
@@ -921,7 +927,9 @@ def parse_pmx_bytes(data: bytes, name: str = "pmx") -> MeshData:
         cursor.signed_index(texture_index_size)  # environment texture
         cursor.u8()  # environment blend mode
         toon_reference = cursor.u8()
-        cursor.skip(1 if toon_reference == 0 else texture_index_size)  # toon texture
+        # 0 means a texture table index, 1 means a built-in shared toon slot
+        # which is always read as a single byte.
+        cursor.skip(texture_index_size if toon_reference == 0 else 1)  # toon texture
         _decode_pmx_text(cursor, encoding)  # memo
         face_count = cursor.i32()
 

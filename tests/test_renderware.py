@@ -2164,6 +2164,52 @@ def test_mesh_from_payload_rejects_empty():
         mesh_from_payload({"vertices": [], "faces": []})
 
 
+def test_samp_skin_mmd_source_ignores_blender_when_rig_is_needed(tmp_path, monkeypatch):
+    """A rigged target must not take the Blender route, which carries no bones."""
+    source = tmp_path / "rigged.pmx"
+    source.write_bytes(build_pmx_rigged_bytes())
+    write_png(str(tmp_path / "skin.png"), 32, 32, (180, 130, 100), mode="RGB")
+
+    calls: list = []
+
+    def _fake_blender(argv, timeout=None):
+        calls.append(argv)
+        return 0, "", ""
+
+    monkeypatch.setattr(converter_module, "run_subprocess_binary", _fake_blender)
+    monkeypatch.setattr(
+        converter_module, "get_blender_binary", lambda *_a, **_k: "blender"
+    )
+    monkeypatch.setattr(
+        converter_module,
+        "detect_blender_info",
+        lambda *_a, **_k: {
+            "available": True,
+            "path": "blender",
+            "version": "5.2.3",
+            "addons": {"mmd_tools": True, "dragonff": False},
+        },
+    )
+
+    result = convert_3d_to_renderware(
+        str(source), output_dir=str(tmp_path / "out"), preset="samp_skin"
+    )
+    assert result.success is True, result.error
+    # The rig survives only on the native reader, so Blender must not run.
+    assert result.backend_used == "native"
+    assert calls == []
+    info = inspect_rw_file(result.dff_path)
+    assert info.frame_count == 33
+    assert info.errors == []
+
+    # The same source on a rigless preset still prefers mmd_tools.
+    rigless = convert_3d_to_renderware(
+        str(source), output_dir=str(tmp_path / "out_rigless"), preset="gtasa"
+    )
+    assert rigless.success is True, rigless.error
+    assert calls, "rigless MMD conversion should still consider mmd_tools"
+
+
 # --- 7. CLI bridge schema ------------------------------------------------
 
 
@@ -2974,15 +3020,21 @@ def build_pmx_rigged_bytes() -> bytes:
         ("髪01", "Hair01", (0.0, 0.80, 0.0), 5),
     ]
     out += struct.pack("<i", len(bones))
-    for local_name, alt_name, position, parent in bones:
+    for slot, (local_name, alt_name, position, parent) in enumerate(bones):
         for text in (local_name, alt_name):
             raw = text.encode("utf-8")
             out += struct.pack("<i", len(raw)) + raw
         out += struct.pack("<3f", *position)
         out += struct.pack("<b", parent)
         out += struct.pack("<i", 0)  # deform layer
-        out += struct.pack("<H", 0)  # flags: tail is a bone index
-        out += struct.pack("<b", -1)  # tail bone index
+        if slot % 2 == 0:
+            # 0x0001 set: the connection target is a bone index.
+            out += struct.pack("<H", 0x0001)
+            out += struct.pack("<b", -1)  # tail bone index
+        else:
+            # 0x0001 clear: the connection target is a 12 byte Vec3 offset.
+            out += struct.pack("<H", 0x0000)
+            out += struct.pack("<3f", 0.0, 1.0, 0.0)  # tail position offset
     return bytes(out)
 
 
@@ -4421,6 +4473,176 @@ def test_pmd_texture_field_splits_diffuse_from_sphere_map(tmp_path, texture_fiel
     assert mesh.materials[0].texture_path == expected_path
     expected_name = os.path.splitext(expected_path)[0] if expected_path else ""
     assert mesh.materials[0].texture_name == expected_name
+
+
+# --- 13b. PMX 2.0 bone tail and material toon reference spec --------------
+
+_PMX_SIGNED_INDEX = {1: "<b", 2: "<h", 4: "<i"}
+
+
+def _pmx_spec_bytes(
+    texture_index_size: int,
+    toon_refs: list[int],
+    bone_tail_flags: list[int],
+) -> bytes:
+    """PMX 2.0 covering both legal encodings of the bone tail and material toon.
+
+    ``bone_tail_flags`` drives the per-bone ``0x0001`` bit: set means the
+    connection target is a bone index, clear means a 12 byte Vec3 offset.
+    ``toon_refs`` drives each material's toon byte: ``0`` means a texture table
+    index, ``1`` means a built-in shared toon read as a single byte.
+    """
+    pack_index = _PMX_SIGNED_INDEX[texture_index_size]
+    out = bytearray()
+    out += b"PMX "
+    out += struct.pack("<f", 2.0)
+    out += struct.pack("<B", 8)
+    # encoding=utf8, no extra vec4, vertex=1, texture=N, material=1, bone=1
+    out += bytes((1, 0, 1, texture_index_size, 1, 1, 1, 1))
+    for text in ("spec_probe", "spec_probe", "comment", "comment"):
+        raw = text.encode("utf-8")
+        out += struct.pack("<i", len(raw)) + raw
+
+    positions = [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 0.0, 1.0)]
+    out += struct.pack("<i", len(positions))
+    for position in positions:
+        out += struct.pack("<3f", *position)
+        out += struct.pack("<3f", 0.0, 1.0, 0.0)
+        out += struct.pack("<2f", 0.0, 0.0)
+        out += struct.pack("<B", 0)  # BDEF1
+        out += struct.pack("<b", 0)  # bone index
+        out += struct.pack("<f", 1.0)  # edge scale
+
+    indices = [0, 1, 2]
+    out += struct.pack("<i", len(indices))
+    out += bytes(indices)  # vertex index width is 1 here
+
+    textures = ("alpha.png", "beta.png")
+    out += struct.pack("<i", len(textures))
+    for texture in textures:
+        raw = texture.encode("utf-8")
+        out += struct.pack("<i", len(raw)) + raw
+
+    out += struct.pack("<i", len(toon_refs))
+    for slot, toon_reference in enumerate(toon_refs):
+        for _ in range(2):  # local + universal material name
+            raw = f"mat_{slot}".encode("utf-8")
+            out += struct.pack("<i", len(raw)) + raw
+        out += struct.pack("<4f", 1.0, 1.0, 1.0, 1.0)  # diffuse
+        out += struct.pack("<3f", 0.0, 0.0, 0.0)  # specular
+        out += struct.pack("<f", 0.0)  # specularity
+        out += struct.pack("<3f", 0.0, 0.0, 0.0)  # ambient
+        out += struct.pack("<B", 0)  # draw flags
+        out += struct.pack("<4f", 0.0, 0.0, 0.0, 1.0)  # edge colour
+        out += struct.pack("<f", 1.0)  # edge size
+        # Alternate the diffuse texture so a width desync also breaks the path.
+        out += struct.pack(pack_index, slot % len(textures))
+        out += struct.pack(pack_index, -1)  # environment texture
+        out += struct.pack("<B", 0)  # environment blend mode
+        out += struct.pack("<b", toon_reference)
+        if toon_reference == 0:
+            out += struct.pack(pack_index, 1)  # toon texture table index
+        else:
+            out += struct.pack("<b", toon_reference)  # built-in shared toon
+        memo = b"memo"
+        out += struct.pack("<i", len(memo)) + memo
+        out += struct.pack("<i", 0)  # this material owns no indices
+
+    out += struct.pack("<i", len(bone_tail_flags))
+    for slot, flags in enumerate(bone_tail_flags):
+        for text in (f"bone_{slot}", f"Bone{slot}"):
+            raw = text.encode("utf-8")
+            out += struct.pack("<i", len(raw)) + raw
+        out += struct.pack("<3f", 0.0, float(slot) * 0.25, 0.0)
+        out += struct.pack("<b", slot - 1)  # parent index, -1 for the root
+        out += struct.pack("<i", 0)  # deform layer
+        out += struct.pack("<H", flags)
+        if flags & 0x0001:
+            out += struct.pack("<b", -1)  # tail bone index
+        else:
+            out += struct.pack("<3f", 0.0, 1.0, 0.0)  # 12 byte tail offset
+    return bytes(out)
+
+
+def test_pmx_bone_tail_flag_selects_index_or_vec3():
+    """0x0001 set reads a bone index; clear reads a 12 byte Vec3 offset."""
+    payload = _pmx_spec_bytes(
+        texture_index_size=1,
+        toon_refs=[1],
+        bone_tail_flags=[0x0001, 0x0000, 0x0001, 0x0000, 0x0001],
+    )
+    mesh = parse_pmx_bytes(payload)
+
+    assert mesh.bone_names == ["bone_0", "bone_1", "bone_2", "bone_3", "bone_4"]
+    assert mesh.bone_alt_names == ["Bone0", "Bone1", "Bone2", "Bone3", "Bone4"]
+    assert mesh.bone_parents == [-1, 0, 1, 2, 3]
+    assert mesh.bone_positions == pytest.approx(
+        [(0.0, 0.0, 0.0), (0.0, 0.25, 0.0), (0.0, 0.5, 0.0), (0.0, 0.75, 0.0), (0.0, 1.0, 0.0)]
+    )
+
+
+def test_pmx_material_toon_reference_width_keeps_bone_table_in_sync():
+    """toon 0 is a full texture index; toon 1 is a single shared toon byte."""
+    payload = _pmx_spec_bytes(
+        texture_index_size=2,
+        toon_refs=[0, 1, 0, 1],
+        bone_tail_flags=[0x0001, 0x0000, 0x0001],
+    )
+    mesh = parse_pmx_bytes(payload)
+
+    assert [material.name for material in mesh.materials] == [
+        "mat_0",
+        "mat_1",
+        "mat_2",
+        "mat_3",
+    ]
+    # Texture index width is honoured, so the alternating paths survive.
+    assert [material.texture_path for material in mesh.materials] == [
+        "alpha.png",
+        "beta.png",
+        "alpha.png",
+        "beta.png",
+    ]
+    # Bones still read cleanly after the material block, proving no desync.
+    assert mesh.bone_names == ["bone_0", "bone_1", "bone_2"]
+    assert mesh.bone_parents == [-1, 0, 1]
+    assert mesh.bone_positions[2] == pytest.approx((0.0, 0.5, 0.0))
+    # And the geometry landed intact too.
+    assert mesh.vertex_count == 3
+    assert mesh.triangle_count == 1
+
+
+def test_pmx_inherit_flag_reads_payload_but_modifier_0x0080_does_not():
+    """0x0300 carries a bone index plus a weight; 0x0080 is payload-free."""
+    def build(first_flags: int, second_flags: int) -> bytes:
+        out = _pmx_spec_bytes(texture_index_size=1, toon_refs=[1], bone_tail_flags=[])
+        out = bytearray(out)
+        # Drop the empty bone count (4 bytes) and rewrite a two bone table.
+        out = out[:-4]
+        out += struct.pack("<i", 2)
+        for slot, flags in enumerate((first_flags, second_flags)):
+            for text in (f"bone_{slot}", f"Bone{slot}"):
+                raw = text.encode("utf-8")
+                out += struct.pack("<i", len(raw)) + raw
+            out += struct.pack("<3f", 0.0, float(slot), 0.0)
+            out += struct.pack("<b", slot - 1)
+            out += struct.pack("<i", 0)
+            out += struct.pack("<H", flags)
+            if flags & 0x0001:
+                out += struct.pack("<b", -1)
+            else:
+                out += struct.pack("<3f", 0.0, 1.0, 0.0)
+            if flags & 0x0300:
+                out += struct.pack("<b", -1) + struct.pack("<f", 0.5)
+        return bytes(out)
+
+    inherited = parse_pmx_bytes(build(0x0001 | 0x0100, 0x0000))
+    assert inherited.bone_names == ["bone_0", "bone_1"]
+    assert inherited.bone_parents == [-1, 0]
+
+    modified = parse_pmx_bytes(build(0x0001 | 0x0080, 0x0000))
+    assert modified.bone_names == ["bone_0", "bone_1"]
+    assert modified.bone_parents == [-1, 0]
 
 
 # --- 14. texture resolution and decoding regressions ----------------------
