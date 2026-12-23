@@ -131,38 +131,87 @@ MAX_NODE_DEPTH = 24
 # Path helper (importable outside Blender)
 # ---------------------------------------------------------------------------
 
+# A packaged runtime may not ship Python sources, so a frozen build carries the
+# extractor as this data file. Blender can only be pointed at a ``.py`` path, so
+# :func:`materialize_blender_script` copies it into the conversion work
+# directory, which the caller deletes when the conversion ends.
+SCRIPT_SOURCE_NAME = "blender_script.src"
+SCRIPT_RUNTIME_NAME = "blender_script.py"
+
+# Directory layouts an extractor may sit in, most specific first.
+_FROZEN_SCRIPT_LAYOUTS = (
+    ("janeconverter", "renderware"),
+    ("renderware",),
+    (),
+)
+
+
+def _frozen_script_roots() -> list:
+    """Directories a frozen (PyInstaller) build keeps the extractor in."""
+    roots = []
+    bundle_dir = getattr(sys, "_MEIPASS", "")
+    if bundle_dir:
+        roots.append(os.path.abspath(bundle_dir))
+    executable = getattr(sys, "executable", "")
+    if executable:
+        root = os.path.dirname(os.path.abspath(executable))
+        if root not in roots:
+            roots.append(root)
+    return roots
+
+
 def get_blender_script_path() -> str:
-    """Absolute path to this script, including inside PyInstaller bundles."""
+    """Absolute path to this script, including inside PyInstaller bundles.
+
+    A source checkout and an editable install carry ``blender_script.py``; a
+    frozen build carries ``blender_script.src``, because its runtime rejects
+    every ``*.py`` file. Whichever exists on disk is returned, so a caller that
+    needs something Blender can execute goes through
+    :func:`materialize_blender_script`.
+    """
     frozen = getattr(sys, "frozen", False)
     if frozen:
-        roots = []
-        bundle_dir = getattr(sys, "_MEIPASS", "")
-        if bundle_dir:
-            roots.append(os.path.abspath(bundle_dir))
-        if getattr(sys, "executable", ""):
-            roots.append(os.path.dirname(os.path.abspath(sys.executable)))
-        for root in roots:
-            for relative in (
-                ("janeconverter", "renderware", "blender_script.py"),
-                ("renderware", "blender_script.py"),
-                ("blender_script.py",),
-            ):
-                candidate = os.path.join(root, *relative)
-                if os.path.isfile(candidate):
-                    return candidate
+        for root in _frozen_script_roots():
+            for layout in _FROZEN_SCRIPT_LAYOUTS:
+                for name in (SCRIPT_RUNTIME_NAME, SCRIPT_SOURCE_NAME):
+                    candidate = os.path.join(root, *layout, name)
+                    if os.path.isfile(candidate):
+                        return candidate
     module_file = globals().get("__file__")
     if module_file:
         return os.path.abspath(module_file)
     # ``__main__`` executed without a real file: probe next to the package.
     here = os.path.dirname(os.path.abspath(sys.argv[0])) if sys.argv and sys.argv[0] else os.getcwd()
-    for relative in (
-        ("renderware", "blender_script.py"),
-        ("blender_script.py",),
-    ):
-        candidate = os.path.join(here, *relative)
-        if os.path.isfile(candidate):
-            return os.path.abspath(candidate)
-    return os.path.abspath(os.path.join(here, "blender_script.py"))
+    for name in (SCRIPT_RUNTIME_NAME, SCRIPT_SOURCE_NAME):
+        for relative in (
+            ("renderware", name),
+            (name,),
+        ):
+            candidate = os.path.join(here, *relative)
+            if os.path.isfile(candidate):
+                return os.path.abspath(candidate)
+    return os.path.abspath(os.path.join(here, SCRIPT_RUNTIME_NAME))
+
+
+def materialize_blender_script(work_dir: str) -> str:
+    """Return a runnable ``.py`` extractor, staging it into *work_dir* if needed.
+
+    A frozen build ships ``blender_script.src`` and an editable checkout already
+    has the real ``blender_script.py``. The data file is copied to
+    ``work_dir/blender_script.py`` so Blender is always handed Python source,
+    and the caller's work directory cleanup removes it again. A path that is
+    neither an existing source nor a staged data file is returned unchanged, so
+    the caller reports the same missing-script error it always did.
+    """
+    script = get_blender_script_path()
+    if script.lower().endswith(SCRIPT_RUNTIME_NAME):
+        return script
+    if not script.lower().endswith(SCRIPT_SOURCE_NAME) or not os.path.isfile(script):
+        return script
+    staged = os.path.join(work_dir, SCRIPT_RUNTIME_NAME)
+    if not os.path.isfile(staged):
+        shutil.copyfile(script, staged)
+    return staged
 
 
 # ---------------------------------------------------------------------------

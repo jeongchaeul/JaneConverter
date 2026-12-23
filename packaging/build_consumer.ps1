@@ -49,6 +49,18 @@ function Write-Checksum {
     Set-Content -LiteralPath "$Path.sha256" -Value "$hash  $(Split-Path $Path -Leaf)" -Encoding ascii
 }
 
+# The Blender extractor is executed by Blender and never imported, so it cannot
+# ship as Python source: the private runtime's *.py gate below deletes every
+# Python file. Stage it as a data file and the frozen engine materialises a .py
+# copy inside the conversion's disposable work directory before calling Blender.
+function Install-BlenderExtractorSource {
+    param([string]$EngineRoot)
+    $renderware = Join-Path $EngineRoot "_internal\janeconverter\renderware"
+    New-Item -ItemType Directory -Path $renderware -Force | Out-Null
+    Copy-Item -LiteralPath (Join-Path $repoRoot "src\janeconverter\renderware\blender_script.py") `
+        -Destination (Join-Path $renderware "blender_script.src") -Force
+}
+
 if ($SkipInstaller -and $SkipPortable) {
     throw "At least one of the installer or portable outputs must be enabled."
 }
@@ -204,6 +216,10 @@ $ytDlpEjsDir = Join-Path $runtimeEngine "_internal\yt_dlp_ejs"
 if (Test-Path -LiteralPath $ytDlpEjsDir) {
     Get-ChildItem -LiteralPath $ytDlpEjsDir -Recurse -Force -File -Filter "*.py" | Remove-Item -Force
 }
+# Staged after the engine is in place (built or reused from cache) so the
+# packaged runtime and the published CLI engine both carry the extractor.
+Install-BlenderExtractorSource -EngineRoot $runtimeEngine
+if ($engineCacheDir) { Install-BlenderExtractorSource -EngineRoot $engineCacheDir }
 Copy-Item -LiteralPath $ffmpeg -Destination (Join-Path $runtimeBin "ffmpeg.exe")
 Copy-Item -LiteralPath $ffprobe -Destination (Join-Path $runtimeBin "ffprobe.exe")
 Copy-Item -LiteralPath $node -Destination (Join-Path $runtimeBin "node.exe")

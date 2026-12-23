@@ -227,6 +227,19 @@ fi
 if [[ -d "$RUNTIME_ENGINE/_internal/yt_dlp_ejs" ]]; then
   find "$RUNTIME_ENGINE/_internal/yt_dlp_ejs" -type f -name '*.py' -delete
 fi
+# The Blender extractor is executed by Blender and never imported, so it cannot
+# ship as Python source: the *.py gate below deletes every Python file. Stage it
+# as a data file; the frozen engine materialises a .py copy inside the
+# conversion's disposable work directory before it calls Blender.
+install -d -m 0755 -- "$RUNTIME_ENGINE/_internal/janeconverter/renderware"
+install -m 0644 -- "$REPO_ROOT/src/janeconverter/renderware/blender_script.py" \
+  "$RUNTIME_ENGINE/_internal/janeconverter/renderware/blender_script.src"
+if [[ -n "$ENGINE_CACHE_DIR" ]]; then
+  # The published standalone CLI engine archive is cut from this cache.
+  install -d -m 0755 -- "$ENGINE_CACHE_DIR/_internal/janeconverter/renderware"
+  install -m 0644 -- "$REPO_ROOT/src/janeconverter/renderware/blender_script.py" \
+    "$ENGINE_CACHE_DIR/_internal/janeconverter/renderware/blender_script.src"
+fi
 install -m 0755 -- "$FFMPEG_PATH" "$RUNTIME_BIN/ffmpeg"
 install -m 0755 -- "$FFPROBE_PATH" "$RUNTIME_BIN/ffprobe"
 install -m 0755 -- "$NODE_PATH" "$RUNTIME_BIN/node"

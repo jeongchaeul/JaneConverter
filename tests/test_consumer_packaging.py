@@ -376,6 +376,76 @@ def test_each_consumer_build_runs_a_packaged_local_conversion_smoke_test():
         assert "--runtime-bin" in script
 
 
+def test_every_build_stages_the_blender_extractor_as_a_data_file():
+    """The packaged runtime forbids *.py, but Blender needs a real .py to run.
+
+    Each build stages ``src/janeconverter/renderware/blender_script.py`` as
+    ``_internal/janeconverter/renderware/blender_script.src`` right after
+    PyInstaller, and the frozen engine materialises a ``.py`` copy inside the
+    conversion's disposable work directory. The ``*.py`` gate stays untouched.
+    """
+    windows = read("packaging/build_consumer.ps1")
+    linux = read("packaging/build_linux.sh")
+    macos = read("packaging/build_macos.sh")
+
+    # Windows
+    assert '"src\\janeconverter\\renderware\\blender_script.py"' in windows
+    assert '"_internal\\janeconverter\\renderware"' in windows
+    assert '"blender_script.src"' in windows
+    assert '-Filter "*.py"' in windows
+
+    # Linux and macOS share one shell idiom.
+    for script in (linux, macos):
+        assert '"$REPO_ROOT/src/janeconverter/renderware/blender_script.py"' in script
+        assert '"$RUNTIME_ENGINE/_internal/janeconverter/renderware/blender_script.src"' in script
+        assert '"$ENGINE_CACHE_DIR/_internal/janeconverter/renderware/blender_script.src"' in script
+        assert "-name '*.py'" in script
+
+    # The staging has to happen before both the smoke test and the *.py gate,
+    # otherwise the packaged engine is rejected for shipping nothing usable.
+    forbidden_gate = {
+        "packaging/build_consumer.ps1": "Private runtime unexpectedly contains Python source files.",
+        "packaging/build_linux.sh": "Private runtime contains a forbidden source or build-tool file.",
+        "packaging/build_macos.sh": "Private runtime contains a forbidden source or build-tool file.",
+    }
+    for path, gate_message in forbidden_gate.items():
+        script = read(path)
+        staged_at = script.index("blender_script.src")
+        assert staged_at < script.index("smoke_test_engine.py")
+        assert staged_at < script.index(gate_message)
+
+
+def test_packaged_engine_smoke_test_requires_the_staged_extractor():
+    smoke = read("packaging/smoke_test_engine.py")
+
+    assert '"blender_script.src"' in smoke
+    assert '"_internal"' in smoke
+    # A source checkout runs the module directly and must stay exempt.
+    staging_start = smoke.index("staged_script")
+    guard = smoke.rindex("if args.engine:", 0, staging_start)
+    assert guard < staging_start
+    assert "\n" in smoke[guard:staging_start]
+
+
+
+def test_engine_cache_key_invalidates_engines_without_the_staged_extractor():
+    workflow = read(".github/workflows/continuous-updates.yml")
+
+    # The cached engine is republished as the standalone CLI engine archive, so
+    # a cache predating the staged extractor must never be reused.
+    assert "pyinstaller-engine-v1" not in workflow
+    assert workflow.count("pyinstaller-engine-v2") == 3
+
+
+def test_rebuild_guide_stages_the_blender_extractor_after_pyinstaller():
+    guide = read("packaging/REBUILD.md")
+
+    assert "blender_script.src" in guide
+    assert "_internal/janeconverter/renderware" in guide
+    assert guide.index("blender_script.src") < guide.index("--version")
+
+
+
 def test_release_workflows_pin_ffmpeg_asset_digests():
     for path in (
         ".github/workflows/release.yml",

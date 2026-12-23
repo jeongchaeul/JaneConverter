@@ -74,6 +74,21 @@ def main() -> int:
             raise RuntimeError(
                 f"Packaged engine did not start successfully: {version.stderr.strip() or version.stdout.strip()}"
             )
+        if args.engine:
+            # Blender is only ever invoked with a real ``.py`` file, so the
+            # packaged onedir engine has to carry the staged extractor source.
+            # A source checkout runs the module directly and is exempt.
+            staged_script = (
+                Path(args.engine).resolve().parent
+                / "_internal"
+                / "janeconverter"
+                / "renderware"
+                / "blender_script.src"
+            )
+            if not staged_script.is_file() or staged_script.stat().st_size == 0:
+                raise RuntimeError(
+                    f"The packaged engine is missing its staged Blender extractor: {staged_script}"
+                )
         compatibility = _run([*engine, "--compatibility-info"], environment, work_directory)
         if compatibility.returncode:
             raise RuntimeError("The packaged engine compatibility check failed.")

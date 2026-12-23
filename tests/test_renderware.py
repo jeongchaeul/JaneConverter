@@ -4925,3 +4925,116 @@ def test_save_texture_falls_back_to_the_source_path_when_saving_fails(tmp_path):
     written = blender_script._save_texture(_fake_bpy(), image, str(tmp_path / "textures"), {})
     assert written == os.path.abspath(source)
     assert os.path.isfile(written)
+
+
+# --- 17. Packaged extractor staging (.src -> .py) -------------------------
+
+
+EXTRACTOR_SOURCE_TEXT = "import sys\nprint('blender extractor stand-in')\n"
+
+
+def _fake_frozen_bundle(tmp_path, with_python_source: bool = False):
+    """A ``JaneConverterEngine/_internal`` tree as PyInstaller lays it out.
+
+    Returns ``(engine_root, staged_source_path)``. The packaged runtime carries
+    the extractor as ``blender_script.src``; ``with_python_source`` additionally
+    writes a ``.py`` so the resolution order can be proven.
+    """
+    engine = tmp_path / "JaneConverterEngine"
+    renderware = engine / "_internal" / "janeconverter" / "renderware"
+    renderware.mkdir(parents=True)
+    staged = renderware / "blender_script.src"
+    staged.write_text(EXTRACTOR_SOURCE_TEXT, encoding="utf-8")
+    if with_python_source:
+        staged = renderware / "blender_script.py"
+        staged.write_text(EXTRACTOR_SOURCE_TEXT, encoding="utf-8")
+    return engine, staged
+
+
+def _simulate_frozen_runtime(monkeypatch, engine) -> None:
+    """Make the engine look like a running PyInstaller onedir binary."""
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "_MEIPASS", str(engine / "_internal"), raising=False)
+    monkeypatch.setattr(sys, "executable", str(engine / "JaneConverterEngine.exe"), raising=False)
+
+
+def test_frozen_build_resolves_the_staged_extractor_source(tmp_path, monkeypatch):
+    from janeconverter.renderware import blender_script
+
+    engine, staged = _fake_frozen_bundle(tmp_path)
+    _simulate_frozen_runtime(monkeypatch, engine)
+
+    assert staged.suffix == ".src"
+    assert not list(engine.rglob("*.py")), "the packaged runtime must ship no Python source"
+    assert blender_script.get_blender_script_path() == os.path.abspath(str(staged))
+
+
+def test_frozen_build_prefers_a_present_python_source(tmp_path, monkeypatch):
+    from janeconverter.renderware import blender_script
+
+    engine, staged = _fake_frozen_bundle(tmp_path, with_python_source=True)
+    _simulate_frozen_runtime(monkeypatch, engine)
+
+    renderware = engine / "_internal" / "janeconverter" / "renderware"
+    assert (renderware / "blender_script.src").is_file()
+    assert blender_script.get_blender_script_path() == os.path.abspath(str(staged))
+
+
+def test_editable_extractor_is_used_without_staging(tmp_path):
+    from janeconverter.renderware import blender_script
+
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    script = blender_script.materialize_blender_script(str(work_dir))
+
+    assert script.lower().endswith(".py")
+    assert os.path.isfile(script)
+    assert os.path.dirname(os.path.abspath(script)) != os.path.abspath(str(work_dir))
+    assert not (work_dir / "blender_script.py").exists()
+
+
+def test_blender_extraction_materializes_the_staged_extractor(tmp_path, monkeypatch):
+    """A frozen build hands Blender a real .py copied out of the staged .src."""
+    from janeconverter.renderware import blender_script
+
+    engine, staged = _fake_frozen_bundle(tmp_path)
+    _simulate_frozen_runtime(monkeypatch, engine)
+
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    payload = {
+        "name": "materialized",
+        "vertices": [[0, 0, 0], [1, 0, 0], [1, 0, 1]],
+        "normals": [[0, 1, 0]] * 3,
+        "uvs": [[0, 0], [1, 0], [1, 1]],
+        "faces": [[0, 1, 2, 0]],
+        "materials": [{"name": "Mat", "texture_name": "", "texture_path": "", "color": [1, 1, 1, 1]}],
+    }
+    seen: list = []
+
+    def _runner(argv, timeout=None):
+        seen.append(list(argv))
+        script = argv[argv.index("--python") + 1]
+        # Blender only ever receives a real .py copy inside the work directory.
+        assert os.path.isfile(script)
+        assert script == os.path.join(str(work_dir), "blender_script.py")
+        with open(script, "r", encoding="utf-8") as handle:
+            assert handle.read() == EXTRACTOR_SOURCE_TEXT
+        out_json = argv[argv.index("--out-json") + 1]
+        os.makedirs(os.path.dirname(out_json), exist_ok=True)
+        with open(out_json, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle)
+        return 0, "", "blender_script.py: extracted 3 verts / 1 tri"
+
+    monkeypatch.setattr(converter_module, "run_subprocess_binary", _runner)
+
+    result = converter_module._run_blender_extraction(
+        "blender", str(tmp_path / "scene.glb"), str(work_dir)
+    )
+
+    assert result["name"] == "materialized"
+    assert seen and seen[0][:3] == ["blender", "--background", "--factory-startup"]
+    materialized = work_dir / "blender_script.py"
+    assert materialized.is_file()
+    assert materialized.read_text(encoding="utf-8") == EXTRACTOR_SOURCE_TEXT
+    assert blender_script.get_blender_script_path() == os.path.abspath(str(staged))

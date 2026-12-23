@@ -40,7 +40,7 @@ from PIL import Image, ImageFile
 
 from ..binaries import detect_blender_info, get_blender_binary, run_subprocess_binary
 from ..paths import DEFAULT_CONVERTED_DIR
-from .blender_script import get_blender_script_path
+from .blender_script import materialize_blender_script
 from .constants import (
     MAX_TEX_NAME_LEN,
     NATIVE_PARSE_EXTENSIONS,
@@ -700,7 +700,10 @@ def _resolve_source_path(
 
 def _run_blender_extraction(blender_path: str, input_path: str, work_dir: str) -> dict:
     """Run the headless Blender extractor and return its MeshData payload."""
-    script = get_blender_script_path()
+    # A packaged engine carries the extractor as ``blender_script.src``; it is
+    # materialised into ``work_dir`` (removed with it) so Blender always runs a
+    # real ``.py`` file.
+    script = materialize_blender_script(work_dir)
     if not os.path.isfile(script):
         raise RwConvertError(f"Blender extractor script is missing: {script}")
 

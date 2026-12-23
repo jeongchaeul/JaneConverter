@@ -50,11 +50,23 @@ uv run --locked pyinstaller --noconfirm --clean --onedir --contents-directory _i
     "packaging\engine_entry.py"
 ```
 
+### Stage the Blender extractor source
+
+The packaged runtime must not contain Python sources, but the RenderWare pipeline has to hand Blender a real `.py` file. The extractor is therefore staged as the data file `blender_script.src`, which the frozen engine copies to `blender_script.py` inside the conversion's disposable work directory (`_internal/janeconverter/renderware/` is where the engine looks first).
+
+```powershell
+$renderware = "build_engine\dist\JaneConverterEngine\_internal\janeconverter\renderware"
+New-Item -ItemType Directory -Path $renderware -Force | Out-Null
+Copy-Item -LiteralPath "src\janeconverter\renderware\blender_script.py" `
+          -Destination (Join-Path $renderware "blender_script.src") -Force
+```
+
 ### Verification
 ```powershell
 .\build_engine\dist\JaneConverterEngine\JaneConverterEngine.exe --version
+Test-Path "build_engine\dist\JaneConverterEngine\_internal\janeconverter\renderware\blender_script.src"
 ```
-Expected output: `JaneConverter <version>`
+Expected output: `JaneConverter <version>` and `True`
 
 ---
 

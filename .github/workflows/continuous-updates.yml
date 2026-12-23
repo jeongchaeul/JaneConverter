@@ -102,7 +102,8 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ github.workspace }}\.ci-cache\engine
-          key: pyinstaller-engine-v1-windows-x64-${{ hashFiles('src/janeconverter/**', 'packaging/engine_entry.py', 'uv.lock', 'pyproject.toml') }}
+          # v2 adds the staged blender_script.src data file; a v1 cache predates it.
+          key: pyinstaller-engine-v2-windows-x64-${{ hashFiles('src/janeconverter/**', 'packaging/engine_entry.py', 'uv.lock', 'pyproject.toml') }}
       - name: Cache static FFmpeg
         id: ffmpeg-cache
         uses: actions/cache@v4
@@ -216,7 +217,8 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ github.workspace }}/.ci-cache/engine
-          key: pyinstaller-engine-v1-linux-x86_64-${{ hashFiles('src/janeconverter/**', 'packaging/engine_entry.py', 'uv.lock', 'pyproject.toml') }}
+          # v2 adds the staged blender_script.src data file; a v1 cache predates it.
+          key: pyinstaller-engine-v2-linux-x86_64-${{ hashFiles('src/janeconverter/**', 'packaging/engine_entry.py', 'uv.lock', 'pyproject.toml') }}
       - name: Cache static FFmpeg
         id: ffmpeg-cache
         uses: actions/cache@v4
@@ -340,7 +342,8 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ github.workspace }}/.ci-cache/engine
-          key: pyinstaller-engine-v1-macos-${{ matrix.arch }}-${{ hashFiles('src/janeconverter/**', 'packaging/engine_entry.py', 'uv.lock', 'pyproject.toml') }}
+          # v2 adds the staged blender_script.src data file; a v1 cache predates it.
+          key: pyinstaller-engine-v2-macos-${{ matrix.arch }}-${{ hashFiles('src/janeconverter/**', 'packaging/engine_entry.py', 'uv.lock', 'pyproject.toml') }}
       - name: Cache static FFmpeg
         id: ffmpeg-cache
         uses: actions/cache@v4
