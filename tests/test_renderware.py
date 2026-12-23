@@ -9,6 +9,7 @@ with its subprocess mocked out. No Blender install and no network are required.
 
 from __future__ import annotations
 
+import copy
 import io
 import json
 import math
@@ -5007,6 +5008,256 @@ def test_convert_gives_unused_txd_budget_to_a_dense_mesh(tmp_path):
     assert result.vertex_count == 56 * 56
     assert result.dff_size_bytes >= budget * 0.65
     assert result.txd_size_bytes < budget * 0.01
+
+
+def _translucent_detail(size: int, seed: int = 0) -> Image.Image:
+    """A 1024 RGBA image with alpha, so its rung costs the DXT5 block rate."""
+    image = Image.new("RGBA", (size, size), (120 + seed % 32, 90, 70, 200))
+    pixels = image.load()
+    for y in range(0, size, 4):
+        for x in range(0, size, 4):
+            pixels[x, y] = ((90 + seed * 13) % 256, 140, 200, 60)
+    return image
+
+
+def _assert_ladder_reserve_keeps_full_mesh(textures, mesh, budget_bytes):
+    """The pair-level invariant the ladder-aware reserve exists to protect."""
+    from janeconverter.renderware.txd_writer import estimate_txd_size_bytes
+
+    full_dff = estimate_dff_size_bytes(mesh)
+    top_rung = estimate_txd_size_bytes(
+        textures, max_dim=1024, compress=True, generate_mipmaps=True
+    )
+    # The premise: the 1024 rung cannot be afforded, so the old 45 percent
+    # clamp reserved megabytes the dictionary could never spend.
+    assert top_rung > int(budget_bytes * 0.45)
+    assert full_dff + top_rung > budget_bytes
+
+    reserve = converter_module._plan_txd_reserve(
+        textures, budget_bytes, mesh, RW_VERSION_GTASA, False
+    )
+    ladder = (1024, 512, 256, 128, 64)
+    feasible = next(
+        estimate
+        for dim in ladder
+        for mipmaps in (True, False)
+        for estimate in [
+            estimate_txd_size_bytes(
+                textures, max_dim=dim, compress=True, generate_mipmaps=mipmaps
+            )
+        ]
+        if estimate <= int(budget_bytes * 0.45)
+    )
+    # The reserve never exceeds what the dictionary can really be written at.
+    assert reserve <= feasible + 4096
+    # And it is strictly smaller than the old flat 45 percent clamp, which is
+    # exactly what frees the bytes that let the un-decimated mesh fit.
+    assert reserve < int(budget_bytes * 0.45)
+    assert budget_bytes - reserve >= full_dff
+    return reserve, full_dff
+
+
+@pytest.mark.usefixtures("no_blender")
+def test_convert_reserves_txd_from_the_ladder_rung_actually_written(tmp_path):
+    """A 1024 TXD over 45 percent must not steal the bytes a 512 rung leaves.
+
+    Nine 1024x1024 alpha textures cost ~12.6 MB at the 1024 rung, far above the
+    45 percent share of an 8 MB budget, so the writer stops at 512 for ~3.1 MB.
+    Clamping the *1024* estimate to 45 percent reserved 3.6 MB for a rung the
+    ladder never reaches, which pushed ``dff_cap`` to 4.61 MB and forced a
+    64,009 vertex mesh to decimate even though the full mesh plus the 512 rung
+    fits in 8 MB. The reserve now comes from the rung the dictionary is really
+    written at, so the mesh keeps every vertex.
+    """
+    images = [_translucent_detail(1024, seed) for seed in range(9)]
+    for index, image in enumerate(images):
+        image.save(str(tmp_path / f"detail_{index}.png"))
+
+    mesh = make_grid_mesh("ladder", size=253)
+    mesh.materials = [
+        MeshMaterial(name=f"Mat{i}", texture_name=f"detail_{i}") for i in range(9)
+    ]
+    mesh.faces = [
+        (v0, v1, v2, (v0 + v1) % 9) for v0, v1, v2, _material in mesh.faces
+    ]
+
+    budget = 8 * 1024 * 1024
+    textures = [(f"detail_{i}", images[i]) for i in range(9)]
+    reserve, full_dff = _assert_ladder_reserve_keeps_full_mesh(textures, mesh, budget)
+    # The discriminating premise: the old reserve decimated, this one does not.
+    assert full_dff > budget - int(budget * 0.45)
+    assert full_dff <= budget - reserve
+
+    obj_path = str(tmp_path / "ladder.obj")
+    with open(obj_path, "w", encoding="utf-8") as handle:
+        handle.write("mtllib ladder.mtl\n")
+        for vertex in mesh.vertices:
+            handle.write(f"v {vertex[0]:.6f} {vertex[1]:.6f} {vertex[2]:.6f}\n")
+        for uv in mesh.uvs:
+            handle.write(f"vt {uv[0]:.6f} {uv[1]:.6f}\n")
+        for normal in mesh.normals:
+            handle.write(f"vn {normal[0]:.6f} {normal[1]:.6f} {normal[2]:.6f}\n")
+        for slot in range(9):
+            handle.write(f"usemtl Mat{slot}\n")
+            for v0, v1, v2, material in mesh.faces:
+                if material != slot:
+                    continue
+                handle.write(
+                    f"f {v0 + 1}/{v0 + 1}/{v0 + 1} {v1 + 1}/{v1 + 1}/{v1 + 1} "
+                    f"{v2 + 1}/{v2 + 1}/{v2 + 1}\n"
+                )
+    with open(str(tmp_path / "ladder.mtl"), "w", encoding="utf-8") as handle:
+        for slot in range(9):
+            handle.write(
+                f"newmtl Mat{slot}\nKd 0.5 0.5 0.5\nmap_Kd detail_{slot}.png\n"
+            )
+
+    result = convert_3d_to_renderware(
+        obj_path, output_dir=str(tmp_path / "out"), max_size_mb=8.0
+    )
+    assert result.success is True, result.error
+    assert result.verified is True
+    assert result.within_size_budget is True
+    # The whole point: no decimation, because the mesh and the rung both fit.
+    assert result.decimation_ratio == pytest.approx(1.0)
+    assert result.vertex_count == mesh.vertex_count
+    assert result.texture_count == 9
+    # The ladder really does stop at 512: the 1024 rung is unaffordable with and
+    # without mips, which is what makes the reserve come from the 512 estimate.
+    assert result.texture_max_dim == 512
+    assert result.txd_size_bytes <= reserve
+    assert result.dff_size_bytes == full_dff
+    assert result.dff_size_bytes + result.txd_size_bytes <= budget
+
+
+def test_decimate_mesh_simple_preserves_uv_seams_before_collapsing_them():
+    """A UV-split mesh must reach the requested ratio without welding seams.
+
+    An MMD ped skin carries one vertex per ``(position, uv)`` pair, so a
+    position-only weld cannot express any ratio between 100 percent and the
+    ~49 percent position count: a request for 85 percent collapsed straight to
+    49 percent and smeared every texture seam. Clustering on the shared
+    position plus quantised UV lattice lands near the request instead.
+    """
+    size = 40
+    base: list[tuple[float, float, float]] = []
+    base_uv: list[tuple[float, float]] = []
+    for row in range(size):
+        for column in range(size):
+            u = column / (size - 1)
+            v = row / (size - 1)
+            base.append((u * 4.0, 0.0, v * 4.0))
+            base_uv.append((u, v))
+
+    vertices: list[tuple[float, float, float]] = []
+    uvs: list[tuple[float, float]] = []
+    normals: list[tuple[float, float, float]] = []
+    faces: list[tuple[int, int, int, int]] = []
+    offset = 0
+    for copy in range(2):
+        vertices.extend(base)
+        for u, v in base_uv:
+            uvs.append(((u + copy * 0.5) % 1.0, v))
+        normals.extend([(0.0, 1.0, 0.0)] * len(base))
+        for row in range(size - 1):
+            for column in range(size - 1):
+                a = offset + row * size + column
+                b = a + 1
+                c = a + size
+                d = c + 1
+                faces.append((a, c, b, 0))
+                faces.append((b, c, d, 0))
+        offset += len(base)
+
+    mesh = MeshData(
+        name="uv_split",
+        vertices=vertices,
+        normals=normals,
+        uvs=uvs,
+        faces=faces,
+        materials=[MeshMaterial(name="Mat", texture_name="t")],
+    )
+    raw_count = mesh.vertex_count
+    position_count = len(set(mesh.vertices))
+    assert position_count * 1.5 < raw_count, "the fixture must carry real UV splits"
+
+    def seam_count(candidate: MeshData) -> int:
+        """Positions that still carry more than one UV, i.e. a live seam."""
+        by_position: dict[tuple, set] = {}
+        for vertex, uv in zip(candidate.vertices, candidate.uvs):
+            by_position.setdefault(vertex, set()).add(uv)
+        return sum(1 for seen in by_position.values() if len(seen) > 1)
+
+    input_seams = seam_count(mesh)
+
+    for requested in (0.90, 0.85):
+        result = decimate_mesh_simple(mesh, requested)
+        achieved = result.vertex_count / raw_count
+        # Near the request, not the ~49 percent position-only cliff.
+        assert achieved >= requested - 0.08, (requested, achieved)
+        assert achieved <= requested + 0.01, (requested, achieved)
+        assert result.vertex_count > position_count
+        # Most seams survive, because the ratio leaves room for them.
+        assert seam_count(result) >= input_seams * 0.5
+        assert result.triangle_count > 0
+        for face in result.faces:
+            assert all(0 <= face[index] < result.vertex_count for index in range(3))
+
+    # A ratio near or below the position count still yields a usable mesh.
+    harsh = decimate_mesh_simple(mesh, 0.15)
+    assert 0 < harsh.vertex_count < position_count
+    assert harsh.triangle_count > 0
+
+    # And the result stays deterministic for the new lattice search.
+    assert decimate_mesh_simple(mesh, 0.85) == decimate_mesh_simple(mesh, 0.85)
+
+
+def test_build_dff_bytes_rigged_does_not_mutate_the_callers_mesh():
+    """A rigged build normalises weights locally, never through the caller.
+
+    ``build_dff_bytes(mesh, rigged=True)`` used to call ``build_sa_ped_rig``,
+    which rewrote ``mesh.bone_indices`` and ``mesh.bone_weights`` in place and
+    replaced the vertices whenever it fitted the mesh. A second build, or any
+    post-hoc inspection of the caller's MeshData, then saw remapped indices and
+    normalised weights that the original PMX never contained.
+    """
+    rigged = MeshData(
+        name="pure_rig",
+        vertices=[
+            (0.0, 0.0, 0.0),
+            (0.2, 0.0, 0.0),
+            (0.2, 0.0, 0.9),
+            (0.0, 0.0, 0.9),
+        ],
+        normals=[(0.0, -1.0, 0.0)] * 4,
+        uvs=[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)],
+        faces=[(0, 1, 2, 0), (0, 2, 3, 0)],
+        materials=[MeshMaterial(name="Mat", texture_name="t")],
+        bone_names=["Root", "センター", "上半身"],
+        bone_alt_names=["全ての親", "センター", "上半身"],
+        bone_parents=[-1, 0, 1],
+        bone_positions=[(0.0, 0.0, 0.0)] * 3,
+        # Unnormalised weights on a PMX bone index that needs remapping, so any
+        # in-place normalisation or remap would be unmistakable.
+        bone_indices=[(0, 1, 0, 0), (1, 2, 0, 0), (2, 0, 0, 0), (0, 1, 2, 0)],
+        bone_weights=[(3.0, 1.0, 0.0, 0.0)] * 4,
+    )
+    indices_before = copy.deepcopy(rigged.bone_indices)
+    weights_before = copy.deepcopy(rigged.bone_weights)
+    vertices_before = copy.deepcopy(rigged.vertices)
+    normals_before = copy.deepcopy(rigged.normals)
+
+    first = build_dff_bytes(rigged, RW_VERSION_GTASA, rigged=True)
+    second = build_dff_bytes(rigged, RW_VERSION_GTASA, rigged=True)
+
+    assert rigged.bone_indices == indices_before
+    assert rigged.bone_weights == weights_before
+    assert rigged.vertices == vertices_before
+    assert rigged.normals == normals_before
+    # Pure and repeatable: the same bytes every time, and a real clump.
+    assert first == second
+    assert len(first) > 1000
+    assert estimate_dff_size_bytes(rigged, RW_VERSION_GTASA, rigged=True) == len(first)
 
 
 # --- 16. Blender extractor helper regressions -----------------------------

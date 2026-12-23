@@ -78,7 +78,6 @@ from .ped_rig import (
     SA_BONE_COUNT,
     SA_SKELETON,
     PedRig,
-    build_sa_ped_rig,
     compute_ped_rig,
     serialize_inverse_bind_matrix,
 )
@@ -96,6 +95,13 @@ _RPGEOMETRY_SA_RIGGED = (
 
 # ASCII budget for a GTA node name before the "_mesh" suffix.
 _MAX_FRAME_NAME_LEN = 20
+
+# Finest clustering lattice the decimator searches, in cells across the mesh's
+# longest bounding axis and across the unit UV square. It resolves UV
+# coordinates stored at MMD's 1/1024 precision, so the search saturates at the
+# distinct (position, uv) pairs instead of merging them, which is as much
+# detail as a vertex weld can preserve.
+_MAX_DECIMATION_RESOLUTION = 8192.0
 
 _DEFAULT_MATERIAL = MeshMaterial(name="material", color=(255, 255, 255, 255))
 
@@ -923,7 +929,10 @@ def build_dff_bytes(
         raise ValueError("mesh is required")
 
     if rigged:
-        rig = build_sa_ped_rig(mesh)
+        # compute_ped_rig returns normalised weights and fitted geometry without
+        # touching the caller's MeshData, so build_dff_bytes stays pure and a
+        # repeat call (or a post-hoc inspection) sees the same input lists.
+        rig = compute_ped_rig(mesh)
         geometry_list = _raw_chunk(
             RW_GEOMETRY_LIST,
             _raw_chunk(RW_STRUCT, struct.pack("<I", 1), rw_version)
@@ -955,11 +964,22 @@ def build_dff_bytes(
 
 
 def decimate_mesh_simple(mesh: MeshData, ratio: float) -> MeshData:
-    """Deterministic vertex-grid clustering used when Blender is unavailable.
+    """Deterministic vertex clustering used when Blender is unavailable.
 
-    Vertices falling in the same cubic cell collapse into the first vertex seen
-    in that cell, keeping its UV, normal, and colour. Faces that become
-    degenerate or duplicated are dropped. Materials are preserved untouched.
+    Vertices falling in the same cell collapse into the first vertex seen in
+    that cell, keeping its UV, normal, and colour. Faces that become degenerate
+    or duplicated are dropped. Materials are preserved untouched.
+
+    A mesh with UV seams carries one vertex per ``(position, uv)`` pair, so its
+    vertex count is often twice the number of distinct positions: MMD ped skins
+    ship ~62k vertices over ~30k positions. Welding by position alone cannot
+    express any ratio between 100 percent and the position count, so a request
+    for 90 percent snapped straight down to ~49 percent and smeared every
+    texture seam on the way. Clustering therefore runs on one shared lattice
+    over normalised positions *and* quantised UVs: raising the lattice
+    resolution refines both axes together, so the delivered count moves
+    smoothly from one cluster up to the distinct ``(position, uv)`` pairs and
+    a UV seam only collapses once the requested ratio actually requires it.
     """
     if mesh is None:
         raise ValueError("mesh is required")
@@ -970,9 +990,9 @@ def decimate_mesh_simple(mesh: MeshData, ratio: float) -> MeshData:
         return mesh
 
     target = max(3, int(len(mesh.vertices) * ratio))
-    sqrt = math.sqrt
     floor = math.floor
     verts = mesh.vertices
+    source_uvs = mesh.uvs if mesh.uvs and len(mesh.uvs) == len(verts) else None
     vert_iter = iter(verts)
     first = next(vert_iter)
     min_x = max_x = first[0]
@@ -996,17 +1016,41 @@ def decimate_mesh_simple(mesh: MeshData, ratio: float) -> MeshData:
     if extent <= 0.0:
         return mesh
 
-    def _cluster_pass(cell_value: float):
-        inv_cell = 1.0 / cell_value
-        clusters: dict[tuple[int, int, int], int] = {}
+    # One resolution drives the whole lattice: that many cells across the
+    # bounding cube's longest axis and across the unit UV square. Refining it
+    # only ever subdivides existing cells, so the cluster count is monotone
+    # non-decreasing and a bisection lands on the finest lattice that still
+    # meets the target. The finest rung resolves UVs stored at MMD's 1/1024
+    # precision and saturates at the distinct ``(position, uv)`` pairs, which is
+    # as much detail as a vertex weld can preserve.
+    def _cluster_at(resolution: float):
+        cell = extent / resolution
+        inv_cell = 1.0 / cell
+        clusters: dict[tuple, int] = {}
         indices: list[int] = []
         append = indices.append
         get = clusters.get
+        if source_uvs is not None:
+            uv_scale = float(resolution)
+            for position, uv in zip(verts, source_uvs):
+                key = (
+                    floor(uv[0] * uv_scale),
+                    floor(uv[1] * uv_scale),
+                    floor((position[0] - min_x) * inv_cell),
+                    floor((position[1] - min_y) * inv_cell),
+                    floor((position[2] - min_z) * inv_cell),
+                )
+                index = get(key)
+                if index is None:
+                    index = len(clusters)
+                    clusters[key] = index
+                append(index)
+            return len(clusters), clusters, indices
         for position in verts:
             key = (
-                floor(position[0] * inv_cell),
-                floor(position[1] * inv_cell),
-                floor(position[2] * inv_cell),
+                floor((position[0] - min_x) * inv_cell),
+                floor((position[1] - min_y) * inv_cell),
+                floor((position[2] - min_z) * inv_cell),
             )
             index = get(key)
             if index is None:
@@ -1015,66 +1059,34 @@ def decimate_mesh_simple(mesh: MeshData, ratio: float) -> MeshData:
             append(index)
         return len(clusters), clusters, indices
 
-    # A triangulated surface covers two dimensions, so the cluster count falls
-    # as 1/cell^2 and extent / sqrt(target) lands on the ratio in one pass for
-    # evenly distributed meshes instead of overshooting by 2x per axis. Tall,
-    # elongated bodies (humanoids, MMD rigs) fill far less of their bounding
-    # cube, so that single guess can deliver a third of the requested ratio.
-    # Search in both directions and clamp the result to the target instead.
-    cell = max(extent / max(sqrt(target), 1.0), 1e-6)
-    count, clusters, new_indices = _cluster_pass(cell)
-    best = (cell, clusters, new_indices, count)
-    if not (target * 0.95 <= count <= target):
-        under = None  # largest cell whose cluster count still fits the target
-        over = None  # smallest cell whose cluster count exceeds it
-        if count > target:
-            # Too many clusters: grow the cell until the count fits, keeping
-            # the last over-target cell as the lower bracket.
-            over = best
-            for _attempt in range(16):
-                scale = sqrt(count / float(target))
-                if scale < 1.05:
-                    scale = 1.05
-                cell *= scale
-                count, clusters, new_indices = _cluster_pass(cell)
-                if count <= target:
-                    under = (cell, clusters, new_indices, count)
-                    break
-                over = (cell, clusters, new_indices, count)
+    coarsest = _cluster_at(1)
+    if coarsest[0] > target:
+        # A single cell holds the whole mesh, so this can only happen with a
+        # three vertex target and it is already the coarsest lattice there is.
+        best = coarsest
+    else:
+        best = coarsest
+        finest = _cluster_at(_MAX_DECIMATION_RESOLUTION)
+        if finest[0] <= target:
+            best = finest
         else:
-            # Too few clusters: shrink the cell so the mesh keeps more
-            # geometry. Stop when the count reaches the target or when it
-            # plateaus (every unique spatial position is already in use).
-            under = best
-            for _attempt in range(16):
-                next_cell = cell * 0.5
-                if next_cell < 1e-7:
+            # The count only rises as the lattice refines, so bisect the
+            # resolution for the finest one that still meets the target. The
+            # bracket closes on a ratio, not an integer step, so the delivered
+            # count tracks the request closely instead of snapping to whichever
+            # power of two happens to straddle it.
+            low = 1.0  # coarsest resolution, known to fit the target
+            high = _MAX_DECIMATION_RESOLUTION  # finest, known to miss
+            for _attempt in range(24):
+                if high <= low * 1.01:
                     break
-                next_count, next_clusters, next_indices = _cluster_pass(next_cell)
-                if next_count <= count:
-                    break
-                cell, count = next_cell, next_count
-                clusters, new_indices = next_clusters, next_indices
-                if count >= target:
-                    over = (cell, clusters, new_indices, count)
-                    break
-                under = (cell, clusters, new_indices, count)
-        best = under if under is not None else over
-        if under is not None and over is not None and under[0] > over[0]:
-            # Bisect the bracket for the largest cluster count at or below the
-            # target, so the delivered ratio matches the request.
-            low_cell = over[0]
-            high_cell = under[0]
-            for _attempt in range(12):
-                if high_cell - low_cell <= high_cell * 1e-3:
-                    break
-                middle = (low_cell + high_cell) * 0.5
-                middle_count, middle_clusters, middle_indices = _cluster_pass(middle)
-                if middle_count <= target:
-                    high_cell = middle
-                    best = (middle, middle_clusters, middle_indices, middle_count)
+                middle = (low + high) * 0.5
+                count, clusters, indices = _cluster_at(middle)
+                if count <= target:
+                    low = middle
+                    best = (count, clusters, indices)
                 else:
-                    low_cell = middle
+                    high = middle
 
     clusters, new_indices = best[1], best[2]
     new_count = len(clusters)

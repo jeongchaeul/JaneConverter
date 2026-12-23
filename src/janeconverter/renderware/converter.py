@@ -47,7 +47,7 @@ from .constants import (
     SUPPORTED_3D_INPUT_EXTENSIONS,
     get_rw_preset,
 )
-from .dff_writer import write_dff_with_budget
+from .dff_writer import estimate_dff_size_bytes, write_dff_with_budget
 from .mesh_parsers import MeshParseError, parse_3d_file_native
 from .models import MeshData, MeshMaterial, RwConvertResult
 from .txd_writer import estimate_txd_size_bytes, sanitize_rw_name, write_txd_with_budget
@@ -57,6 +57,14 @@ from .verifier import verify_rw_pair
 MIN_SIZE_BYTES = 65536
 # Side length of the solid swatch synthesised for an untextured material.
 SWATCH_SIZE = 64
+# Share of the pair budget the dictionary may claim before the mesh starts
+# giving up geometry. The mesh keeps the rest, 55 percent of a full budget.
+TXD_BUDGET_SHARE = 0.45
+# Texture resolution ladder ``write_txd_with_budget`` walks, highest first.
+TXD_LADDER = (1024, 512, 256, 128, 64)
+# Headroom added to a chosen rung so 4 byte padding and an alpha threshold flip
+# after resizing can never push the written dictionary past its reserve.
+TXD_RESERVE_HEADROOM = 4096
 # Blender's importer can take a while on dense scans and 4K texture sets.
 BLENDER_EXTRACT_TIMEOUT = 900.0
 
@@ -1216,6 +1224,87 @@ def blender_info_payload(info: Optional[dict]) -> dict:
     }
 
 
+def _plan_txd_reserve(
+    textures: list[tuple[str, Image.Image]],
+    budget_bytes: int,
+    mesh: MeshData,
+    rw_version: int,
+    rigged: bool,
+) -> int:
+    """Bytes to hold back for the dictionary, from the rung it will really write.
+
+    The pair shares one budget, so the mesh may only claim what the textures
+    will not need. Estimating the dictionary at the top rung (1024) and then
+    clamping that estimate to a flat 45 percent over-reserves whenever the
+    ladder is going to stop far lower: nine MMD textures are ~9.8 MB at 1024
+    but ~2.3 MB at 512, so a 45 percent clamp hands the dictionary 1.3 MB it
+    can never spend and forces the mesh to decimate for no reason.
+
+    The reserve therefore comes from the highest ladder rung whose estimate
+    actually fits the dictionary share, with the mip chain preferred and
+    dropped only when the chain itself is what breaks the share. When the
+    un-decimated mesh still fits beside a larger rung, that rung is taken too:
+    the textures get it for free instead of the share dictating a smaller one.
+    """
+    if not textures:
+        return 0
+    # Reserve enough that at least half the minimum file floor stays with the
+    # mesh, which is what makes a tiny budget still emit a usable pair.
+    ceiling = max(0, budget_bytes - MIN_SIZE_BYTES // 2)
+    share = int(budget_bytes * TXD_BUDGET_SHARE)
+
+    def _estimate(dim: int, mipmaps: bool) -> int:
+        return estimate_txd_size_bytes(
+            textures, max_dim=dim, compress=True, generate_mipmaps=mipmaps
+        )
+
+    def _highest_fitting(limit: int) -> Optional[tuple[int, int, bool]]:
+        """Highest ladder rung whose estimate fits ``limit``, mips first."""
+        for dim in TXD_LADDER:
+            for mipmaps in (True, False):
+                try:
+                    estimate = _estimate(dim, mipmaps)
+                except (TypeError, ValueError):
+                    continue
+                if estimate <= limit:
+                    return estimate, dim, mipmaps
+        return None
+
+    smallest: Optional[tuple[int, int, bool]] = None
+    for dim in TXD_LADDER:
+        for mipmaps in (True, False):
+            try:
+                estimate = _estimate(dim, mipmaps)
+            except (TypeError, ValueError):
+                continue
+            if smallest is None or estimate < smallest[0]:
+                smallest = estimate, dim, mipmaps
+
+    feasible = _highest_fitting(share)
+    if feasible is not None:
+        try:
+            full_dff = estimate_dff_size_bytes(mesh, rw_version, rigged=rigged)
+        except (TypeError, ValueError):
+            full_dff = 0
+        if full_dff > 0:
+            # A larger rung is only free if the un-decimated mesh still fits
+            # beside it *with* the headroom this reserve adds back, otherwise
+            # the upgrade itself would cost the mesh the geometry it protects.
+            upgraded = _highest_fitting(
+                max(0, budget_bytes - full_dff - TXD_RESERVE_HEADROOM)
+            )
+            if upgraded is not None and upgraded[1] > feasible[1]:
+                feasible = upgraded
+    if feasible is None:
+        feasible = smallest
+    if feasible is None:
+        return 0
+
+    reserve = feasible[0] + TXD_RESERVE_HEADROOM
+    reserve = max(reserve, min(feasible[0], MIN_SIZE_BYTES // 2))
+    return min(reserve, ceiling)
+
+
 def _default_output_dir(input_path: str) -> str:
     """Directory the pair is written into when the caller names none."""
     parent = os.path.dirname(os.path.abspath(input_path))
@@ -1350,25 +1439,13 @@ def convert_3d_to_renderware(
         warnings.extend(texture_warnings)
         _consolidate_materials(mesh)
 
-        # The .dff and .txd pair shares one budget. Estimate the dictionary at
-        # the top ladder rung first so the mesh only claims what the textures
-        # will not need, instead of a rigid 55 percent split. The dictionary
-        # keeps at least the smaller of its full estimate and half the minimum
-        # file floor, and the mesh never drops below the other half.
-        full_txd_estimate = 0
-        try:
-            full_txd_estimate = estimate_txd_size_bytes(
-                textures, max_dim=1024, compress=True, generate_mipmaps=True
-            )
-        except (TypeError, ValueError):
-            full_txd_estimate = 0
-        txd_reserve = 0
-        if full_txd_estimate > 0:
-            txd_reserve = min(full_txd_estimate + 4096, int(budget_bytes * 0.45))
-            txd_reserve = max(
-                txd_reserve, min(full_txd_estimate, MIN_SIZE_BYTES // 2)
-            )
-        txd_reserve = min(txd_reserve, max(0, budget_bytes - MIN_SIZE_BYTES // 2))
+        # The .dff and .txd pair shares one budget, so the mesh only claims what
+        # the textures will actually need. The reserve comes from the ladder
+        # rung the dictionary can really be written at, never from a flat share
+        # of the budget: a texture set that fits at 512 must not cost the mesh
+        # the 1.3 MB a 45 percent clamp would hold back for a 1024 rung the
+        # ladder never reaches.
+        txd_reserve = _plan_txd_reserve(textures, budget_bytes, mesh, rw_version, rigged)
         dff_cap = max(MIN_SIZE_BYTES // 2, budget_bytes - txd_reserve)
         dff_size, decimation_ratio, vertex_count, triangle_count, dff_warnings = (
             write_dff_with_budget(
