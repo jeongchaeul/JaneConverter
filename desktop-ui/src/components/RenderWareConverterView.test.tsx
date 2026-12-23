@@ -386,6 +386,67 @@ describe("RenderWareConverterView", () => {
     ).toBe(true);
   });
 
+  it("surfaces the missing texture folder callout above the output cards", async () => {
+    bridge.choose3dModelFile.mockResolvedValue("D:\\Projects\\hero.pmx");
+    const missingWarning =
+      "Missing texture folder(s): 'tex/' (2 referenced texture file(s) not found next to the model, e.g. 'tex/Face.png', 'tex/Body.png'). Place the model's texture folder next to the source file and reconvert, or the .txd will only contain 64x64 fallback colour swatches.";
+    bridge.rwConvert.mockResolvedValue({
+      success: true,
+      inputPath: "D:\\Projects\\hero.pmx",
+      dffPath: "D:\\Projects\\converted\\hero.dff",
+      txdPath: "D:\\Projects\\converted\\hero.txd",
+      dffSizeBytes: 900000,
+      txdSizeBytes: 12000,
+      maxSizeBytes: 3355443,
+      withinSizeBudget: true,
+      vertexCount: 4661,
+      triangleCount: 3120,
+      textureCount: 2,
+      decimationRatio: 0.65,
+      textureMaxDim: 64,
+      backendUsed: "native",
+      verified: true,
+      previewVerified: true,
+      warnings: [missingWarning],
+      error: null,
+    });
+
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(<RenderWareConverterView onStatus={vi.fn()} />);
+    });
+
+    const browseBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Browse 3D model"),
+    );
+    await act(async () => {
+      browseBtn?.click();
+    });
+
+    const convertBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Convert to DFF / TXD"),
+    );
+    await act(async () => {
+      convertBtn?.click();
+    });
+
+    const banner = container.querySelector('[role="alert"]');
+    expect(banner).not.toBeNull();
+    expect(banner?.textContent).toContain("Missing texture folder or image files");
+    expect(banner?.textContent).toContain("'tex/'");
+    expect(container.textContent).toContain("3D mesh & bones");
+    expect(container.textContent).toContain("textures");
+
+    // The callout must sit above the two output cards.
+    const dffLabel = Array.from(container.querySelectorAll("span")).find(
+      (span) => span.textContent === ".dff model",
+    );
+    const cards = dffLabel?.closest(".grid") ?? null;
+    expect(cards).not.toBeNull();
+    const bannerPosition = banner?.compareDocumentPosition(cards as Node) ?? 0;
+    expect(bannerPosition & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
   it("inspects an existing DFF and renders version, compatibility and textures", async () => {
     bridge.chooseRwFile.mockResolvedValue("D:\\Projects\\hero.dff");
     bridge.rwInspect.mockResolvedValue(dffInspection);

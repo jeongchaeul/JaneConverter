@@ -900,6 +900,29 @@ def _swatch_image(color) -> Image.Image:
     return Image.new("RGBA", (SWATCH_SIZE, SWATCH_SIZE), (red, green, blue, alpha))
 
 
+def _missing_texture_directory(reference: str) -> str:
+    """Leading relative folder of a missing reference, or ``""`` when it has none.
+
+    ``tex/Face.png`` reports ``tex``, which is the folder a user has to place
+    next to the model. An absolute spelling carries no reusable folder name
+    because the drive or root differs per machine, and ``.``/``..`` prefixes
+    point at the current or parent directory rather than a shippable folder.
+    """
+    text = _clean_texture_reference(reference)
+    if not text:
+        return ""
+    posix = text.replace("\\", "/")
+    if posix.startswith("/") or _WINDOWS_ABSOLUTE_RE.match(text):
+        return ""
+    parts = [part for part in posix.split("/") if part not in ("", ".")]
+    if len(parts) < 2:
+        return ""
+    head = parts[0]
+    if head == ".." or head.startswith("../"):
+        return ""
+    return head
+
+
 def _referenced_material_slots(mesh: MeshData) -> Optional[set[int]]:
     """Material slots ``mesh.faces`` uses, or ``None`` when nothing is culled."""
     if not mesh.faces:
@@ -937,6 +960,29 @@ def _build_texture_set(
     name_by_source: dict[str, str] = {}
     name_by_swatch: dict[tuple[int, int, int, int], str] = {}
     synthesized = 0
+    # Distinct references no image resolved for, in insertion order, plus the
+    # relative folders they point into. Both feed the summary warning a user
+    # needs first: a model whose ``tex/`` folder was never copied next to it
+    # converts "successfully" into a dictionary of 64x64 colour swatches.
+    missing_refs: list[str] = []
+    missing_ref_folds: set[str] = set()
+    missing_dirs: list[str] = []
+    missing_dir_folds: set[str] = set()
+
+    def _note_missing(reference: str) -> None:
+        text = str(reference or "").strip()
+        if not text:
+            return
+        fold = _fold_name(text.replace("\\", "/"))
+        if fold not in missing_ref_folds:
+            missing_ref_folds.add(fold)
+            missing_refs.append(text)
+        directory = _missing_texture_directory(text)
+        if directory:
+            dir_fold = _fold_name(directory)
+            if dir_fold not in missing_dir_folds:
+                missing_dir_folds.add(dir_fold)
+                missing_dirs.append(directory)
 
     if not mesh.materials:
         fallback = sanitize_rw_name(mesh.name or "model")
@@ -984,6 +1030,12 @@ def _build_texture_set(
                 continue
 
         color = _material_color_key(material)
+        if not resolved:
+            # Only an unresolvable reference is a missing file: an image that
+            # exists but will not decode is reported as a decode failure below.
+            for reference in (material.texture_path, material.texture_name):
+                if reference:
+                    _note_missing(reference)
         name = name_by_swatch.get(color)
         if name is None:
             name = _alloc_texture_name(source_hint, used_names)
@@ -1016,6 +1068,27 @@ def _build_texture_set(
         fallback_name = textures[0][0] if textures else ""
         for material in unreferenced:
             material.texture_name = fallback_name
+
+    if missing_refs:
+        examples = ", ".join(repr(path) for path in missing_refs[:3])
+        if missing_dirs:
+            folders = ", ".join(repr(directory + "/") for directory in missing_dirs)
+            warnings.insert(
+                0,
+                f"Missing texture folder(s): {folders} "
+                f"({len(missing_refs)} referenced texture file(s) not found next to the "
+                f"model, e.g. {examples}). Place the model's texture folder next to the "
+                f"source file and reconvert, or the .txd will only contain "
+                f"{SWATCH_SIZE}x{SWATCH_SIZE} fallback colour swatches.",
+            )
+        else:
+            warnings.insert(
+                0,
+                f"Missing texture file(s) on disk: {len(missing_refs)} referenced "
+                f"image(s) not found next to the model (e.g. {examples}). Copy the "
+                f"texture files next to the source file and reconvert, or the .txd "
+                f"will only contain {SWATCH_SIZE}x{SWATCH_SIZE} fallback colour swatches.",
+            )
 
     if synthesized and synthesized == len(textures):
         warnings.append(

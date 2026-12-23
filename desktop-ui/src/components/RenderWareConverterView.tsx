@@ -458,6 +458,16 @@ export function RenderWareConverterView({ onStatus, initialFilePath }: RenderWar
   const withinBudget = convertResult
     ? convertResult.withinSizeBudget && (convertResult.maxSizeBytes || budgetBytes) >= totalOutputBytes
     : false;
+  // The engine puts this summary at the head of ``warnings``. Surfacing it
+  // above the output cards means a user sees why the .txd is tiny without
+  // scrolling to the warning list: the model's texture folder was never
+  // copied next to the source file, so every entry is a colour swatch.
+  const missingTextureBanner =
+    convertResult?.warnings?.find(
+      (warning) => warning.startsWith("Missing texture folder") || warning.startsWith("Missing texture file"),
+    ) ??
+    convertResult?.warnings?.find((warning) => warning.includes("every texture was synthesized")) ??
+    null;
 
   return (
     <div className="space-y-4 pb-6">
@@ -927,6 +937,29 @@ export function RenderWareConverterView({ onStatus, initialFilePath }: RenderWar
                   </span>
                 </div>
 
+                {/* Missing texture folder / files callout: shown above the
+                    output cards so the reason a .txd is tiny is immediate. */}
+                {missingTextureBanner && (
+                  <div
+                    role="alert"
+                    className="mt-3 flex items-start gap-3 rounded-xl border border-amber-500/40 bg-amber-500/[0.10] p-3.5 text-[11px] text-amber-200/90"
+                  >
+                    <AlertTriangle size={15} className="mt-0.5 shrink-0 text-amber-400" />
+                    <div className="min-w-0 space-y-1">
+                      <div className="text-xs font-semibold text-amber-200">
+                        Missing texture folder or image files
+                      </div>
+                      <p className="break-words leading-relaxed text-amber-200/85">
+                        {missingTextureBanner}
+                      </p>
+                      <p className="leading-relaxed text-amber-200/60">
+                        The .dff and .txd below are still usable, but every surface shows a flat
+                        fallback colour until the textures are found.
+                      </p>
+                    </div>
+                  </div>
+                )}
+
                 {/* Output cards */}
                 <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
                   <div className="rounded-xl border border-white/[0.06] bg-black/20 p-3.5">
@@ -934,6 +967,9 @@ export function RenderWareConverterView({ onStatus, initialFilePath }: RenderWar
                       <div className="flex items-center gap-2">
                         <Box size={13} className="text-cyan-300" />
                         <span className="text-xs font-semibold text-white">.dff model</span>
+                        <span className="rounded border border-white/[0.08] bg-white/[0.04] px-1.5 py-0.5 text-[9px] font-medium text-zinc-400">
+                          3D mesh &amp; bones
+                        </span>
                       </div>
                       <span className="text-xs font-semibold text-cyan-200">
                         {formatBytes(convertResult.dffSizeBytes)}
@@ -973,6 +1009,9 @@ export function RenderWareConverterView({ onStatus, initialFilePath }: RenderWar
                       <div className="flex items-center gap-2">
                         <Layers size={13} className="text-violet-300" />
                         <span className="text-xs font-semibold text-white">.txd texture dictionary</span>
+                        <span className="rounded border border-white/[0.08] bg-white/[0.04] px-1.5 py-0.5 text-[9px] font-medium text-zinc-400">
+                          textures
+                        </span>
                       </div>
                       <span className="text-xs font-semibold text-violet-200">
                         {formatBytes(convertResult.txdSizeBytes)}

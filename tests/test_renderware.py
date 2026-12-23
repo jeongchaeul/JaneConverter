@@ -4800,7 +4800,62 @@ def test_unreferenced_material_slots_are_skipped_by_the_texture_set(tmp_path):
     assert not any("dead" in note for note in warnings)
 
 
+def test_missing_texture_folder_is_reported_first_with_a_count_and_examples(tmp_path):
+    base = str(tmp_path)
+    mesh = _triangle_mesh(
+        [
+            MeshMaterial(name="face", texture_path="tex/Face.png", color=(200, 10, 10, 255)),
+            MeshMaterial(name="body", texture_path="tex/Body.png", color=(10, 200, 10, 255)),
+        ]
+    )
+
+    textures, warnings = converter_module._build_texture_set(mesh, base)
+    assert len(textures) == 2
+    assert warnings[0].startswith("Missing texture folder(s): 'tex/'")
+    assert "2 referenced texture file(s) not found" in warnings[0]
+    assert "'tex/Face.png'" in warnings[0]
+    assert "'tex/Body.png'" in warnings[0]
+    assert "64x64 fallback colour swatches" in warnings[0]
+    # The per-material swatch notes still follow the summary.
+    assert any("no texture image on disk for" in note for note in warnings[1:])
+
+
+def test_missing_bare_texture_file_is_reported_first(tmp_path):
+    base = str(tmp_path)
+    mesh = _triangle_mesh(
+        [MeshMaterial(name="face", texture_path="Face.png", color=(120, 30, 200, 255))]
+    )
+
+    textures, warnings = converter_module._build_texture_set(mesh, base)
+    assert len(textures) == 1
+    assert warnings[0].startswith("Missing texture file(s) on disk:")
+    assert "1 referenced image(s) not found" in warnings[0]
+    assert "'Face.png'" in warnings[0]
+    assert "fallback colour swatches" in warnings[0]
+    assert not any(note.startswith("Missing texture folder") for note in warnings)
+
+
+def test_present_textures_emit_no_missing_texture_warning(tmp_path):
+    base = str(tmp_path)
+    face = write_png(os.path.join(base, "Face.png"), 8, 8, (10, 120, 20), mode="RGB")
+    body = write_png(os.path.join(base, "Body.png"), 8, 8, (20, 40, 200), mode="RGB")
+    mesh = _triangle_mesh(
+        [
+            MeshMaterial(name="face", texture_path="Face.png", color=(200, 10, 10, 255)),
+            MeshMaterial(name="body", texture_path=body, color=(10, 200, 10, 255)),
+        ]
+    )
+
+    textures, warnings = converter_module._build_texture_set(mesh, base)
+    assert len(textures) == 2
+    assert not any(note.startswith("Missing texture folder") for note in warnings)
+    assert not any(note.startswith("Missing texture file") for note in warnings)
+    assert not any("every texture was synthesized" in note for note in warnings)
+    assert face != body
+
+
 def test_sanitize_rw_name_keeps_numeric_suffixes_and_strips_image_extensions():
+
     assert sanitize_rw_name("tex.001") == "tex.001"
     assert sanitize_rw_name("tex.002") == "tex.002"
     assert sanitize_rw_name("tex.0001") == "tex.0001"
