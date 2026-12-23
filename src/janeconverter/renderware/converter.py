@@ -591,6 +591,42 @@ def _lookup_stem(index: _TextureDirIndex, stem: str) -> str:
     return ""
 
 
+def _canonical_disk_spelling(path: str) -> str:
+    """Return ``path`` spelled with the names the filesystem actually stores.
+
+    A case or Unicode-normalisation insensitive filesystem (APFS, NTFS, HFS+)
+    reports a reference whose spelling differs from the stored entry as an
+    existing file. The writers, the inspector and the tests compare resolved
+    texture paths literally, so every hit is mapped back onto the on-disk
+    entry names instead of the spelling the reference used.
+    """
+    try:
+        absolute = os.path.abspath(path)
+    except (OSError, ValueError):
+        return path
+    drive, rest = os.path.splitdrive(absolute)
+    if drive:
+        current = drive + os.sep
+    elif absolute.startswith(os.sep):
+        current = os.sep
+    else:
+        current = ""
+    for part in [segment for segment in rest.split(os.sep) if segment]:
+        try:
+            names = [entry.name for entry in os.scandir(current or os.curdir)]
+        except OSError:
+            return absolute
+        if part in names:
+            current = os.path.join(current, part) if current else part
+            continue
+        folded = _fold_name(part)
+        match = next((name for name in names if _fold_name(name) == folded), None)
+        if match is None:
+            return absolute
+        current = os.path.join(current, match) if current else match
+    return current or absolute
+
+
 def _resolve_source_path(
     raw: str, base_dir: str, *, _dir_index: Optional[_TextureDirIndex] = None
 ) -> str:
@@ -628,7 +664,7 @@ def _resolve_source_path(
     if os.path.isabs(native) or _WINDOWS_ABSOLUTE_RE.match(text):
         try:
             if os.path.isfile(native):
-                hit = os.path.abspath(native)
+                hit = _canonical_disk_spelling(native)
                 index.resolved[text] = hit
                 return hit
         except (OSError, ValueError):
@@ -644,7 +680,7 @@ def _resolve_source_path(
             candidate = os.path.join(directory, relative)
             try:
                 if os.path.isfile(candidate):
-                    hit = os.path.abspath(candidate)
+                    hit = _canonical_disk_spelling(candidate)
                     break
             except (OSError, ValueError):
                 continue

@@ -4286,10 +4286,10 @@ def test_mtllib_letter_case_mismatch_resolves(tmp_path):
     )
 
     mesh = parse_obj_file(obj_path)
+    # The stored spelling wins over the reference spelling on case-insensitive
+    # filesystems, where both spellings report as existing files.
     assert os.path.isfile(mesh.materials[0].texture_path)
-    assert os.path.normcase(mesh.materials[0].texture_path) == os.path.normcase(
-        os.path.abspath(texture)
-    )
+    assert mesh.materials[0].texture_path == os.path.abspath(texture)
 
 
 def test_obj_stem_mtl_is_the_fallback_when_mtllib_is_missing(tmp_path):

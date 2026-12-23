@@ -13,6 +13,7 @@ from __future__ import annotations
 import math
 import os
 import struct
+import unicodedata
 
 from .models import MeshData, MeshMaterial
 
@@ -376,30 +377,35 @@ def _parse_mtl(path: str) -> dict[str, dict]:
 
 
 def _case_insensitive_dir_entry(directory: str, name: str) -> str:
-    """Return the on-disk entry of ``directory`` that matches ``name``."""
+    """Return the on-disk entry of ``directory`` that matches ``name``.
+
+    The match folds letter case and Unicode normalisation. A case or
+    normalisation insensitive filesystem (APFS, NTFS, HFS+) accepts a
+    reference whose spelling differs from the stored entry, so the stored
+    spelling has to come from the directory listing: callers compare the
+    resolved path literally.
+    """
     try:
         entries = os.listdir(directory)
     except OSError:
         return ""
-    lowered = name.casefold()
+    if name in entries:
+        return os.path.join(directory, name)
+    folded = unicodedata.normalize("NFC", name).casefold()
     for entry in entries:
-        if entry.casefold() == lowered:
+        if unicodedata.normalize("NFC", entry).casefold() == folded:
             return os.path.join(directory, entry)
     return ""
 
 
 def _case_insensitive_join(root: str, relative: str) -> str:
-    """Join ``relative`` onto ``root`` matching every segment case-insensitively."""
+    """Join ``relative`` onto ``root``, spelling every segment as stored on disk."""
     current = root
     for part in relative.split(os.sep):
         if not part or part == ".":
             continue
         if part == "..":
             current = os.path.dirname(current)
-            continue
-        direct = os.path.join(current, part)
-        if os.path.exists(direct):
-            current = direct
             continue
         match = _case_insensitive_dir_entry(current, part)
         if not match:
@@ -415,10 +421,12 @@ def _resolve_mtllib(library: str, base_dir: str) -> str:
         return ""
     normalized = text.replace("\\", os.sep).replace("/", os.sep)
     if os.path.isabs(normalized):
-        if os.path.isfile(normalized):
-            return normalized
-        parent = os.path.dirname(normalized)
-        return _case_insensitive_join(parent, os.path.basename(normalized))
+        resolved = _case_insensitive_join(
+            os.path.dirname(normalized), os.path.basename(normalized)
+        )
+        if resolved:
+            return resolved
+        return normalized if os.path.isfile(normalized) else ""
 
     roots = [base_dir]
     parent = os.path.dirname(base_dir)
@@ -433,10 +441,6 @@ def _resolve_mtllib(library: str, base_dir: str) -> str:
     except OSError:
         pass
 
-    for root in roots:
-        candidate = os.path.join(root, normalized)
-        if os.path.isfile(candidate):
-            return candidate
     for root in roots:
         match = _case_insensitive_join(root, normalized)
         if match:
@@ -553,9 +557,16 @@ def parse_obj_file(path: str) -> MeshData:
         if texture_path and mtl_dir and os.path.normcase(mtl_dir) != os.path.normcase(base_dir):
             normalized_tex = texture_path.replace("\\", os.sep).replace("/", os.sep)
             if not os.path.isabs(normalized_tex):
-                candidate = os.path.join(mtl_dir, normalized_tex)
-                if os.path.isfile(candidate):
-                    texture_path = candidate
+                # The stored spelling wins over the .mtl spelling: macOS and
+                # Windows call a differently cased or differently normalised
+                # reference an existing file.
+                resolved_tex = _case_insensitive_join(mtl_dir, normalized_tex)
+                if resolved_tex:
+                    texture_path = resolved_tex
+                else:
+                    direct = os.path.join(mtl_dir, normalized_tex)
+                    if os.path.isfile(direct):
+                        texture_path = direct
         texture_basename = os.path.basename(texture_path.replace("\\", "/"))
         materials.append(
             MeshMaterial(
