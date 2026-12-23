@@ -428,6 +428,7 @@ pub fn run() {
             flp_downgrade,
             flp_detect_installed,
             choose_3d_model_file,
+            rw_choose_3d_folder,
             choose_rw_file,
             rw_detect_blender,
             rw_inspect,

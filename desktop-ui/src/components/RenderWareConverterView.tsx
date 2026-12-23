@@ -22,7 +22,6 @@ import { bridge } from "../bridge";
 import {
   RENDERWARE_FILE_EXTENSIONS,
   RENDERWARE_MODEL_EXTENSIONS,
-  is3dModelPath,
   isRenderWarePath,
 } from "./converter/routeUtils";
 
@@ -83,6 +82,13 @@ const DEFAULT_PRESET_ID = "gtasa";
 const DEFAULT_MAX_SIZE_MB =
   RENDERWARE_PRESETS.find((preset) => preset.id === DEFAULT_PRESET_ID)?.budgetMb ?? 3.2;
 
+/**
+ * Every source shape the picker and the dropzone accept. `.zip` rides beside
+ * the raw mesh formats because a packed model keeps its `tex/` images inside
+ * the archive, which is the easiest way to keep textures together.
+ */
+const MODEL_EXTENSIONS: readonly string[] = [...RENDERWARE_MODEL_EXTENSIONS, "zip"];
+
 const UNKNOWN_BLENDER: RwBlenderInfo = {
   available: false,
   path: "",
@@ -107,8 +113,27 @@ function baseName(path: string): string {
   return path.replace(/^.*[\\/]/, "");
 }
 
+function pathExtension(value: string): string {
+  const match = /\.([a-z0-9]+)$/i.exec(value.trim());
+  return match ? match[1].toLowerCase() : "";
+}
+
+/**
+ * A chosen folder path carries no extension, so it can never match an
+ * extension allow-list. Keep extensionless paths valid so "Choose folder" and
+ * a dropped folder are never blocked by a UI check, while an unrelated file
+ * with a known foreign extension (.mp4, .txt) is still rejected as a model.
+ */
+function isModelSourcePath(value: string): boolean {
+  const clean = value.trim();
+  if (!clean) return false;
+  const extension = pathExtension(clean);
+  if (!extension) return true;
+  return MODEL_EXTENSIONS.includes(extension);
+}
+
 function modelFilterList(): string {
-  return RENDERWARE_MODEL_EXTENSIONS.map((ext) => `.${ext}`).join(", ");
+  return MODEL_EXTENSIONS.map((ext) => `.${ext}`).join(", ");
 }
 
 function rwFilterList(): string {
@@ -265,16 +290,16 @@ export function RenderWareConverterView({ onStatus, initialFilePath }: RenderWar
   useEffect(() => {
     const supplied = (initialFilePath ?? "").trim();
     if (!supplied) return;
-    if (is3dModelPath(supplied)) {
-      setMode("convert");
-      setModelPath(supplied);
-      onStatus(`Loaded 3D model: ${baseName(supplied)}`);
-      return;
-    }
     if (isRenderWarePath(supplied)) {
       setMode("inspect");
       setInspectPath(supplied);
       void handleInspect(supplied);
+      return;
+    }
+    if (isModelSourcePath(supplied)) {
+      setMode("convert");
+      setModelPath(supplied);
+      onStatus(`Loaded 3D model: ${baseName(supplied)}`);
     }
   }, [initialFilePath]);
 
@@ -291,6 +316,25 @@ export function RenderWareConverterView({ onStatus, initialFilePath }: RenderWar
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       onStatus(`Could not open the model picker: ${msg}`);
+    }
+  }
+
+  // Folder selection is the shortest path for a model whose materials sit in a
+  // sibling `tex/` directory: the engine resolves the images from the source
+  // folder instead of the .txd ending up as fallback colour swatches.
+  async function handleBrowseModelFolder() {
+    try {
+      const selected = await bridge.choose3dModelFolder();
+      if (selected) {
+        setMode("convert");
+        setModelPath(selected);
+        setConvertResult(null);
+        setConvertError(null);
+        onStatus(`Loaded 3D model folder: ${baseName(selected) || selected}`);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      onStatus(`Could not open the folder picker: ${msg}`);
     }
   }
 
@@ -323,15 +367,15 @@ export function RenderWareConverterView({ onStatus, initialFilePath }: RenderWar
     const file = event.dataTransfer.files && event.dataTransfer.files[0];
     if (!file) return;
     const path = (file as unknown as { path?: string }).path || file.name;
-    if (is3dModelPath(path)) {
+    if (isRenderWarePath(path)) {
+      setMode("inspect");
+      void handleInspect(path);
+    } else if (isModelSourcePath(path)) {
       setMode("convert");
       setModelPath(path);
       setConvertResult(null);
       setConvertError(null);
       onStatus(`Loaded 3D model: ${baseName(path)}`);
-    } else if (isRenderWarePath(path)) {
-      setMode("inspect");
-      void handleInspect(path);
     } else {
       onStatus(`Please drop a 3D model (${modelFilterList()}) or a RenderWare file (${rwFilterList()}).`);
     }
@@ -355,9 +399,11 @@ export function RenderWareConverterView({ onStatus, initialFilePath }: RenderWar
     const path = (file as unknown as { path?: string }).path || file.name;
     if (isRenderWarePath(path)) {
       void handleInspect(path);
-    } else if (is3dModelPath(path)) {
+    } else if (isModelSourcePath(path)) {
       setMode("convert");
       setModelPath(path);
+      setConvertResult(null);
+      setConvertError(null);
       onStatus(`Loaded 3D model: ${baseName(path)}. Convert it to get a .dff/.txd pair.`);
     } else {
       onStatus(`Please drop a RenderWare file (${rwFilterList()}).`);
@@ -385,7 +431,7 @@ export function RenderWareConverterView({ onStatus, initialFilePath }: RenderWar
   async function handleConvert() {
     const clean = modelPath.trim();
     if (!clean) {
-      setConvertError("Choose or drop a 3D model first.");
+      setConvertError("Choose a 3D model, .zip pack, or model folder first.");
       return;
     }
 
@@ -703,7 +749,7 @@ export function RenderWareConverterView({ onStatus, initialFilePath }: RenderWar
             <input
               ref={modelInputRef}
               type="file"
-              accept={RENDERWARE_MODEL_EXTENSIONS.map((ext) => `.${ext}`).join(",")}
+              accept={MODEL_EXTENSIONS.map((ext) => `.${ext}`).join(",")}
               className="hidden"
               onChange={(event) => {
                 const file = event.target.files && event.target.files[0];
@@ -722,12 +768,12 @@ export function RenderWareConverterView({ onStatus, initialFilePath }: RenderWar
             </div>
 
             <h3 className="mt-3 text-sm font-medium text-white">
-              {modelPath ? "Loaded 3D model" : `Drag & drop a 3D model (${modelFilterList()})`}
+              {modelPath ? "Loaded 3D model" : "Drop a 3D model, .zip pack, or model folder"}
             </h3>
             <p className="mx-auto mt-1 max-w-lg break-all text-xs leading-relaxed text-zinc-500">
               {modelPath
                 ? modelPath
-                : "MMD, Blender and interchange meshes are imported through headless Blender, decimated, and packed into a .dff + .txd pair for the selected target preset."}
+                : "Point at a .zip archive or the whole model folder to keep tex/ images together automatically."}
             </p>
 
             <div className="mt-4 flex flex-wrap items-center justify-center gap-2.5">
@@ -737,7 +783,15 @@ export function RenderWareConverterView({ onStatus, initialFilePath }: RenderWar
                 className="subtle-button flex items-center gap-2 px-3.5 py-1.5 text-xs font-medium"
               >
                 <FolderOpen size={13} className="text-zinc-400" />
-                Browse 3D model
+                Browse 3D model / .zip
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleBrowseModelFolder()}
+                className="subtle-button flex items-center gap-2 px-3.5 py-1.5 text-xs font-medium"
+              >
+                <FolderOpen size={13} className="text-zinc-400" />
+                Choose folder
               </button>
               {modelPath && (
                 <button

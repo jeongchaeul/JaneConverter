@@ -381,6 +381,7 @@ export interface JaneBridge {
   flpInspect(path: string): Promise<FlpProjectInfo>;
   flpDowngrade(source: string, targetVersion: string, targetBuild?: number, outputPath?: string, overwrite?: boolean): Promise<FlpDowngradeResult>;
   choose3dModelFile(): Promise<string | null>;
+  choose3dModelFolder(): Promise<string | null>;
   chooseRwFile(): Promise<string | null>;
   rwDetectBlender(customPath?: string): Promise<RwBlenderInfo>;
   rwInspect(path: string): Promise<RwInspectResult>;
@@ -530,6 +531,7 @@ const demoBridge: JaneBridge = {
     };
   },
   async choose3dModelFile() { return null; },
+  async choose3dModelFolder() { return null; },
   async chooseRwFile() { return null; },
   async rwDetectBlender() {
     return {
@@ -670,6 +672,7 @@ const tauriBridge: JaneBridge = {
       overwrite: overwrite ?? null,
     }),
   choose3dModelFile: () => invoke<string | null>("choose_3d_model_file"),
+  choose3dModelFolder: () => invoke<string | null>("rw_choose_3d_folder"),
   chooseRwFile: () => invoke<string | null>("choose_rw_file"),
   rwDetectBlender: (customPath?: string) =>
     invoke<RwBlenderInfo>("rw_detect_blender", { customPath: customPath ?? null }),

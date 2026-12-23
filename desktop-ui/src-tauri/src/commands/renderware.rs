@@ -14,8 +14,11 @@ const RW_CONVERT_TIMEOUT: Duration = Duration::from_secs(900);
 /// the target Blender, which is slower than a plain detection probe.
 const RW_ADDON_SETUP_TIMEOUT: Duration = Duration::from_secs(180);
 
+/// `.zip` is accepted next to the single-file model formats because a packed
+/// MMD or interchange model keeps its `tex/` images inside the archive, which
+/// is the easiest way to hand the pipeline a model whose textures resolve.
 const RW_MODEL_EXTENSIONS: &[&str] = &[
-    "pmx", "pmd", "fbx", "obj", "glb", "gltf", "dae", "stl", "ply", "blend",
+    "pmx", "pmd", "fbx", "obj", "glb", "gltf", "dae", "stl", "ply", "blend", "zip",
 ];
 
 #[tauri::command]
@@ -23,10 +26,10 @@ pub async fn choose_3d_model_file() -> Option<String> {
     tauri::async_runtime::spawn_blocking(|| {
         FileDialog::new()
             .set_title(
-                "Choose 3D Model (.pmx, .pmd, .fbx, .obj, .glb, .gltf, .dae, .stl, .ply, .blend)",
+                "Choose a 3D Model or ZIP pack (.pmx, .pmd, .fbx, .obj, .glb, .gltf, .dae, .stl, .ply, .blend, .zip)",
             )
             .add_filter(
-                "3D Model (*.pmx;*.pmd;*.fbx;*.obj;*.glb;*.gltf;*.dae;*.stl;*.ply;*.blend)",
+                "3D Models & ZIP Packs (*.pmx;*.pmd;*.fbx;*.obj;*.glb;*.gltf;*.dae;*.stl;*.ply;*.blend;*.zip)",
                 RW_MODEL_EXTENSIONS,
             )
             .add_filter("MMD Model (*.pmx;*.pmd)", &["pmx", "pmd"])
@@ -35,7 +38,24 @@ pub async fn choose_3d_model_file() -> Option<String> {
                 "Wavefront / FBX / glTF (*.obj;*.fbx;*.glb;*.gltf)",
                 &["obj", "fbx", "glb", "gltf"],
             )
+            .add_filter("ZIP Pack (*.zip)", &["zip"])
             .pick_file()
+            .map(|path| path.display().to_string())
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Picks a whole model folder instead of one file. This is the recommended
+/// path for sources whose materials live in a sibling `tex/` directory, since
+/// the engine copies the images by resolving them relative to the source.
+#[tauri::command]
+pub async fn rw_choose_3d_folder() -> Option<String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        FileDialog::new()
+            .set_title("Choose the 3D model folder (keeps tex/ images next to the model)")
+            .pick_folder()
             .map(|path| path.display().to_string())
     })
     .await
@@ -216,6 +236,27 @@ pub async fn rw_convert(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_extensions_accept_zip_packs_beside_every_mesh_format() {
+        assert!(RW_MODEL_EXTENSIONS.contains(&"zip"));
+        for extension in [
+            "pmx", "pmd", "fbx", "obj", "glb", "gltf", "dae", "stl", "ply", "blend",
+        ] {
+            assert!(
+                RW_MODEL_EXTENSIONS.contains(&extension),
+                "{extension} must stay accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn model_extensions_have_no_duplicates() {
+        let mut seen = std::collections::HashSet::new();
+        for extension in RW_MODEL_EXTENSIONS {
+            assert!(seen.insert(*extension), "{extension} is listed twice");
+        }
+    }
 
     #[test]
     fn convert_args_skip_blank_optionals() {

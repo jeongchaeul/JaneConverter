@@ -7,6 +7,7 @@ import { RenderWareConverterView } from "./RenderWareConverterView";
 
 const bridge = vi.hoisted(() => ({
   choose3dModelFile: vi.fn(),
+  choose3dModelFolder: vi.fn(),
   chooseRwFile: vi.fn(),
   rwDetectBlender: vi.fn(),
   rwInspect: vi.fn(),
@@ -77,8 +78,12 @@ describe("RenderWareConverterView", () => {
 
     expect(container.textContent).toContain("Convert 3D to DFF / TXD");
     expect(container.textContent).toContain("Inspect existing DFF / TXD");
-    expect(container.textContent).toContain("Drag & drop a 3D model");
-    expect(container.textContent).toContain("Browse 3D model");
+    expect(container.textContent).toContain("Drop a 3D model, .zip pack, or model folder");
+    expect(container.textContent).toContain(
+      "Point at a .zip archive or the whole model folder to keep tex/ images together automatically.",
+    );
+    expect(container.textContent).toContain("Browse 3D model / .zip");
+    expect(container.textContent).toContain("Choose folder");
     expect(container.textContent).toContain("Convert to DFF / TXD");
     expect(container.textContent).toContain("3D / RenderWare Studio");
     expect(container.textContent).toContain("GTA: San Andreas · RW 3.6.0.3");
@@ -511,5 +516,158 @@ describe("RenderWareConverterView", () => {
     });
 
     expect(container.textContent).toContain("Unsupported RenderWare chunk");
+  });
+
+  it("chooses a whole model folder and converts that folder path", async () => {
+    bridge.choose3dModelFolder.mockResolvedValue("D:\\Projects\\MikuModel");
+    bridge.rwConvert.mockResolvedValue({
+      success: true,
+      inputPath: "D:\\Projects\\MikuModel",
+      dffPath: "D:\\Projects\\converted\\MikuModel.dff",
+      txdPath: "D:\\Projects\\converted\\MikuModel.txd",
+      dffSizeBytes: 1500000,
+      txdSizeBytes: 524288,
+      maxSizeBytes: 3355443,
+      withinSizeBudget: true,
+      vertexCount: 8000,
+      triangleCount: 6000,
+      textureCount: 12,
+      decimationRatio: 0.7,
+      textureMaxDim: 512,
+      backendUsed: "blender-mmd_tools",
+      preset: "gtasa",
+      verified: true,
+      previewVerified: true,
+      warnings: [],
+      error: null,
+    });
+
+    const onStatus = vi.fn();
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(<RenderWareConverterView onStatus={onStatus} />);
+    });
+
+    const folderBtn = Array.from(container.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("Choose folder"),
+    );
+    expect(folderBtn).toBeDefined();
+
+    await act(async () => {
+      folderBtn?.click();
+    });
+
+    expect(bridge.choose3dModelFolder).toHaveBeenCalledTimes(1);
+    expect(container.textContent).toContain("D:\\Projects\\MikuModel");
+    expect(onStatus).toHaveBeenCalledWith("Loaded 3D model folder: MikuModel");
+
+    const convertBtn = Array.from(container.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("Convert to DFF / TXD"),
+    ) as HTMLButtonElement | undefined;
+    expect(convertBtn).toBeDefined();
+    // A folder path carries no extension, so the button must not stay disabled.
+    expect(convertBtn?.disabled).toBe(false);
+
+    await act(async () => {
+      convertBtn?.click();
+    });
+
+    expect(bridge.rwConvert).toHaveBeenCalledWith(
+      "D:\\Projects\\MikuModel",
+      undefined,
+      3.2,
+      undefined,
+      true,
+      "gtasa",
+    );
+    expect(container.textContent).toContain("RenderWare pair written");
+  });
+
+  it("accepts a .zip model pack and converts it", async () => {
+    bridge.choose3dModelFile.mockResolvedValue("D:\\Projects\\MikuPack.zip");
+    bridge.rwConvert.mockResolvedValue({
+      success: true,
+      inputPath: "D:\\Projects\\MikuPack.zip",
+      dffPath: "D:\\Projects\\converted\\MikuPack.dff",
+      txdPath: "D:\\Projects\\converted\\MikuPack.txd",
+      dffSizeBytes: 1200000,
+      txdSizeBytes: 400000,
+      maxSizeBytes: 3355443,
+      withinSizeBudget: true,
+      vertexCount: 5000,
+      triangleCount: 4000,
+      textureCount: 8,
+      decimationRatio: 0.8,
+      textureMaxDim: 512,
+      backendUsed: "blender-mmd_tools",
+      preset: "gtasa",
+      verified: true,
+      previewVerified: true,
+      warnings: [],
+      error: null,
+    });
+
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(<RenderWareConverterView onStatus={vi.fn()} />);
+    });
+
+    const accept = container.querySelector('input[type="file"]') as HTMLInputElement | null;
+    expect(accept?.accept).toContain(".zip");
+
+    const browseBtn = Array.from(container.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("Browse 3D model / .zip"),
+    );
+    expect(browseBtn).toBeDefined();
+
+    await act(async () => {
+      browseBtn?.click();
+    });
+
+    expect(bridge.choose3dModelFile).toHaveBeenCalled();
+    expect(container.textContent).toContain("D:\\Projects\\MikuPack.zip");
+
+    const convertBtn = Array.from(container.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("Convert to DFF / TXD"),
+    ) as HTMLButtonElement | undefined;
+    expect(convertBtn?.disabled).toBe(false);
+
+    await act(async () => {
+      convertBtn?.click();
+    });
+
+    expect(bridge.rwConvert).toHaveBeenCalledWith(
+      "D:\\Projects\\MikuPack.zip",
+      undefined,
+      3.2,
+      undefined,
+      true,
+      "gtasa",
+    );
+    expect(container.textContent).toContain("RenderWare pair written");
+  });
+
+  it("keeps a .zip path that is dropped on the convert dropzone", async () => {
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(<RenderWareConverterView onStatus={vi.fn()} />);
+    });
+
+    const dropzone = container.querySelector("div.panel.relative") as HTMLDivElement | null;
+    expect(dropzone).not.toBeNull();
+
+    await act(async () => {
+      const drop = new Event("drop", { bubbles: true }) as Event & {
+        dataTransfer?: { files: Array<{ name: string; path: string }> };
+      };
+      drop.dataTransfer = { files: [{ name: "HeroPack.zip", path: "D:\\Projects\\HeroPack.zip" }] };
+      dropzone?.dispatchEvent(drop);
+    });
+
+    expect(container.textContent).toContain("D:\\Projects\\HeroPack.zip");
+    const convertBtn = Array.from(container.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("Convert to DFF / TXD"),
+    ) as HTMLButtonElement | undefined;
+    expect(convertBtn?.disabled).toBe(false);
   });
 });

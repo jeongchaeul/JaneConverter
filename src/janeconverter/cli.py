@@ -1664,7 +1664,11 @@ _RW_3D_INPUT_EXTENSIONS = (
     ".ply",
     ".blend",
     ".x3d",
+    ".zip",
 )
+# A .zip is ambiguous with ordinary media downloads, so it is only claimed by
+# --rw-convert and never rejected on the media path.
+_RW_ARCHIVE_INPUT_EXTENSIONS = (".zip",)
 _RW_ASSET_EXTENSIONS = (".dff", ".txd")
 
 
@@ -1674,7 +1678,9 @@ def _reject_renderware_source_misuse(args: argparse.Namespace, parser: argparse.
     is_remote = raw_source.lower().startswith(("http://", "https://"))
     if raw_source and not is_remote:
         extension = os.path.splitext(raw_source)[1].lower()
-        if extension in _RW_3D_INPUT_EXTENSIONS:
+        # A .zip can be an ordinary download or a packed 3D model, so the media
+        # path keeps it; only the unambiguous model extensions are redirected.
+        if extension in _RW_3D_INPUT_EXTENSIONS and extension not in _RW_ARCHIVE_INPUT_EXTENSIONS:
             output_dir = str(getattr(args, "rw_output_dir", "") or "").strip() or "rw_out"
             parser.error(
                 f"Wrong converter mode: '{extension}' is a 3D model, not audio/video. "
@@ -1811,7 +1817,7 @@ def main():
         help="Install and enable the mmd_tools and DragonFF Blender add-ons for the RenderWare pipeline, then output JSON",
     )
     parser.add_argument("--rw-inspect", default=None, help="Inspect a RenderWare .dff or .txd file and output JSON metadata")
-    parser.add_argument("--rw-convert", default=None, help="Convert a 3D asset (.obj .stl .pmx .pmd .fbx .glb .gltf .dae .ply .blend .x3d) into a RenderWare .dff + .txd pair")
+    parser.add_argument("--rw-convert", default=None, help="Convert a 3D asset (.obj .stl .pmx .pmd .fbx .glb .gltf .dae .ply .blend .x3d), a model folder, or a .zip of one into a RenderWare .dff + .txd pair")
     parser.add_argument("--rw-output-dir", default=None, help="Optional destination folder for the converted .dff and .txd files")
     parser.add_argument("--rw-max-size-mb", type=float, default=None, help="Combined .dff + .txd size budget in MB for the RenderWare pair (default: the preset budget, 3.2 MB, or 8.0 MB for rw36/samp_skin)")
     parser.add_argument("--rw-verify-preview", action="store_true", help="Deeply validate the written RenderWare stream after conversion")

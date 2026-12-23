@@ -124,7 +124,8 @@ RW_TEX_FLAG_CUBEMAP = 0x02
 RW_TEX_FLAG_COMPRESSED = 0x08
 
 # --- Input formats the pure-Python parsers can open ------------------------
-SUPPORTED_3D_INPUT_EXTENSIONS = (
+# 3D model files, in the order the pipeline reports them.
+MODEL_3D_INPUT_EXTENSIONS = (
     ".pmx",
     ".pmd",
     ".obj",
@@ -137,6 +138,14 @@ SUPPORTED_3D_INPUT_EXTENSIONS = (
     ".blend",
     ".x3d",
 )
+
+# Archive containers the pipeline can open by extracting a model folder out of
+# them. A .zip of an MMD model is the layout most downloads ship in, so the
+# archive is unpacked into a scratch directory and converted from there.
+ARCHIVE_3D_INPUT_EXTENSIONS = (".zip",)
+
+# Everything ``--rw-convert`` accepts. Nothing else needs building on.
+SUPPORTED_3D_INPUT_EXTENSIONS = MODEL_3D_INPUT_EXTENSIONS + ARCHIVE_3D_INPUT_EXTENSIONS
 
 # Formats mesh_parsers can decode without Blender.
 NATIVE_PARSE_EXTENSIONS = (".obj", ".stl", ".pmx", ".pmd")

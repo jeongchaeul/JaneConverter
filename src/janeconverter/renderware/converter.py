@@ -33,6 +33,7 @@ import shutil
 import sys
 import tempfile
 import unicodedata
+import zipfile
 from functools import lru_cache
 from typing import Optional
 
@@ -42,7 +43,9 @@ from ..binaries import detect_blender_info, get_blender_binary, run_subprocess_b
 from ..paths import DEFAULT_CONVERTED_DIR
 from .blender_script import materialize_blender_script
 from .constants import (
+    ARCHIVE_3D_INPUT_EXTENSIONS,
     MAX_TEX_NAME_LEN,
+    MODEL_3D_INPUT_EXTENSIONS,
     NATIVE_PARSE_EXTENSIONS,
     SUPPORTED_3D_INPUT_EXTENSIONS,
     get_rw_preset,
@@ -1316,6 +1319,270 @@ def _default_output_dir(input_path: str) -> str:
     return os.path.join(DEFAULT_CONVERTED_DIR, "3D", "RenderWare")
 
 
+def _writable_dir_or_fallback(directory: str) -> str:
+    """``directory`` when it is writable, else the converted-assets fallback."""
+    try:
+        if directory and os.access(directory, os.W_OK):
+            return directory
+    except OSError:
+        pass
+    return os.path.join(DEFAULT_CONVERTED_DIR, "3D", "RenderWare")
+
+
+# --- folder and archive container resolution ------------------------------
+# A downloaded MMD model usually arrives as a folder or a .zip of a folder,
+# not as a bare .pmx. Both containers are resolved down to one model file
+# before any backend is chosen, so everything downstream still sees a file.
+
+# Deterministic primary model preference. MMD comes first because that is what
+# the archives ship, then the interchange formats roughly by rigging fidelity.
+_PRIMARY_MODEL_PRIORITY = (
+    ".pmx",
+    ".pmd",
+    ".fbx",
+    ".glb",
+    ".gltf",
+    ".obj",
+    ".blend",
+    ".dae",
+    ".ply",
+    ".stl",
+    ".x3d",
+)
+_PRIMARY_MODEL_RANK = {
+    extension: index for index, extension in enumerate(_PRIMARY_MODEL_PRIORITY)
+}
+_MODEL_SCAN_DEPTH = 3
+# macOS archive metadata folders carry no model and only add noise.
+_SKIP_SCAN_DIRECTORIES = frozenset({"__macosx"})
+# ZIP headers without the UTF-8 flag hold the raw bytes the archiver wrote.
+# Japanese Windows archives store CP932 there, so decode attempts run in
+# preference order and the first clean decode wins.
+_ZIP_NAME_ENCODINGS = ("utf-8", "cp932", "gb18030", "cp437")
+
+
+def _is_skipped_scan_directory(name: str) -> bool:
+    """True for archive metadata and hidden directories the scan ignores."""
+    return name.startswith(".") or name.casefold() in _SKIP_SCAN_DIRECTORIES
+
+
+def _scan_model_files(root: str) -> list[tuple[str, int]]:
+    """Non-archive 3D model files under ``root`` as ``(path, depth)`` pairs."""
+    found: list[tuple[str, int]] = []
+    visited: set[str] = set()
+    level: list[tuple[str, int]] = []
+    try:
+        level = [(os.path.abspath(root), 0)]
+    except (OSError, ValueError):
+        return found
+    while level:
+        next_level: list[tuple[str, int]] = []
+        for directory, depth in level:
+            try:
+                real = os.path.realpath(directory)
+            except OSError:
+                real = directory
+            if real in visited:
+                continue
+            visited.add(real)
+            try:
+                with os.scandir(directory) as entries:
+                    ordered = sorted(
+                        entries, key=lambda entry: (entry.name.casefold(), entry.name)
+                    )
+            except OSError:
+                continue
+            for entry in ordered:
+                try:
+                    if entry.is_dir():
+                        if depth < _MODEL_SCAN_DEPTH and not _is_skipped_scan_directory(
+                            entry.name
+                        ):
+                            next_level.append((entry.path, depth + 1))
+                        continue
+                    if not entry.is_file():
+                        continue
+                except OSError:
+                    continue
+                if os.path.splitext(entry.name)[1].lower() in _PRIMARY_MODEL_RANK:
+                    found.append((entry.path, depth))
+        level = next_level
+    return found
+
+
+def _select_primary_model(root: str) -> tuple[str, list[str]]:
+    """Pick the primary model under ``root``, returning ``(path, other_paths)``.
+
+    The winner is chosen by format priority, then the shallowest depth, then
+    the largest file, then the casefolded relative path, so the same folder or
+    archive always converts to the same model regardless of enumeration order.
+    """
+    candidates = _scan_model_files(root)
+    if not candidates:
+        return "", []
+
+    def key(candidate: tuple[str, int]) -> tuple:
+        path, depth = candidate
+        name = os.path.basename(path)
+        extension = os.path.splitext(name)[1].lower()
+        rank = _PRIMARY_MODEL_RANK.get(extension, len(_PRIMARY_MODEL_RANK))
+        try:
+            size = os.path.getsize(path)
+        except OSError:
+            size = 0
+        try:
+            relative = os.path.relpath(path, root)
+        except (OSError, ValueError):
+            relative = name
+        return (rank, depth, -size, relative.casefold(), relative)
+
+    ordered = sorted(candidates, key=key)
+    return ordered[0][0], [path for path, _depth in ordered[1:]]
+
+
+def _model_selection_notes(primary: str, others: list[str], container: str) -> list[str]:
+    """Warning naming the model that won over its siblings, or nothing."""
+    if not others:
+        return []
+    examples = ", ".join(repr(os.path.basename(path)) for path in others[:4])
+    remainder = len(others) - 4
+    more = f" and {remainder} more" if remainder > 0 else ""
+    return [
+        f"{container} holds {len(others) + 1} 3D models; selected "
+        f"{os.path.basename(primary)!r} by format priority, then folder depth, "
+        f"then file size (also found: {examples}{more})"
+    ]
+
+
+def _resolve_folder_model(folder: str) -> tuple[str, list[str]]:
+    """Resolve a model folder to its primary model file, with selection notes."""
+    primary, others = _select_primary_model(folder)
+    if not primary:
+        raise RwConvertError(
+            f"no 3D model found in {folder!r} (searched {_MODEL_SCAN_DEPTH} folder "
+            f"levels); supported: {', '.join(MODEL_3D_INPUT_EXTENSIONS)}"
+        )
+    return primary, _model_selection_notes(primary, others, os.path.basename(folder) or folder)
+
+
+def _decode_zip_member_name(info: zipfile.ZipInfo) -> str:
+    """Member name with the CP932 repair Japanese Windows archives need.
+
+    ``zipfile`` decodes a name without the UTF-8 flag (bit 0x800) as CP437, so
+    re-encoding to CP437 recovers the stored bytes and the real encoding can
+    then be guessed. UTF-8 archives store CP932 payloads for legacy Shift-JIS
+    tools, so ``utf-8`` is tried before ``cp932`` and ``gb18030`` covers the
+    CJK archives written on Chinese Windows.
+    """
+    name = info.filename
+    if info.flag_bits & 0x800:
+        return name
+    try:
+        raw = name.encode("cp437")
+    except (UnicodeEncodeError, LookupError):
+        return name
+    for encoding in _ZIP_NAME_ENCODINGS:
+        try:
+            return raw.decode(encoding)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return name
+
+
+def _zip_member_target(archive_dir: str, name: str) -> str:
+    """Safe absolute extraction path for member ``name``, or ``""`` to skip it.
+
+    Absolute names, drive letters, UNC roots, ``__MACOSX`` metadata and any
+    entry that normalises above the archive root (``../`` zip-slip) are all
+    rejected, so extraction can never write outside ``archive_dir``.
+    """
+    posix = str(name or "").replace("\\", "/")
+    if not posix or posix.startswith("/") or _WINDOWS_ABSOLUTE_RE.match(posix):
+        return ""
+    parts: list[str] = []
+    for part in posix.split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if not parts:
+                return ""
+            parts.pop()
+            continue
+        parts.append(part)
+    if not parts or _is_skipped_scan_directory(parts[0]):
+        return ""
+    archive_root = os.path.normpath(archive_dir)
+    target = os.path.normpath(os.path.join(archive_root, *parts))
+    if target == archive_root:
+        return ""
+    try:
+        if os.path.commonpath([archive_root, target]) != archive_root:
+            return ""
+    except ValueError:
+        return ""
+    return target
+
+
+def _extract_zip_archive(source: str, archive_dir: str) -> None:
+    """Extract every safe member of ``source`` into ``archive_dir``."""
+    basename = os.path.basename(source)
+    try:
+        with zipfile.ZipFile(source) as archive:
+            os.makedirs(archive_dir, exist_ok=True)
+            for info in archive.infolist():
+                if info.is_dir():
+                    continue
+                target = _zip_member_target(archive_dir, _decode_zip_member_name(info))
+                if not target:
+                    continue
+                try:
+                    os.makedirs(os.path.dirname(target) or archive_dir, exist_ok=True)
+                    with archive.open(info) as member, open(target, "wb") as handle:
+                        shutil.copyfileobj(member, handle)
+                except Exception as exc:
+                    raise RwConvertError(
+                        f"cannot extract {os.path.basename(target)!r} from "
+                        f"{basename}: {exc}"
+                    ) from exc
+    except zipfile.BadZipFile as exc:
+        raise RwConvertError(
+            f"{basename} is not a readable .zip archive: {exc}"
+        ) from exc
+    except RwConvertError:
+        raise
+    except (OSError, RuntimeError, NotImplementedError) as exc:
+        raise RwConvertError(f"cannot read {basename}: {exc}") from exc
+
+
+def _resolve_archive_model(source: str, work_dir: str) -> tuple[str, list[str]]:
+    """Extract a ``.zip`` and resolve the primary model inside it."""
+    archive_dir = os.path.join(work_dir, "archive")
+    _extract_zip_archive(source, archive_dir)
+    primary, others = _select_primary_model(archive_dir)
+    if not primary:
+        raise RwConvertError(
+            f"no 3D model found inside {os.path.basename(source)} (searched "
+            f"{_MODEL_SCAN_DEPTH} folder levels); supported: "
+            f"{', '.join(MODEL_3D_INPUT_EXTENSIONS)}"
+        )
+    return primary, _model_selection_notes(primary, others, os.path.basename(source))
+
+
+def _output_stem(model_path: str) -> str:
+    """IMG ``CDirectory`` safe stem for the model the pair is written from.
+
+    A GTA SA ``CDirectory`` entry is a 24 byte null terminated buffer: 19 ASCII
+    characters of stem plus ``.dff``/``.txd`` and a NUL. The stem comes from the
+    resolved model, so ``Remielle-White.zip`` holding
+    ``Remielle-White-NoHandChestCollision.pmx`` writes ``Remielle-White-NoHa``.
+    """
+    return (
+        sanitize_rw_name(os.path.splitext(os.path.basename(model_path))[0] or "model")[:19]
+        .rstrip("._-")
+        or "model"
+    )
+
+
 def convert_3d_to_renderware(
     input_path: str,
     output_dir: Optional[str] = None,
@@ -1326,6 +1593,13 @@ def convert_3d_to_renderware(
     preset: str = "gtasa",
 ) -> RwConvertResult:
     """Convert a 3D asset into an installable ``.dff`` + ``.txd`` pair.
+
+    ``input_path`` may be a 3D model file, a folder holding one, or a ``.zip``
+    archive of such a folder. A container is resolved to its primary model by
+    format priority (``.pmx`` first), then shallowest depth, then largest file,
+    and the pair takes that model's stem. Archives are extracted into a scratch
+    directory with zip-slip protection and a CP932 repair for Japanese member
+    names, and the scratch directory is removed with the work directory.
 
     ``preset`` selects the engine target (``gtasa``, ``gtavc``, ``gta3``,
     ``samp_skin`` or ``rw36``); it fixes the RenderWare chunk stamp, the native
@@ -1347,13 +1621,11 @@ def convert_3d_to_renderware(
     source = os.path.abspath(os.path.expanduser(str(input_path or "")))
     extension = os.path.splitext(source)[1].lower()
     budget_bytes = max(MIN_SIZE_BYTES, int(max(float(max_size_mb), 0.0) * 1024 * 1024))
-    # GTA SA IMG CDirectory entries are 24 byte null terminated buffers: 19
-    # ASCII characters of stem plus the ".dff"/".txd" extension and a NUL.
-    stem = (
-        sanitize_rw_name(os.path.splitext(os.path.basename(source))[0] or "model")[:19]
-        .rstrip("._-")
-        or "model"
-    )
+    # Folders and archives are containers: the stem is only knowable once the
+    # primary model inside has been resolved, so it is computed after that.
+    is_folder = os.path.isdir(source)
+    is_archive = extension in ARCHIVE_3D_INPUT_EXTENSIONS
+    stem = "" if (is_folder or is_archive) else _output_stem(source)
 
     warnings: list[str] = []
     work_dir = ""
@@ -1382,47 +1654,89 @@ def convert_3d_to_renderware(
             error=message,
         )
 
-    if not source or not os.path.isfile(source):
+    if not source or not os.path.exists(source):
         return _failure(f"input file does not exist: {input_path}")
-    if extension not in SUPPORTED_3D_INPUT_EXTENSIONS:
+    if not is_folder and not is_archive and not os.path.isfile(source):
+        return _failure(f"input file does not exist: {input_path}")
+    if not is_folder and not is_archive and extension not in SUPPORTED_3D_INPUT_EXTENSIONS:
         return _failure(
             f"{extension or '(no extension)'} is not a supported 3D input; "
             f"supported: {', '.join(SUPPORTED_3D_INPUT_EXTENSIONS)}"
         )
 
-    target_dir = output_dir or _default_output_dir(source)
-    target_dir = os.path.abspath(os.path.expanduser(str(target_dir)))
-    dff_path = os.path.join(target_dir, f"{stem}.dff")
-    txd_path = os.path.join(target_dir, f"{stem}.txd")
-
-    try:
-        os.makedirs(target_dir, exist_ok=True)
-    except OSError as exc:
-        return _failure(f"cannot create output directory {target_dir}: {exc}")
-
-    resolved_blender = None
-    blender_info: Optional[dict] = None
-    try:
-        resolved_blender = get_blender_binary(blender_path)
-    except OSError as exc:
-        warnings.append(f"Blender detection failed: {exc}")
-    if resolved_blender and (
-        extension in BLENDER_REQUIRED_EXTENSIONS
-        or extension in MMD_EXTENSIONS
-        or prefer_blender
-    ):
-        try:
-            blender_info = detect_blender_info(blender_path)
-        except OSError as exc:
-            warnings.append(f"Blender addon probe failed: {exc}")
-            blender_info = None
-
     try:
         work_dir = tempfile.mkdtemp(prefix="janeconverter-rw-")
+    except OSError as exc:
+        return _failure(f"cannot create a work directory: {exc}")
+
+    try:
+        # --- container resolution -----------------------------------------
+        # Everything below this block works on a real model file, so the
+        # backend selection, texture resolution and budget planning stay
+        # exactly as they are for a bare .pmx/.obj input.
+        if is_folder:
+            try:
+                model_path, notes = _resolve_folder_model(source)
+            except (RwConvertError, OSError) as exc:
+                return _failure(str(exc))
+            warnings.extend(notes)
+            model_dir = os.path.dirname(model_path)
+        elif is_archive:
+            try:
+                model_path, notes = _resolve_archive_model(source, work_dir)
+            except (RwConvertError, OSError) as exc:
+                return _failure(str(exc))
+            warnings.extend(notes)
+            model_dir = os.path.dirname(model_path)
+        else:
+            model_path = source
+            model_dir = os.path.dirname(source)
+
+        model_extension = os.path.splitext(model_path)[1].lower()
+        if not stem:
+            stem = _output_stem(model_path)
+
+        if output_dir:
+            target_dir = os.path.abspath(os.path.expanduser(str(output_dir)))
+        elif is_folder:
+            # A folder converts into itself, which is where the user already
+            # looks for the model.
+            target_dir = _writable_dir_or_fallback(source)
+        elif is_archive:
+            # A .zip converts right next to the archive.
+            target_dir = _writable_dir_or_fallback(os.path.dirname(source))
+        else:
+            target_dir = _default_output_dir(source)
+
+        dff_path = os.path.join(target_dir, f"{stem}.dff")
+        txd_path = os.path.join(target_dir, f"{stem}.txd")
+
+        try:
+            os.makedirs(target_dir, exist_ok=True)
+        except OSError as exc:
+            return _failure(f"cannot create output directory {target_dir}: {exc}")
+
+        resolved_blender = None
+        blender_info: Optional[dict] = None
+        try:
+            resolved_blender = get_blender_binary(blender_path)
+        except OSError as exc:
+            warnings.append(f"Blender detection failed: {exc}")
+        if resolved_blender and (
+            model_extension in BLENDER_REQUIRED_EXTENSIONS
+            or model_extension in MMD_EXTENSIONS
+            or prefer_blender
+        ):
+            try:
+                blender_info = detect_blender_info(blender_path)
+            except OSError as exc:
+                warnings.append(f"Blender addon probe failed: {exc}")
+                blender_info = None
+
         try:
             mesh, backend = _extract_mesh(
-                source,
-                extension,
+                model_path,
+                model_extension,
                 resolved_blender,
                 blender_info,
                 prefer_blender,
@@ -1433,9 +1747,7 @@ def convert_3d_to_renderware(
         except (RwConvertError, MeshParseError, OSError) as exc:
             return _failure(str(exc), "blender" if resolved_blender else "native")
 
-        textures, texture_warnings = _build_texture_set(
-            mesh, os.path.dirname(source)
-        )
+        textures, texture_warnings = _build_texture_set(mesh, model_dir)
         warnings.extend(texture_warnings)
         _consolidate_materials(mesh)
 

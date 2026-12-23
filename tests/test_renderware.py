@@ -17,6 +17,7 @@ import os
 import re
 import struct
 import sys
+import zlib
 
 import pytest
 from PIL import Image
@@ -195,7 +196,7 @@ def write_obj_with_mtl(
     return obj_path
 
 
-def build_pmx_bytes() -> bytes:
+def build_pmx_bytes(texture_path: str = "pmxtex.png") -> bytes:
     """A minimal PMX 2.0 model: 4 vertices, 2 triangles, 1 texture, 1 material."""
     out = bytearray()
     out += b"PMX "
@@ -225,7 +226,7 @@ def build_pmx_bytes() -> bytes:
         out += struct.pack("<H", value)
 
     out += struct.pack("<i", 1)
-    texture = "pmxtex.png".encode("utf-8")
+    texture = texture_path.encode("utf-8")
     out += struct.pack("<i", len(texture)) + texture
 
     out += struct.pack("<i", 1)
@@ -5566,3 +5567,314 @@ def test_blender_extraction_materializes_the_staged_extractor(tmp_path, monkeypa
     assert materialized.is_file()
     assert materialized.read_text(encoding="utf-8") == EXTRACTOR_SOURCE_TEXT
     assert blender_script.get_blender_script_path() == os.path.abspath(str(staged))
+
+
+# --- 12. folder and .zip archive inputs -----------------------------------
+
+
+def _build_stored_zip(entries) -> bytes:
+    """A stored (uncompressed) zip whose member names stay raw bytes.
+
+    ``zipfile`` always flags a non-ASCII name as UTF-8, so a real CP932
+    archive (Japanese Windows tools never set that flag) cannot be produced
+    with it. Writing the headers by hand keeps the exact bytes and leaves the
+    general purpose flag clear, which is what the CP932 repair path reads.
+    """
+    local_parts: list[bytes] = []
+    central_parts: list[bytes] = []
+    offset = 0
+    for raw_name, payload in entries:
+        crc = zlib.crc32(payload) & 0xFFFFFFFF
+        header = struct.pack(
+            "<IHHHHHIIIHH",
+            0x04034B50, 20, 0, 0, 0, 0, crc, len(payload), len(payload),
+            len(raw_name), 0,
+        )
+        local_parts.append(header + raw_name + payload)
+        central_parts.append(
+            struct.pack(
+                "<IHHHHHHIIIHHHHHII",
+                0x02014B50, 20, 20, 0, 0, 0, 0, crc, len(payload), len(payload),
+                len(raw_name), 0, 0, 0, 0, 0, offset,
+            )
+            + raw_name
+        )
+        offset += len(header) + len(raw_name) + len(payload)
+    central = b"".join(central_parts)
+    body = b"".join(local_parts)
+    end = struct.pack(
+        "<IHHHHIIH",
+        0x06054B50, 0, 0, len(entries), len(entries), len(central), len(body), 0,
+    )
+    return body + central + end
+
+
+def _write_zip(path, entries) -> str:
+    with open(path, "wb") as handle:
+        handle.write(_build_stored_zip(entries))
+    return path
+
+
+@pytest.mark.usefixtures("no_blender")
+def test_convert_zip_archive_with_pmx_and_texture(tmp_path):
+    """A .zip of an MMD model converts straight from the archive."""
+    texture = write_png(str(tmp_path / "Face.png"), 64, 64, (200, 90, 60), mode="RGB")
+    with open(texture, "rb") as handle:
+        texture_bytes = handle.read()
+
+    archive = _write_zip(
+        str(tmp_path / "Model-Pack.zip"),
+        [
+            (b"model/Model-Pack.pmx", build_pmx_bytes("tex/Face.png")),
+            (b"model/tex/Face.png", texture_bytes),
+        ],
+    )
+
+    result = convert_3d_to_renderware(archive)
+
+    _assert_conversion(result)
+    # The pair lands beside the archive, not inside the extracted scratch copy.
+    assert os.path.dirname(result.dff_path) == str(tmp_path)
+    assert os.path.dirname(result.txd_path) == str(tmp_path)
+    assert os.path.basename(result.dff_path) == "Model-Pack.dff"
+    assert os.path.basename(result.txd_path) == "Model-Pack.txd"
+
+    # The real 64x64 PNG was packed, so no colour swatch was synthesised.
+    assert result.texture_count == 1
+    assert not any("swatch" in note for note in result.warnings), result.warnings
+    assert not any("Missing texture" in note for note in result.warnings), result.warnings
+    written = inspect_rw_file(result.txd_path)
+    assert len(written.textures) == 1
+    assert written.textures[0].width == 64
+    assert written.textures[0].height == 64
+
+
+@pytest.mark.usefixtures("no_blender")
+def test_convert_zip_archive_with_cp932_member_names(tmp_path):
+    """A Shift-JIS zip header (no UTF-8 flag) still resolves Japanese names."""
+    texture = write_png(str(tmp_path / "kao.png"), 32, 32, (40, 160, 90), mode="RGB")
+    with open(texture, "rb") as handle:
+        texture_bytes = handle.read()
+
+    # The PMX body itself is UTF-8 (globals[0] == 1); only the zip headers are
+    # CP932, which is exactly what a Japanese Windows archiver produces.
+    archive = _write_zip(
+        str(tmp_path / "MMD.zip"),
+        [
+            ("モデル.pmx".encode("cp932"), build_pmx_bytes("tex/顔.png")),
+            ("tex/顔.png".encode("cp932"), texture_bytes),
+        ],
+    )
+
+    result = convert_3d_to_renderware(archive, output_dir=str(tmp_path / "out"))
+
+    _assert_conversion(result)
+    # The stem is ASCII sanitised (RenderWare name fields are ASCII), so the
+    # Japanese model name becomes the "texture" fallback rather than mojibake.
+    assert result.dff_path.endswith(".dff")
+    assert os.path.dirname(result.dff_path) == str(tmp_path / "out")
+    assert result.texture_count == 1
+    assert not any("swatch" in note for note in result.warnings), result.warnings
+    assert not any("Missing texture" in note for note in result.warnings), result.warnings
+    written = inspect_rw_file(result.txd_path)
+    assert len(written.textures) == 1
+    assert written.textures[0].width == 32
+
+
+@pytest.mark.usefixtures("no_blender")
+def test_convert_zip_archive_blocks_zip_slip_entries(tmp_path):
+    """Absolute and traversing members are skipped, never written."""
+    archive = _write_zip(
+        str(tmp_path / "slip.zip"),
+        [
+            (b"../../outside.txt", b"escaped"),
+            (b"/etc/passwd", b"root:x:0:0"),
+            (b"model/Slip.pmx", build_pmx_bytes("missing.png")),
+        ],
+    )
+
+    result = convert_3d_to_renderware(archive, output_dir=str(tmp_path / "out"))
+
+    _assert_conversion(result)
+    for parent in (tmp_path, tmp_path.parent, tmp_path.parent.parent):
+        assert not (parent / "outside.txt").exists()
+    assert not os.path.exists(os.path.join(os.sep, "etc", "passwd_escaped"))
+    # Nothing from the archive may be left outside the output directory.
+    extracted = [
+        os.path.join(root, name)
+        for root, _dirs, files in os.walk(str(tmp_path))
+        for name in files
+    ]
+    assert all(os.path.basename(path) not in ("outside.txt", "passwd") for path in extracted)
+
+
+@pytest.mark.usefixtures("no_blender")
+def test_convert_corrupt_zip_reports_a_clean_error(tmp_path):
+    archive = str(tmp_path / "broken.zip")
+    with open(archive, "wb") as handle:
+        handle.write(b"this is definitely not a zip archive")
+
+    result = convert_3d_to_renderware(archive, output_dir=str(tmp_path / "out"))
+
+    assert result.success is False
+    assert result.error is not None
+    assert "not a readable .zip archive" in result.error
+    assert result.dff_path == ""
+    assert result.txd_path == ""
+
+
+@pytest.mark.usefixtures("no_blender")
+def test_convert_zip_without_a_model_reports_a_clean_error(tmp_path):
+    archive = _write_zip(
+        str(tmp_path / "notes.zip"),
+        [(b"notes/readme.txt", b"nothing to convert")],
+    )
+
+    result = convert_3d_to_renderware(archive, output_dir=str(tmp_path / "out"))
+
+    assert result.success is False
+    assert "no 3D model found inside" in result.error
+    assert ".pmx" in result.error
+
+
+@pytest.mark.usefixtures("no_blender")
+def test_convert_folder_input_writes_into_the_folder(tmp_path):
+    """A model folder converts directly and keeps the pair inside itself."""
+    folder = tmp_path / "Remielle"
+    (folder / "tex").mkdir(parents=True)
+    texture = write_png(str(folder / "tex" / "Face.png"), 64, 64, (90, 60, 200), mode="RGB")
+    with open(folder / "Remielle-White-NoHandChestCollision.pmx", "wb") as handle:
+        handle.write(build_pmx_bytes("tex/Face.png"))
+    assert os.path.isfile(texture)
+
+    result = convert_3d_to_renderware(str(folder))
+
+    _assert_conversion(result)
+    assert os.path.dirname(result.dff_path) == str(folder)
+    assert os.path.dirname(result.txd_path) == str(folder)
+    assert os.path.basename(result.dff_path) == "Remielle-White-NoHa.dff"
+    assert os.path.basename(result.txd_path) == "Remielle-White-NoHa.txd"
+    assert result.texture_count == 1
+    assert not any("swatch" in note for note in result.warnings), result.warnings
+
+
+@pytest.mark.usefixtures("no_blender")
+def test_convert_folder_prefers_pmx_over_obj_and_notes_the_choice(tmp_path):
+    folder = tmp_path / "mixed"
+    folder.mkdir()
+    texture = write_png(str(folder / "tex.png"), 32, 32, (30, 30, 200), mode="RGB")
+    write_obj_with_mtl(str(folder), "fallback", texture)
+    with open(folder / "primary.pmx", "wb") as handle:
+        handle.write(build_pmx_bytes("tex.png"))
+
+    result = convert_3d_to_renderware(str(folder), output_dir=str(tmp_path / "out"))
+
+    _assert_conversion(result)
+    assert os.path.basename(result.dff_path) == "primary.dff"
+    notes = [note for note in result.warnings if "selected" in note]
+    assert notes, result.warnings
+    assert "primary.pmx" in notes[0]
+    assert "fallback.obj" in notes[0]
+
+
+@pytest.mark.usefixtures("no_blender")
+def test_convert_zip_prefers_pmx_and_notes_the_choice(tmp_path):
+    archive = _write_zip(
+        str(tmp_path / "bundle.zip"),
+        [
+            (b"bundle/scene.obj", b"v 0 0 0\nv 1 0 0\nv 0 0 1\nf 1 2 3\n"),
+            (b"bundle/hero.pmx", build_pmx_bytes("missing.png")),
+        ],
+    )
+
+    result = convert_3d_to_renderware(archive, output_dir=str(tmp_path / "out"))
+
+    _assert_conversion(result)
+    assert os.path.basename(result.dff_path) == "hero.dff"
+    notes = [note for note in result.warnings if "selected" in note]
+    assert notes, result.warnings
+    assert "hero.pmx" in notes[0]
+    assert "scene.obj" in notes[0]
+
+
+@pytest.mark.usefixtures("no_blender")
+def test_convert_empty_folder_reports_a_clean_error(tmp_path):
+    folder = tmp_path / "empty"
+    folder.mkdir()
+
+    result = convert_3d_to_renderware(str(folder), output_dir=str(tmp_path / "out"))
+
+    assert result.success is False
+    assert "no 3D model found in" in result.error
+    assert ".pmx" in result.error
+
+
+@pytest.mark.usefixtures("no_blender")
+def test_convert_folder_skips_macosx_and_hidden_directories(tmp_path):
+    folder = tmp_path / "pack"
+    (folder / "__MACOSX").mkdir(parents=True)
+    (folder / ".cache").mkdir()
+    with open(folder / "__MACOSX" / "junk.pmx", "wb") as handle:
+        handle.write(build_pmx_bytes())
+    with open(folder / ".cache" / "hidden.obj", "w", encoding="utf-8") as handle:
+        handle.write("v 0 0 0\n")
+    with open(folder / "real.pmx", "wb") as handle:
+        handle.write(build_pmx_bytes("missing.png"))
+
+    result = convert_3d_to_renderware(str(folder), output_dir=str(tmp_path / "out"))
+
+    _assert_conversion(result)
+    assert os.path.basename(result.dff_path) == "real.dff"
+
+
+def test_cli_renderware_guardrail_accepts_zip_sources():
+    """A .zip is claimed by --rw-convert, never rejected on the media path."""
+    import argparse
+    from janeconverter.cli import _reject_renderware_source_misuse
+
+    parser = argparse.ArgumentParser()
+    args = argparse.Namespace(
+        source="Remielle-White.zip",
+        rw_output_dir=None,
+        rw_preset="gtasa",
+        rw_max_size_mb=None,
+        rw_verify_preview=False,
+        rw_blender_path=None,
+    )
+    assert _reject_renderware_source_misuse(args, parser) is None
+
+
+@pytest.mark.usefixtures("no_blender")
+def test_cli_rw_convert_accepts_a_zip_archive(tmp_path, capsys):
+    from janeconverter.cli import main
+
+    texture = write_png(str(tmp_path / "Face.png"), 32, 32, (10, 120, 60), mode="RGB")
+    with open(texture, "rb") as handle:
+        texture_bytes = handle.read()
+    archive = _write_zip(
+        str(tmp_path / "CliPack.zip"),
+        [
+            (b"CliPack/CliPack.pmx", build_pmx_bytes("tex/Face.png")),
+            (b"CliPack/tex/Face.png", texture_bytes),
+        ],
+    )
+
+    argv = sys.argv
+    try:
+        sys.argv = [
+            "janeconverter",
+            "--rw-convert",
+            archive,
+            "--rw-output-dir",
+            str(tmp_path / "out"),
+        ]
+        main()
+    finally:
+        sys.argv = argv
+
+    payload = json.loads(capsys.readouterr().out.strip())
+    assert payload["success"] is True, payload.get("error")
+    assert payload["verified"] is True
+    assert os.path.basename(payload["dffPath"]) == "CliPack.dff"
+    assert os.path.isfile(payload["dffPath"])
+    assert os.path.isfile(payload["txdPath"])
