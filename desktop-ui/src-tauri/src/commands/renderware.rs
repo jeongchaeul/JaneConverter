@@ -6,9 +6,10 @@ use std::time::Duration;
 
 const RW_DETECT_TIMEOUT: Duration = Duration::from_secs(30);
 const RW_INSPECT_TIMEOUT: Duration = Duration::from_secs(30);
-/// Headless Blender start-up, import, decimation and the DFF/TXD write can run
-/// well past the 30 second engine budget, so the conversion gets its own limit.
-const RW_CONVERT_TIMEOUT: Duration = Duration::from_secs(180);
+/// Headless Blender start-up, import, decimation and the DFF/TXD write run for
+/// minutes on heavy models, so this mirrors `BLENDER_EXTRACT_TIMEOUT = 900.0`
+/// in the Python engine instead of killing a good conversion.
+const RW_CONVERT_TIMEOUT: Duration = Duration::from_secs(900);
 /// Installing mmd_tools and DragonFF downloads wheels and re-parses them inside
 /// the target Blender, which is slower than a plain detection probe.
 const RW_ADDON_SETUP_TIMEOUT: Duration = Duration::from_secs(180);
@@ -356,12 +357,14 @@ mod tests {
     #[test]
     fn addon_setup_timeout_leaves_room_for_the_download() {
         assert!(RW_ADDON_SETUP_TIMEOUT.as_secs() >= 180);
-        assert!(RW_ADDON_SETUP_TIMEOUT >= RW_CONVERT_TIMEOUT);
+        assert!(RW_ADDON_SETUP_TIMEOUT > RW_DETECT_TIMEOUT);
     }
 
     #[test]
     fn convert_timeout_leaves_room_for_headless_blender() {
-        assert!(RW_CONVERT_TIMEOUT.as_secs() >= 180);
+        // Mirrors BLENDER_EXTRACT_TIMEOUT (900 s) in the Python engine so a
+        // heavy high-quality conversion is never killed by this bridge.
+        assert!(RW_CONVERT_TIMEOUT.as_secs() >= 900);
         assert!(RW_CONVERT_TIMEOUT > RW_INSPECT_TIMEOUT);
     }
 }

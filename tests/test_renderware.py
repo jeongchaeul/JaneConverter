@@ -9,6 +9,7 @@ with its subprocess mocked out. No Blender install and no network are required.
 
 from __future__ import annotations
 
+import io
 import json
 import math
 import os
@@ -1145,6 +1146,30 @@ def test_vertex_cap_decimation(tmp_path):
     assert info.errors == []
 
 
+@pytest.mark.usefixtures("no_blender")
+def test_convert_un_decimatable_mesh_above_vertex_limit_fails_cleanly(tmp_path):
+    """Coincident geometry over 65,535 vertices must fail, not raise ValueError.
+
+    Every vertex sits at the origin, so the grid decimator cannot cluster it
+    and the writer's geometry limit still applies at packing time.
+    """
+    obj_path = str(tmp_path / "coincident.obj")
+    with open(obj_path, "w", encoding="utf-8") as handle:
+        for _ in range(70000):
+            handle.write("v 0.0 0.0 0.0\n")
+        for index in range(0, 69999, 3):
+            handle.write(f"f {index + 1} {index + 2} {index + 3}\n")
+
+    result = convert_3d_to_renderware(obj_path, output_dir=str(tmp_path / "out"))
+
+    assert isinstance(result, RwConvertResult)
+    assert result.success is False
+    assert result.verified is False
+    assert "65535" in (result.error or "")
+    assert result.dff_path == ""
+    assert result.txd_path == ""
+
+
 # --- 2. DXT compression ---------------------------------------------------
 
 
@@ -1203,6 +1228,85 @@ def test_txd_resizes_non_power_of_two_source(tmp_path):
     info = inspect_rw_file(txd_path)
     assert (info.textures[0].width, info.textures[0].height) == (256, 256)
     assert info.textures[0].is_power_of_two is True
+
+
+def txd_dxt_payload(txd: bytes) -> tuple[bytes, int, int, bytes]:
+    """Return ``(payload, width, height, fourCC)`` of the first DXT texture.
+
+    Reads the level data straight out of the TexDictionary the writer produced,
+    so the decode below proves the real shipped bytes, not a re-encoded copy.
+    """
+    struct_start, struct_end = native_texture_struct_bounds(txd)
+    fourcc = txd[struct_start + 76:struct_start + 80]
+    width, height = struct.unpack_from("<HH", txd, struct_start + 80)
+    level_size = struct.unpack_from("<I", txd, struct_start + 88)[0]
+    payload = txd[struct_start + 92:struct_start + 92 + level_size]
+    assert struct_start + 92 + level_size <= struct_end
+    assert len(payload) == level_size
+    return payload, width, height, fourcc
+
+
+def dds_from_dxt(payload: bytes, width: int, height: int, fourcc: bytes) -> bytes:
+    """Wrap one DXT mip level in a minimal DDS container for Pillow to decode."""
+    header = bytearray(b"DDS ")
+    header += struct.pack("<I", 124)
+    # CAPS | HEIGHT | WIDTH | PIXELFORMAT | LINEARSIZE
+    header += struct.pack("<I", 0x1 | 0x2 | 0x4 | 0x1000 | 0x80000)
+    header += struct.pack("<II", height, width)
+    header += struct.pack("<I", len(payload))
+    header += struct.pack("<I", 0)  # depth
+    header += struct.pack("<I", 0)  # mip map count
+    header += b"\x00" * 44
+    header += struct.pack("<II", 32, 0x4)  # dwSize, DDPF_FOURCC
+    header += fourcc
+    header += b"\x00" * 20
+    header += struct.pack("<I", 0x1000)  # DDSCAPS_TEXTURE
+    header += b"\x00" * 16
+    assert len(header) == 128
+    return bytes(header) + payload
+
+
+def decode_dxt_texture(txd: bytes) -> tuple[Image.Image, bytes]:
+    """Decode the first DXT texture of a TXD through Pillow's DDS reader."""
+    payload, width, height, fourcc = txd_dxt_payload(txd)
+    image = Image.open(io.BytesIO(dds_from_dxt(payload, width, height, fourcc)))
+    return image.convert("RGBA"), fourcc
+
+
+def test_dxt5_alpha_cutout_decodes_to_exact_alpha():
+    """A cutout keeps alpha 0 on top and 255 below, never inverted."""
+    cutout = Image.new("RGBA", (16, 16), (200, 30, 40, 0))
+    cutout.paste(Image.new("RGBA", (16, 8), (200, 30, 40, 255)), (0, 8))
+    txd = build_txd_bytes(
+        [("cutout", cutout)], max_dim=512, compress=True, generate_mipmaps=False
+    )
+
+    decoded, fourcc = decode_dxt_texture(txd)
+    assert fourcc == b"DXT5"
+    assert decoded.size == (16, 16)
+    pixels = decoded.load()
+    top = {pixels[x, y][3] for x in range(16) for y in range(8)}
+    bottom = {pixels[x, y][3] for x in range(16) for y in range(8, 16)}
+    assert top == {0}
+    assert bottom == {255}
+
+
+def test_dxt1_red_and_blue_blocks_decode_to_true_colours():
+    """Solid red and blue blocks survive DXT1 as (255, 0, 0) and (0, 0, 255)."""
+    blocks = Image.new("RGB", (16, 16), (255, 0, 0))
+    blocks.paste(Image.new("RGB", (8, 16), (0, 0, 255)), (8, 0))
+    txd = build_txd_bytes(
+        [("blocks", blocks)], max_dim=512, compress=True, generate_mipmaps=False
+    )
+
+    decoded, fourcc = decode_dxt_texture(txd)
+    assert fourcc == b"DXT1"
+    assert decoded.size == (16, 16)
+    pixels = decoded.load()
+    left = {pixels[x, y][:3] for x in range(8) for y in range(16)}
+    right = {pixels[x, y][:3] for x in range(8, 16) for y in range(16)}
+    assert left == {(255, 0, 0)}
+    assert right == {(0, 0, 255)}
 
 
 def test_texture_names_are_sanitized():
@@ -1474,7 +1578,13 @@ def test_write_dff_with_budget_uses_estimator_and_stays_valid(tmp_path, monkeypa
 
 
 def _reference_dxt_encode(rgba: bytes, width: int, height: int, has_alpha: bool) -> bytes:
-    """Pre-fast-path DXT encoder used to pin the block output bit for bit."""
+    """Straightforward per-pixel DXT encoder used to pin the block output.
+
+    States the block contract the way it reads on paper (uniform fast path,
+    brightest pixel to furthest pixel endpoints, exact integer projection,
+    interpolated alpha) so the byte-slicing implementation is checked against
+    an independent expression of the same rules rather than a copy of it.
+    """
     from janeconverter.renderware.dxt import (
         _ALPHA_HEAD_STRUCT,
         _ALPHA_INDEX,
@@ -1487,49 +1597,63 @@ def _reference_dxt_encode(rgba: bytes, width: int, height: int, has_alpha: bool)
     )
 
     stride = width * 4
-    blocks_w = (width + 3) // 4
-    blocks_h = (height + 3) // 4
     out = bytearray()
-    for by in range(blocks_h):
-        for bx in range(blocks_w):
-            rows = []
+    for by in range((height + 3) // 4):
+        for bx in range((width + 3) // 4):
+            pixels = []
             for dy in range(4):
                 y = min(by * 4 + dy, height - 1)
-                row = bytearray()
                 for dx in range(4):
                     x = min(bx * 4 + dx, width - 1)
                     offset = y * stride + x * 4
-                    row += rgba[offset : offset + 4]
-                rows.append(bytes(row))
-            r0, r1, r2, r3 = rows
+                    pixels.append(rgba[offset : offset + 4])
 
             if has_alpha:
-                a = r0[3::4] + r1[3::4] + r2[3::4] + r3[3::4]
-                amax = max(a)
-                amin = min(a)
+                alphas = [pixel[3] for pixel in pixels]
+                amax = max(alphas)
+                amin = min(alphas)
                 if amax == amin:
                     out += _ALPHA_HEAD_STRUCT.pack(amax, amax) + b"\x00" * 6
                 else:
                     scale = (7 << 16) // (amax - amin)
                     bits = 0
-                    shift = 0
-                    for value in a:
+                    for index, value in enumerate(alphas):
                         q = (((value - amin) * scale) + 0x8000) >> 16
                         q = 7 if q > 7 else 0 if q < 0 else q
-                        bits |= _ALPHA_INDEX[q] << shift
-                        shift += 3
+                        bits |= _ALPHA_INDEX[q] << (3 * index)
                     out += _ALPHA_HEAD_STRUCT.pack(amax, amin) + bits.to_bytes(6, "little")
 
-            rs = r0[0::4] + r1[0::4] + r2[0::4] + r3[0::4]
-            gs = r0[1::4] + r1[1::4] + r2[1::4] + r3[1::4]
-            bs = r0[2::4] + r1[2::4] + r2[2::4] + r3[2::4]
-            c0 = (_TO5[max(rs)] << 11) | (_TO6[max(gs)] << 5) | _TO5[max(bs)]
-            c1 = (_TO5[min(rs)] << 11) | (_TO6[min(gs)] << 5) | _TO5[min(bs)]
+            reds = [pixel[0] for pixel in pixels]
+            greens = [pixel[1] for pixel in pixels]
+            blues = [pixel[2] for pixel in pixels]
+
+            if len(set(pixels)) == 1:
+                # Uniform block: c0 == c1 selects the exact colour at index 0.
+                c = (_TO5[reds[0]] << 11) | (_TO6[greens[0]] << 5) | _TO5[blues[0]]
+                out += _BLOCK_STRUCT.pack(c, c, 0)
+                continue
+
+            luma = [reds[i] * 77 + greens[i] * 150 + blues[i] * 29 for i in range(16)]
+            first = luma.index(max(luma))
+            far_r, far_g, far_b = reds[first], greens[first], blues[first]
+            second = max(
+                range(16),
+                key=lambda i: (reds[i] - far_r) ** 2
+                + (greens[i] - far_g) ** 2
+                + (blues[i] - far_b) ** 2,
+            )
+            c0 = (_TO5[far_r] << 11) | (_TO6[far_g] << 5) | _TO5[far_b]
+            c1 = (
+                (_TO5[reds[second]] << 11)
+                | (_TO6[greens[second]] << 5)
+                | _TO5[blues[second]]
+            )
             if c0 < c1:
                 c0, c1 = c1, c0
             if c0 == c1:
                 out += _BLOCK_STRUCT.pack(c0, c1, 0)
                 continue
+
             er0 = _EXPAND5[c0 >> 11]
             eg0 = _EXPAND6[(c0 >> 5) & 0x3F]
             eb0 = _EXPAND5[c0 & 0x1F]
@@ -1541,15 +1665,19 @@ def _reference_dxt_encode(rgba: bytes, width: int, height: int, has_alpha: bool)
             db = eb0 - eb1
             denom = dr * dr + dg * dg + db * db
             bits = 0
-            if denom:
-                scale = (3 << 16) // denom
-                for i in range(16):
-                    t = (
-                        ((rs[i] - er1) * dr + (gs[i] - eg1) * dg + (bs[i] - eb1) * db)
-                        * scale
-                    ) >> 16
-                    t = 3 if t > 3 else 0 if t < 0 else t
-                    bits |= _COLOR_INDEX[t] << (i << 1)
+            for index in range(16):
+                dot = (
+                    (reds[index] - er1) * dr
+                    + (greens[index] - eg1) * dg
+                    + (blues[index] - eb1) * db
+                )
+                if dot <= 0:
+                    t = 0
+                elif dot >= denom:
+                    t = 3
+                else:
+                    t = (3 * dot + (denom >> 1)) // denom
+                bits |= _COLOR_INDEX[t] << (2 * index)
             out += _BLOCK_STRUCT.pack(c0, c1, bits)
     return bytes(out)
 
@@ -3955,3 +4083,845 @@ def test_untextured_materials_share_one_swatch_per_color(tmp_path):
     dff_info = inspect_rw_file(result.dff_path)
     assert dff_info.errors == []
     assert len(dff_info.material_names) == 2
+
+
+# --- 12. OBJ / MTL encoding, comment and option regressions ---------------
+
+_OBJ_TRIANGLE = "v 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\n"
+
+
+def _write_text_file(path: str, text: str, encoding: str = "utf-8", bom: str = "") -> str:
+    """Write ``text`` with an optional UTF-16 byte order mark."""
+    payload = text.encode(encoding)
+    if bom == "utf-16-le":
+        payload = b"\xff\xfe" + payload
+    elif bom == "utf-16-be":
+        payload = b"\xfe\xff" + payload
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with open(path, "wb") as handle:
+        handle.write(payload)
+    return path
+
+
+def _write_obj_with_mtl_lines(
+    directory: str, stem: str, mtl_text: str, material_name: str = "Mat"
+) -> str:
+    """Write a single-triangle .obj plus a .mtl whose body is ``mtl_text``."""
+    obj_path = os.path.join(directory, f"{stem}.obj")
+    _write_text_file(os.path.join(directory, f"{stem}.mtl"), mtl_text)
+    _write_text_file(
+        obj_path,
+        f"mtllib {stem}.mtl\n{_OBJ_TRIANGLE}usemtl {material_name}\nf 1/1 2/2 3/3\n",
+    )
+    return obj_path
+
+
+def _touch_file(path: str, payload: bytes = b"stub image bytes") -> str:
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with open(path, "wb") as handle:
+        handle.write(payload)
+    return path
+
+
+@pytest.mark.parametrize(
+    "encoding,bom",
+    [
+        ("utf-16-le", "utf-16-le"),
+        ("utf-16-be", "utf-16-be"),
+        ("utf-16-le", ""),
+    ],
+    ids=["utf16le-bom", "utf16be-bom", "utf16le-bomless"],
+)
+def test_obj_and_mtl_utf16_encodings_parse(tmp_path, encoding, bom):
+    """MMD tooling and text editors save OBJ/MTL as UTF-16, with or without a BOM."""
+    obj_text = f"mtllib wide.mtl\n{_OBJ_TRIANGLE}usemtl Mat\nf 1/1 2/2 3/3\n"
+    mtl_text = "newmtl Mat\nKd 0.50 0.25 0.10\nmap_Kd 丁.png\n"
+    _write_text_file(str(tmp_path / "wide.obj"), obj_text, encoding=encoding, bom=bom)
+    _write_text_file(str(tmp_path / "wide.mtl"), mtl_text, encoding=encoding, bom=bom)
+
+    mesh = parse_obj_file(str(tmp_path / "wide.obj"))
+    assert mesh.vertex_count == 3
+    assert mesh.triangle_count == 1
+    assert mesh.materials[0].name == "Mat"
+    assert mesh.materials[0].texture_path == "丁.png"
+    assert mesh.materials[0].texture_name == "丁"
+
+
+def test_mtl_mixed_utf8_and_cp932_lines_decode_independently(tmp_path):
+    """One file can carry UTF-8 Japanese names and CP932 texture names."""
+    obj_path = tmp_path / "mixed.obj"
+    obj_path.write_text(
+        "mtllib mixed.mtl\n" + _OBJ_TRIANGLE + "usemtl マテリアル\nf 1/1 2/2 3/3\n",
+        encoding="utf-8",
+    )
+    raw_mtl = (
+        b"newmtl "
+        + "マテリアル".encode("utf-8")
+        + b"\nKd 0.50 0.25 0.10\nmap_Kd "
+        + "顔.png".encode("cp932")
+        + b"\n"
+    )
+    (tmp_path / "mixed.mtl").write_bytes(raw_mtl)
+
+    mesh = parse_obj_file(str(obj_path))
+    assert mesh.materials[0].name == "マテリアル"
+    assert mesh.materials[0].texture_path == "顔.png"
+    assert mesh.materials[0].texture_name == "顔"
+
+
+def test_inline_comments_survive_and_hash_in_filenames_is_preserved(tmp_path):
+    """A ``#`` opens a comment only at the head or after whitespace, never in a name."""
+    mtl_text = (
+        "newmtl MatA # trailing comment\n"
+        "Kd 0.50 0.50 0.50 # colour comment\n"
+        "map_Kd face#1.png # texture comment\n"
+        "newmtl MatB # trailing comment\n"
+        'map_Kd "face #1.png" # quoted name keeps its hash\n'
+    )
+    obj_text = (
+        "# leading comment\n"
+        "mtllib hash.mtl # library comment\n"
+        + _OBJ_TRIANGLE
+        + "usemtl MatA # material comment\n"
+        + "f 1/1 2/2 3/3 # face comment\n"
+        + "usemtl MatB # material comment\n"
+        + "f 1/1 2/2 3/3\n"
+    )
+    _write_text_file(str(tmp_path / "hash.mtl"), mtl_text)
+    obj_path = _write_text_file(str(tmp_path / "hash.obj"), obj_text)
+
+    mesh = parse_obj_file(obj_path)
+    assert [(m.name, m.texture_path) for m in mesh.materials] == [
+        ("MatA", "face#1.png"),
+        ("MatB", "face #1.png"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "map_line,expected",
+    [
+        ('map_Kd -o 0 0 0 "my face.png"', "my face.png"),
+        ("map_Kd -s 1 1 1 my face.png", "my face.png"),
+        ('map_Kd "my face.png"', "my face.png"),
+        ("map_Kd my face.png", "my face.png"),
+    ],
+    ids=["offset-option", "scale-option", "quoted", "bare-spaces"],
+)
+def test_map_kd_skips_wavefront_options_and_keeps_spaces(tmp_path, map_line, expected):
+    mtl_text = f"newmtl Mat\nKd 0.5 0.5 0.5\n{map_line}\n"
+    obj_path = _write_obj_with_mtl_lines(str(tmp_path), "opts", mtl_text)
+    mesh = parse_obj_file(obj_path)
+    assert mesh.materials[0].texture_path == expected
+    assert mesh.materials[0].texture_name == "my face"
+
+
+def test_option_only_map_kd_is_ignored_and_map_ka_stands_in(tmp_path):
+    mtl_text = (
+        "newmtl Mat\n"
+        "Kd 0.5 0.5 0.5\n"
+        "map_Kd -o 0 0 0 # no filename after the options\n"
+        "map_Ka ambient.png\n"
+    )
+    obj_path = _write_obj_with_mtl_lines(str(tmp_path), "opt_only", mtl_text)
+    mesh = parse_obj_file(obj_path)
+    assert mesh.materials[0].texture_path == "ambient.png"
+    assert mesh.materials[0].texture_name == "ambient"
+
+
+@pytest.mark.parametrize(
+    "map_line", ["map_Ka ambient.png", "map_d mask.png"], ids=["map_ka", "map_d"]
+)
+def test_ambient_and_opacity_maps_fall_back_when_map_kd_is_absent(tmp_path, map_line):
+    mtl_text = f"newmtl Mat\nKd 0.5 0.5 0.5\n{map_line}\n"
+    obj_path = _write_obj_with_mtl_lines(str(tmp_path), "fallback", mtl_text)
+    mesh = parse_obj_file(obj_path)
+    expected = map_line.split()[-1]
+    assert mesh.materials[0].texture_path == expected
+
+
+@pytest.mark.parametrize(
+    "opacity_line,expected_alpha",
+    [("d -halo 0.5", 128), ("d 0.4", 102), ("Tr 0.25", 191)],
+    ids=["d-halo", "d-plain", "tr"],
+)
+def test_opacity_from_d_halo_and_tr(tmp_path, opacity_line, expected_alpha):
+    mtl_text = f"newmtl Mat\nKd 0.5 0.5 0.5\n{opacity_line}\n"
+    obj_path = _write_obj_with_mtl_lines(str(tmp_path), "alpha", mtl_text)
+    mesh = parse_obj_file(obj_path)
+    assert mesh.materials[0].color[:3] == (128, 128, 128)
+    assert mesh.materials[0].color[3] == expected_alpha
+
+
+def test_mtllib_backslash_reference_and_mtl_relative_texture(tmp_path):
+    """``mtllib sub\\char.mtl`` resolves and its ``map_Kd sub/tex.png`` follows the MTL."""
+    model_dir = tmp_path / "model"
+    (model_dir / "sub").mkdir(parents=True)
+    _write_text_file(
+        str(model_dir / "sub" / "char.mtl"),
+        "newmtl Mat\nKd 0.5 0.5 0.5\nmap_Kd tex.png\n",
+    )
+    texture = _touch_file(str(model_dir / "sub" / "tex.png"))
+    obj_path = str(model_dir / "char.obj")
+    _write_text_file(
+        obj_path,
+        "mtllib sub\\char.mtl\n" + _OBJ_TRIANGLE + "usemtl Mat\nf 1/1 2/2 3/3\n",
+    )
+
+    mesh = parse_obj_file(obj_path)
+    assert mesh.materials[0].texture_path == os.path.abspath(texture)
+    assert mesh.materials[0].texture_name == "tex"
+
+
+def test_mtllib_letter_case_mismatch_resolves(tmp_path):
+    (tmp_path / "Materials").mkdir()
+    _write_text_file(
+        str(tmp_path / "Materials" / "Char.Mtl"),
+        "newmtl Mat\nKd 0.5 0.5 0.5\nmap_Kd tex_case.png\n",
+    )
+    texture = _touch_file(str(tmp_path / "Materials" / "tex_case.png"))
+    obj_path = str(tmp_path / "case.obj")
+    _write_text_file(
+        obj_path,
+        "mtllib materials/char.mtl\n" + _OBJ_TRIANGLE + "usemtl Mat\nf 1/1 2/2 3/3\n",
+    )
+
+    mesh = parse_obj_file(obj_path)
+    assert os.path.isfile(mesh.materials[0].texture_path)
+    assert os.path.normcase(mesh.materials[0].texture_path) == os.path.normcase(
+        os.path.abspath(texture)
+    )
+
+
+def test_obj_stem_mtl_is_the_fallback_when_mtllib_is_missing(tmp_path):
+    _write_text_file(
+        str(tmp_path / "stem.mtl"),
+        "newmtl Mat\nKd 0.5 0.5 0.5\nmap_Kd stem_tex.png\n",
+    )
+    obj_path = str(tmp_path / "stem.obj")
+    _write_text_file(
+        obj_path,
+        "mtllib missing_library.mtl\n" + _OBJ_TRIANGLE + "usemtl Mat\nf 1/1 2/2 3/3\n",
+    )
+
+    mesh = parse_obj_file(obj_path)
+    assert mesh.materials[0].texture_path == "stem_tex.png"
+    assert mesh.materials[0].texture_name == "stem_tex"
+
+
+# --- 13. PMX / PMD texture reference regressions --------------------------
+
+
+def _pmx_bytes(texture_raw: bytes, local_name: bytes, universal_name: bytes) -> bytes:
+    """Minimal PMX 2.0 with parameterised texture path and material names."""
+    out = bytearray()
+    out += b"PMX "
+    out += struct.pack("<f", 2.0)
+    out += struct.pack("<B", 8)
+    out += bytes((1, 0, 2, 1, 1, 1, 1, 1))
+    for text in ("pmx_probe", "pmx_probe", "comment", "comment"):
+        raw = text.encode("utf-8")
+        out += struct.pack("<i", len(raw)) + raw
+
+    positions = [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (1.0, 0.0, 1.0), (0.0, 0.0, 1.0)]
+    out += struct.pack("<i", len(positions))
+    for position in positions:
+        out += struct.pack("<3f", *position)
+        out += struct.pack("<3f", 0.0, 1.0, 0.0)
+        out += struct.pack("<2f", 0.0, 0.0)
+        out += struct.pack("<B", 0)  # BDEF1
+        out += struct.pack("<B", 0)  # bone index
+        out += struct.pack("<f", 1.0)  # edge scale
+
+    indices = [0, 1, 2, 0, 2, 3]
+    out += struct.pack("<i", len(indices))
+    out += struct.pack("<6H", *indices)
+
+    out += struct.pack("<i", 1)
+    out += struct.pack("<i", len(texture_raw)) + texture_raw
+
+    out += struct.pack("<i", 1)
+    for text in (local_name, universal_name):
+        out += struct.pack("<i", len(text)) + text
+    out += struct.pack("<4f", 0.9, 0.3, 0.1, 1.0)  # diffuse
+    out += struct.pack("<3f", 0.0, 0.0, 0.0)  # specular
+    out += struct.pack("<f", 5.0)  # specularity
+    out += struct.pack("<3f", 0.5, 0.5, 0.5)  # ambient
+    out += struct.pack("<B", 0)  # draw flags
+    out += struct.pack("<4f", 0.0, 0.0, 0.0, 1.0)  # edge colour
+    out += struct.pack("<f", 1.0)  # edge size
+    out += struct.pack("<b", 0)  # texture index
+    out += struct.pack("<b", -1)  # environment texture
+    out += struct.pack("<B", 0)  # environment blend mode
+    out += struct.pack("<B", 1) + struct.pack("<B", 0)  # shared toon slot
+    memo = b"memo"
+    out += struct.pack("<i", len(memo)) + memo
+    out += struct.pack("<i", len(indices))
+    return bytes(out)
+
+
+def _pmd_bytes(texture_field: bytes) -> bytes:
+    """Minimal PMD 1.0 whose 20 byte texture field is ``texture_field``."""
+    out = bytearray()
+    out += b"Pmd"
+    out += struct.pack("<f", 1.0)
+    out += b"pmd_probe".ljust(20, b"\x00")
+    out += b"comment".ljust(256, b"\x00")
+
+    positions = [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 0.0, 1.0)]
+    out += struct.pack("<I", len(positions))
+    for position in positions:
+        out += struct.pack("<3f", *position)
+        out += struct.pack("<3f", 0.0, 1.0, 0.0)
+        out += struct.pack("<2f", 0.0, 0.0)
+        out += b"\x00" * 6
+
+    out += struct.pack("<I", 3)
+    out += struct.pack("<3H", 0, 1, 2)
+
+    out += struct.pack("<I", 1)
+    out += struct.pack("<4f", 0.9, 0.3, 0.1, 1.0)  # diffuse
+    out += struct.pack("<3f", 0.0, 0.0, 0.0)  # specular
+    out += struct.pack("<f", 5.0)  # specularity
+    out += struct.pack("<3f", 0.5, 0.5, 0.5)  # ambient
+    out += b"\x00"  # toon index
+    out += b"\x00"  # edge flag
+    out += struct.pack("<I", 3)  # face count
+    out += texture_field.ljust(20, b"\x00")
+    return bytes(out)
+
+
+def test_pmx_nul_padded_texture_path_is_stripped():
+    mesh = parse_pmx_bytes(_pmx_bytes(b"face.png\x00\x00", b"local_mat", b"universal_mat"))
+    material = mesh.materials[0]
+    assert material.texture_path == "face.png"
+    assert material.texture_name == "face"
+    assert material.name == "local_mat"
+
+
+def test_pmx_empty_local_name_falls_back_to_universal_name():
+    mesh = parse_pmx_bytes(_pmx_bytes(b"face.png", b"", b"universal_mat"))
+    assert mesh.materials[0].name == "universal_mat"
+
+
+@pytest.mark.parametrize(
+    "texture_field,expected_path",
+    [
+        (b"face.bmp*toon.sph", "face.bmp"),
+        (b"toon.spa*face.bmp", "face.bmp"),
+        (b"*toon.sph", ""),
+    ],
+    ids=["diffuse-first", "sphere-first", "sphere-only"],
+)
+def test_pmd_texture_field_splits_diffuse_from_sphere_map(tmp_path, texture_field, expected_path):
+    pmd_path = str(tmp_path / "pmd_probe.pmd")
+    with open(pmd_path, "wb") as handle:
+        handle.write(_pmd_bytes(texture_field))
+
+    mesh = parse_pmd_file(pmd_path)
+    assert mesh.materials[0].texture_path == expected_path
+    expected_name = os.path.splitext(expected_path)[0] if expected_path else ""
+    assert mesh.materials[0].texture_name == expected_name
+
+
+# --- 14. texture resolution and decoding regressions ----------------------
+
+
+@pytest.mark.parametrize(
+    "reference",
+    [r"C:\Users\artist\model\Face.png", r"\\server\share\model\Face.png"],
+    ids=["windows-drive", "windows-unc"],
+)
+def test_foreign_absolute_texture_reference_falls_back_to_local_image(tmp_path, reference):
+    base = str(tmp_path / "model")
+    os.makedirs(base)
+    local = _touch_file(os.path.join(base, "Face.png"))
+
+    resolved = converter_module._resolve_source_path(reference, base)
+    assert resolved == os.path.abspath(local)
+
+
+def test_parent_sibling_and_nested_texture_directories_resolve(tmp_path):
+    model = str(tmp_path / "sib" / "model")
+    os.makedirs(model)
+    sibling = _touch_file(str(tmp_path / "sib" / "tex" / "Face.png"))
+    assert converter_module._resolve_source_path("../tex/Face.png", model) == os.path.abspath(
+        sibling
+    )
+
+    nested_model = str(tmp_path / "nested" / "model")
+    os.makedirs(nested_model)
+    nested = _touch_file(os.path.join(nested_model, "tex", "sub", "Face.png"))
+    assert converter_module._resolve_source_path(
+        "tex/sub/Face.png", nested_model
+    ) == os.path.abspath(nested)
+
+
+@pytest.mark.parametrize(
+    "on_disk", ["cp437", "cp932", "latin1"], ids=["cp437-name", "cp932-name", "latin1-name"]
+)
+def test_mojibake_texture_filename_resolves_in_both_directions(tmp_path, on_disk):
+    """A Japanese zip unzipped on Linux turns CP932 bytes into CP437/Latin-1 mojibake."""
+    japanese = "顔"
+    raw = japanese.encode("cp932")
+    spellings = {
+        "cp437": (raw.decode("cp437") + ".png", japanese + ".png"),
+        "latin1": (raw.decode("latin-1") + ".png", japanese + ".png"),
+        "cp932": (japanese + ".png", raw.decode("cp437") + ".png"),
+    }
+    on_disk_name, reference = spellings[on_disk]
+    base = str(tmp_path / on_disk)
+    os.makedirs(base)
+    path = _touch_file(os.path.join(base, on_disk_name))
+
+    assert converter_module._resolve_source_path(reference, base) == os.path.abspath(path)
+
+
+def test_mojibake_variants_cover_latin1_and_cp437_repairs():
+    raw = "顔.png".encode("cp932")
+    variants = converter_module._mojibake_variants("顔.png")
+    assert raw.decode("cp437") in variants
+    assert raw.decode("latin-1") in variants
+
+
+@pytest.mark.parametrize("on_disk", ["nfd", "nfc"], ids=["nfd-on-disk", "nfc-on-disk"])
+def test_unicode_normalisation_mismatch_resolves(tmp_path, on_disk):
+    import unicodedata
+
+    nfc = "é.png"
+    nfd = unicodedata.normalize("NFD", "é") + ".png"
+    base = str(tmp_path / on_disk)
+    os.makedirs(base)
+    on_disk_name, reference = (nfd, nfc) if on_disk == "nfd" else (nfc, nfd)
+    path = _touch_file(os.path.join(base, on_disk_name))
+
+    assert converter_module._resolve_source_path(reference, base) == os.path.abspath(path)
+
+
+def test_extension_fallback_resolves_images_but_never_sphere_or_text_files(tmp_path):
+    good = str(tmp_path / "good")
+    os.makedirs(good)
+    png = _touch_file(os.path.join(good, "Face.png"))
+    assert converter_module._resolve_source_path("Face.bmp", good) == os.path.abspath(png)
+
+    other = str(tmp_path / "sphere_only")
+    os.makedirs(other)
+    _touch_file(os.path.join(other, "Face.sph"))
+    _touch_file(os.path.join(other, "Face.txt"))
+    assert converter_module._resolve_source_path("Face.bmp", other) == ""
+
+
+def test_wide_16bit_png_scales_to_mid_grey(tmp_path):
+    path = str(tmp_path / "wide.png")
+    Image.new("I;16", (8, 8), 32768).save(path)
+
+    image = converter_module._load_texture_image(path)
+    assert image is not None
+    assert image.mode == "RGBA"
+    pixel = image.getpixel((0, 0))
+    assert 120 <= pixel[0] <= 136
+    assert pixel[:3] != (255, 255, 255)
+    assert pixel[3] == 255
+
+
+def _triangle_mesh(materials, used_slots=None):
+    slots = range(len(materials)) if used_slots is None else used_slots
+    return MeshData(
+        name="probe",
+        vertices=[(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)],
+        normals=[(0.0, 0.0, 1.0)] * 3,
+        uvs=[(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)],
+        faces=[(0, 1, 2, slot) for slot in slots],
+        materials=list(materials),
+    )
+
+
+def test_texture_decode_error_warning_differs_from_missing_file_warning(tmp_path):
+    base = str(tmp_path)
+    _touch_file(os.path.join(base, "broken.png"), b"definitely not a png" * 4)
+    mesh = _triangle_mesh(
+        [
+            MeshMaterial(name="broken", texture_path="broken.png", color=(200, 10, 10, 255)),
+            MeshMaterial(name="gone", texture_path="gone.png", color=(10, 200, 10, 255)),
+        ]
+    )
+
+    textures, warnings = converter_module._build_texture_set(mesh, base)
+    assert len(textures) == 2
+    decode_notes = [note for note in warnings if "could not be decoded" in note]
+    missing_notes = [note for note in warnings if "no texture image on disk for" in note]
+    assert len(decode_notes) == 1
+    assert len(missing_notes) == 1
+
+    resolved = os.path.abspath(os.path.join(base, "broken.png"))
+    assert repr(resolved) in decode_notes[0]
+    assert "'gone.png'" in missing_notes[0]
+    assert "no texture image on disk" not in decode_notes[0]
+    assert "could not be decoded" not in missing_notes[0]
+
+
+def test_unreferenced_material_slots_are_skipped_by_the_texture_set(tmp_path):
+    base = str(tmp_path)
+    live = write_png(os.path.join(base, "live.png"), 8, 8, (10, 120, 20), mode="RGB")
+    mesh = _triangle_mesh(
+        [
+            MeshMaterial(name="live", texture_name="live", texture_path=live),
+            MeshMaterial(name="dead", texture_name="dead", texture_path="dead.png"),
+        ],
+        used_slots=(0,),
+    )
+
+    textures, warnings = converter_module._build_texture_set(mesh, base)
+    assert [name for name, _image in textures] == ["live"]
+    # The dead slot still aliases a real dictionary entry, so the DFF cannot
+    # reference a texture the TXD does not hold.
+    assert mesh.materials[1].texture_name == "live"
+    assert not any("dead" in note for note in warnings)
+
+
+def test_sanitize_rw_name_keeps_numeric_suffixes_and_strips_image_extensions():
+    assert sanitize_rw_name("tex.001") == "tex.001"
+    assert sanitize_rw_name("tex.002") == "tex.002"
+    assert sanitize_rw_name("tex.0001") == "tex.0001"
+    assert sanitize_rw_name("material.001.png") == "material.001"
+    assert sanitize_rw_name("Face.PNG") == "Face"
+    assert sanitize_rw_name("face.sph") == "face"
+    assert sanitize_rw_name("face.spa") == "face"
+    assert sanitize_rw_name(r"C:\models\face#1.png") == "face_1"
+
+
+# --- 15. decimation and dynamic budget regressions ------------------------
+
+
+def _lofted_humanoid(rings=220, segments=100, height=1.0, radius_ratio=0.056):
+    """A tall lofted tube, the elongated surface class that used to undershoot."""
+    vertices: list[tuple[float, float, float]] = []
+    uvs: list[tuple[float, float]] = []
+    normals: list[tuple[float, float, float]] = []
+    faces: list[tuple[int, int, int, int]] = []
+    for ring in range(rings):
+        z = height * ring / (rings - 1)
+        radius = radius_ratio * height * (1.0 + 0.15 * math.sin(3.0 * z))
+        for segment in range(segments):
+            angle = 2.0 * math.pi * segment / segments
+            vertices.append((radius * math.cos(angle), radius * math.sin(angle), z))
+            uvs.append((segment / segments, ring / (rings - 1)))
+            normals.append((math.cos(angle), math.sin(angle), 0.0))
+    for ring in range(rings - 1):
+        for segment in range(segments):
+            a = ring * segments + segment
+            b = ring * segments + (segment + 1) % segments
+            c = a + segments
+            d = b + segments
+            faces.append((a, b, c, 0))
+            faces.append((b, d, c, 0))
+    return MeshData(
+        name="body",
+        vertices=vertices,
+        normals=normals,
+        uvs=uvs,
+        faces=faces,
+        materials=[MeshMaterial(name="skin", texture_name="skin")],
+    )
+
+
+def _mesh_surface_ratio(mesh: MeshData) -> float:
+    """Triangle area divided by the squared bounding-box extent."""
+    area = 0.0
+    for v0, v1, v2, *_rest in mesh.faces:
+        ax, ay, az = mesh.vertices[v0]
+        bx, by, bz = mesh.vertices[v1]
+        cx, cy, cz = mesh.vertices[v2]
+        ux, uy, uz = bx - ax, by - ay, bz - az
+        vx, vy, vz = cx - ax, cy - ay, cz - az
+        nx = uy * vz - uz * vy
+        ny = uz * vx - ux * vz
+        nz = ux * vy - uy * vx
+        area += 0.5 * math.sqrt(nx * nx + ny * ny + nz * nz)
+    xs = [vertex[0] for vertex in mesh.vertices]
+    ys = [vertex[1] for vertex in mesh.vertices]
+    zs = [vertex[2] for vertex in mesh.vertices]
+    extent = max(max(xs) - min(xs), max(ys) - min(ys), max(zs) - min(zs))
+    return area / (extent * extent)
+
+
+def test_tall_rigged_mesh_decimation_stays_near_the_byte_budget(tmp_path):
+    """A tall humanoid must not collapse to a fraction of the requested geometry."""
+    mesh = _lofted_humanoid()
+    assert mesh.vertex_count >= 20000
+    assert 0.30 <= _mesh_surface_ratio(mesh) <= 0.45
+
+    full_size = estimate_dff_size_bytes(mesh, rigged=True)
+    cap = int(full_size * 0.72)
+    dff_path = str(tmp_path / "tall.dff")
+    size, achieved_ratio, vertex_count, _triangles, warnings = write_dff_with_budget(
+        mesh, dff_path, cap, rigged=True
+    )
+
+    assert size == os.path.getsize(dff_path)
+    assert size <= cap
+    # The climb-back pass fills the budget instead of stopping at 25-35 percent.
+    assert size >= cap * 0.80
+    assert achieved_ratio >= 0.5
+    assert vertex_count >= int(mesh.vertex_count * 0.5)
+    assert warnings == []
+
+    info = inspect_rw_file(dff_path)
+    assert info.is_gtasa_compatible is True
+    assert info.errors == []
+    assert info.frame_count == 33
+
+
+@pytest.mark.usefixtures("no_blender")
+def test_convert_samp_skin_keeps_full_resolution_texture(tmp_path):
+    mesh = _lofted_humanoid(rings=160, segments=110, radius_ratio=0.20)
+    obj_path = str(tmp_path / "ped.obj")
+    with open(obj_path, "w", encoding="utf-8") as handle:
+        handle.write("mtllib ped.mtl\n")
+        for vertex in mesh.vertices:
+            handle.write(f"v {vertex[0]:.6f} {vertex[1]:.6f} {vertex[2]:.6f}\n")
+        for uv in mesh.uvs:
+            handle.write(f"vt {uv[0]:.6f} {uv[1]:.6f}\n")
+        for normal in mesh.normals:
+            handle.write(f"vn {normal[0]:.6f} {normal[1]:.6f} {normal[2]:.6f}\n")
+        handle.write("usemtl Mat\n")
+        for v0, v1, v2, _material in mesh.faces:
+            handle.write(
+                f"f {v0 + 1}/{v0 + 1}/{v0 + 1} {v1 + 1}/{v1 + 1}/{v1 + 1} "
+                f"{v2 + 1}/{v2 + 1}/{v2 + 1}\n"
+            )
+    with open(str(tmp_path / "ped.mtl"), "w", encoding="utf-8") as handle:
+        handle.write("newmtl Mat\nKd 0.80 0.40 0.30\nmap_Kd ped_skin.png\n")
+    write_png(str(tmp_path / "ped_skin.png"), 1024, 1024, (120, 90, 70), mode="RGB")
+
+    result = convert_3d_to_renderware(
+        obj_path, output_dir=str(tmp_path / "out"), preset="samp_skin", max_size_mb=8.0
+    )
+    assert result.success is True, result.error
+    assert result.verified is True
+    assert result.within_size_budget is True
+    assert result.max_size_bytes == int(8.0 * 1024 * 1024)
+    assert result.dff_size_bytes + result.txd_size_bytes > 1536 * 1024
+    assert result.decimation_ratio == pytest.approx(1.0)
+    assert not any("swatch" in note for note in result.warnings)
+    assert result.texture_max_dim == 1024
+
+    txd_info = inspect_rw_file(result.txd_path)
+    assert txd_info.errors == []
+    assert [(texture.width, texture.height, texture.d3d_format) for texture in txd_info.textures] == [
+        (1024, 1024, "DXT1")
+    ]
+    assert inspect_rw_file(result.dff_path).errors == []
+
+
+@pytest.mark.usefixtures("no_blender")
+def test_convert_gives_unused_txd_budget_to_a_dense_mesh(tmp_path):
+    """A small texture must not reserve the 45 percent a full texture set needs."""
+    texture = write_png(str(tmp_path / "tiny.png"), 8, 8, (10, 200, 30), mode="RGB")
+    obj_path = _write_grid_obj_with_mtl(str(tmp_path), "alloc", texture, size=56)
+
+    result = convert_3d_to_renderware(
+        obj_path, output_dir=str(tmp_path / "out"), max_size_mb=0.3125
+    )
+    _assert_conversion(result)
+    budget = result.max_size_bytes
+    assert budget == int(0.3125 * 1024 * 1024)
+    # A flat 45/55 split would cap the mesh near 55 percent and decimate it.
+    assert result.decimation_ratio == pytest.approx(1.0)
+    assert result.vertex_count == 56 * 56
+    assert result.dff_size_bytes >= budget * 0.65
+    assert result.txd_size_bytes < budget * 0.01
+
+
+# --- 16. Blender extractor helper regressions -----------------------------
+
+
+class _FakeLink:
+    def __init__(self, from_node, to_socket, to_node):
+        self.from_node = from_node
+        self.to_socket = to_socket
+        self.to_node = to_node
+
+
+class _FakeSocket:
+    def __init__(self, name):
+        self.name = name
+        self.links = []
+        self.default_value = (0.5, 0.5, 0.5, 1.0)
+
+
+class _FakeNode:
+    def __init__(self, bl_idname, name="", type_name="", inputs=None, image=None, node_tree=None):
+        self.bl_idname = bl_idname
+        self.type = type_name
+        self.name = name
+        self.inputs = list(inputs or [])
+        self.outputs = []
+        self.image = image
+        self.node_tree = node_tree
+
+    def as_pointer(self):
+        return id(self)
+
+
+class _FakeTree:
+    def __init__(self, nodes):
+        self.nodes = list(nodes)
+
+    def as_pointer(self):
+        return id(self)
+
+
+class _FakeMaterial:
+    def __init__(self, tree):
+        self.node_tree = tree
+
+
+def _fake_image_node(name):
+    return _FakeNode("ShaderNodeTexImage", name=name, image=object())
+
+
+def _fake_link(source, target_socket, target_node):
+    """Wire ``source`` into ``target_socket`` and register the output link."""
+    output = _FakeSocket("Color")
+    source.outputs.append(output)
+    link = _FakeLink(source, target_socket, target_node)
+    output.links.append(link)
+    target_socket.links.append(link)
+
+
+def test_is_principled_matches_bl_idname_and_type():
+    from types import SimpleNamespace
+
+    from janeconverter.renderware import blender_script
+
+    def node(bl_idname, type_name):
+        return SimpleNamespace(bl_idname=bl_idname, type=type_name)
+
+    assert blender_script._is_principled(node("ShaderNodeBsdfPrincipled", "BSDF_PRINCIPLED"))
+    assert blender_script._is_principled(node("ShaderNodeBsdfPrincipled", "SOMETHING_ELSE"))
+    assert blender_script._is_principled(node("ShaderNodeBsdfDiffuse", "BSDF_PRINCIPLED"))
+    assert not blender_script._is_principled(node("ShaderNodeBsdfDiffuse", "BSDF_DIFFUSE"))
+
+
+def test_find_texture_node_walks_through_mix_and_skips_the_normal_map():
+    from janeconverter.renderware import blender_script
+
+    diffuse = _fake_image_node("diffuse")
+    normal_image = _fake_image_node("normal")
+    mix = _FakeNode(
+        "ShaderNodeMixRGB",
+        inputs=[_FakeSocket("Color1"), _FakeSocket("Color2"), _FakeSocket("Fac")],
+    )
+    _fake_link(diffuse, mix.inputs[0], mix)
+    normal_map = _FakeNode("ShaderNodeNormalMap", inputs=[_FakeSocket("Color")])
+    _fake_link(normal_image, normal_map.inputs[0], normal_map)
+
+    base_color = _FakeSocket("Base Color")
+    normal_socket = _FakeSocket("Normal")
+    _fake_link(mix, base_color, None)
+    normal_socket.links.append(_FakeLink(normal_map, normal_socket, None))
+    principled = _FakeNode(
+        "ShaderNodeBsdfPrincipled",
+        type_name="BSDF_PRINCIPLED",
+        inputs=[base_color, normal_socket],
+    )
+    material = _FakeMaterial(_FakeTree([principled, mix, diffuse, normal_map, normal_image]))
+
+    assert blender_script._find_texture_node(material) is diffuse
+
+
+def test_find_texture_node_descends_into_a_shader_group():
+    from janeconverter.renderware import blender_script
+
+    group_image = _fake_image_node("group_diffuse")
+    group_base = _FakeSocket("Base Color")
+    _fake_link(group_image, group_base, None)
+    group_principled = _FakeNode(
+        "ShaderNodeBsdfPrincipled", type_name="BSDF_PRINCIPLED", inputs=[group_base]
+    )
+    group = _FakeNode(
+        "ShaderNodeGroup", name="mmd_group", node_tree=_FakeTree([group_principled, group_image])
+    )
+    outer_principled = _FakeNode(
+        "ShaderNodeBsdfPrincipled",
+        type_name="BSDF_PRINCIPLED",
+        inputs=[_FakeSocket("Base Color")],
+    )
+    material = _FakeMaterial(_FakeTree([outer_principled, group]))
+
+    assert blender_script._find_texture_node(material) is group_image
+
+
+def test_find_texture_node_falls_back_past_a_toon_map():
+    from janeconverter.renderware import blender_script
+
+    toon_image = _fake_image_node("toon")
+    toon_socket = _FakeSocket("Toon")
+    toon_link = _FakeLink(toon_image, toon_socket, None)
+    toon_socket.links.append(toon_link)
+    toon_output = _FakeSocket("Color")
+    toon_image.outputs.append(toon_output)
+    toon_output.links.append(toon_link)
+
+    loose_diffuse = _fake_image_node("loose_diffuse")
+    principled = _FakeNode(
+        "ShaderNodeBsdfPrincipled",
+        type_name="BSDF_PRINCIPLED",
+        inputs=[_FakeSocket("Base Color"), toon_socket],
+    )
+    material = _FakeMaterial(_FakeTree([loose_diffuse, principled]))
+
+    assert blender_script._find_texture_node(material) is loose_diffuse
+
+
+class _FakeSaveImage:
+    def __init__(self, name, filepath="", fail=False):
+        self.name = name
+        self.filepath = filepath
+        self.filepath_raw = ""
+        self.file_format = ""
+        self.fail = fail
+
+    def as_pointer(self):
+        return id(self)
+
+    def save(self):
+        if self.fail:
+            raise RuntimeError("cannot write the texture")
+        with open(self.filepath_raw, "wb") as handle:
+            handle.write(b"png-bytes")
+
+
+def _fake_bpy():
+    from types import SimpleNamespace
+
+    return SimpleNamespace(path=SimpleNamespace(abspath=lambda path: path))
+
+
+def test_save_texture_disambiguates_colliding_stems(tmp_path):
+    from janeconverter.renderware import blender_script
+
+    tex_dir = str(tmp_path / "textures")
+    used: dict = {}
+    first = _FakeSaveImage("Skin.png")
+    second = _FakeSaveImage("Skin.png")
+
+    first_path = blender_script._save_texture(_fake_bpy(), first, tex_dir, used)
+    second_path = blender_script._save_texture(_fake_bpy(), second, tex_dir, used)
+
+    assert os.path.basename(first_path) == "Skin.png"
+    assert os.path.basename(second_path) == "Skin_1.png"
+    assert first_path != second_path
+    assert os.path.isfile(first_path)
+    assert os.path.isfile(second_path)
+
+
+def test_save_texture_falls_back_to_the_source_path_when_saving_fails(tmp_path):
+    from janeconverter.renderware import blender_script
+
+    source = _touch_file(str(tmp_path / "source" / "original.tga"), b"tga-bytes")
+    image = _FakeSaveImage("Broken.png", filepath=source, fail=True)
+
+    written = blender_script._save_texture(_fake_bpy(), image, str(tmp_path / "textures"), {})
+    assert written == os.path.abspath(source)
+    assert os.path.isfile(written)

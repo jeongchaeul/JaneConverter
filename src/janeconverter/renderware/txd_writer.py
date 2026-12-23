@@ -54,6 +54,7 @@ _D3D8_DXT_TYPE_DXT5 = 5
 _STRIPPABLE_EXTENSIONS = {
     ".png", ".jpg", ".jpeg", ".bmp", ".tga", ".tif", ".tiff", ".gif",
     ".dds", ".webp", ".pcx", ".ppm", ".argb", ".rgba",
+    ".sph", ".spa", ".psd", ".exr", ".hdr",
 }
 _SAFE_NAME_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-")
 
@@ -70,7 +71,9 @@ def sanitize_rw_name(name: str) -> str:
         text = text.rsplit("/", 1)[-1]
 
     stem, ext = os.path.splitext(text)
-    if stem and (ext.lower() in _STRIPPABLE_EXTENSIONS or 2 <= len(ext) - 1 <= 4):
+    # Only a real extension is dropped: Blender's numeric duplicates
+    # ("tex.001", "tex.0001") are part of the name, not a file suffix.
+    if stem and (ext.lower() in _STRIPPABLE_EXTENSIONS or (2 <= len(ext) - 1 <= 4 and ext[1:].isalpha())):
         text = stem
 
     cleaned = "".join(ch if ch in _SAFE_NAME_CHARS else "_" for ch in text if ch.isascii())
@@ -211,14 +214,15 @@ def build_txd_bytes(
         if image is None:
             raise ValueError(f"texture {raw_name!r} has no image data")
         base = sanitize_rw_name(raw_name)
+        # Identical truncation and dedup semantics to the converter's
+        # _alloc_texture_name, so the .dff and .txd names can never diverge.
         candidate = base
         counter = 1
         while candidate.lower() in used_names:
             suffix = f"_{counter}"
             candidate = base[: max(1, MAX_TEX_NAME_LEN - 1 - len(suffix))] + suffix
             counter += 1
-        if counter > 1:
-            candidate = candidate[: MAX_TEX_NAME_LEN - 1]
+        candidate = candidate[: MAX_TEX_NAME_LEN - 1]
         used_names.add(candidate.lower())
         native_chunks.append(
             _build_texture_native(

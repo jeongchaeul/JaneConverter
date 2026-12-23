@@ -25,13 +25,18 @@ renders untextured white in game.
 
 from __future__ import annotations
 
+import array
 import json
 import os
+import re
 import shutil
+import sys
 import tempfile
+import unicodedata
+from functools import lru_cache
 from typing import Optional
 
-from PIL import Image
+from PIL import Image, ImageFile
 
 from ..binaries import detect_blender_info, get_blender_binary, run_subprocess_binary
 from ..paths import DEFAULT_CONVERTED_DIR
@@ -45,7 +50,7 @@ from .constants import (
 from .dff_writer import write_dff_with_budget
 from .mesh_parsers import MeshParseError, parse_3d_file_native
 from .models import MeshData, MeshMaterial, RwConvertResult
-from .txd_writer import sanitize_rw_name, write_txd_with_budget
+from .txd_writer import estimate_txd_size_bytes, sanitize_rw_name, write_txd_with_budget
 from .verifier import verify_rw_pair
 
 # Hard floor for a budget so a tiny max_size_mb still emits a writable pair.
@@ -58,7 +63,10 @@ BLENDER_EXTRACT_TIMEOUT = 900.0
 MMD_EXTENSIONS = (".pmx", ".pmd")
 BLENDER_REQUIRED_EXTENSIONS = (".fbx", ".glb", ".gltf", ".dae", ".ply", ".blend", ".x3d")
 
-_IMAGE_OPEN_ERRORS = (OSError, ValueError, getattr(Image, "DecompressionBombError", OSError))
+# A damaged image can make any Pillow plugin raise anything from OSError to
+# struct.error or a zlib error, so every Exception is treated as a decode
+# failure and falls back to a colour swatch instead of aborting the convert.
+_TEXTURE_DECODE_ERRORS = (Exception,)
 
 
 class RwConvertError(RuntimeError):
@@ -192,54 +200,466 @@ def _case_insensitive_file(directory: str, basename: str) -> str:
     return ""
 
 
-# Texture folders converted models commonly keep their images in.
-_TEXTURE_SUBDIRECTORIES = ("tex", "textures", "texture", "images", "img", "Textures")
+# Texture folders converted models commonly keep their images in, matched
+# case insensitively against the model directory and its parent.
+_TEXTURE_SUBDIRECTORIES = (
+    "tex",
+    "textures",
+    "texture",
+    "images",
+    "img",
+    "maps",
+    "materials",
+    "mat",
+    "テクスチャ",
+)
+_TEXTURE_SUBDIRECTORY_FOLDS = frozenset(name.casefold() for name in _TEXTURE_SUBDIRECTORIES)
+
+# Image extensions a texture stem may be stored under, in preference order.
+_TEXTURE_EXTENSION_PREFERENCE = (
+    ".png",
+    ".tga",
+    ".bmp",
+    ".jpg",
+    ".jpeg",
+    ".webp",
+    ".dds",
+    ".tif",
+    ".tiff",
+    ".psd",
+    ".gif",
+    ".spa",
+    ".sph",
+)
+# Sphere maps share the extension list but never stand in for a diffuse map.
+_BASE_IMAGE_EXTENSIONS = frozenset(_TEXTURE_EXTENSION_PREFERENCE) - {".spa", ".sph"}
+_BASE_IMAGE_PREFERENCE = tuple(
+    extension
+    for extension in _TEXTURE_EXTENSION_PREFERENCE
+    if extension in _BASE_IMAGE_EXTENSIONS
+)
+
+# Depth the recursive index walks below each search root. MMD archives nest
+# tex/face/Face.png, which is depth 2, so four levels cover every layout seen.
+_TEXTURE_INDEX_DEPTH = 4
+_TEXTURE_INDEX_CACHE_LIMIT = 16
+
+# A drive letter or a UNC root, which POSIX does not consider absolute.
+_WINDOWS_ABSOLUTE_RE = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\|//)")
+_QUOTE_CHARS = "\"'"
+# $VAR, ${VAR} and %VAR% spellings, so a reference written on either platform
+# expands even when the host's os.path.expandvars only knows one form.
+_ENV_VAR_RE = re.compile(
+    r"\$(?:\{(?P<braced>[^}]+)\}|(?P<plain>[A-Za-z_][A-Za-z0-9_]*))"
+    r"|%(?P<percent>[A-Za-z_][A-Za-z0-9_]*)%"
+)
+# Zips of Japanese models unzipped on Linux without "-O cp932" turn CP932 bytes
+# into CP437/Latin-1/CP1252 mojibake, so both directions have to be tried.
+_MOJIBAKE_WRONG_ENCODINGS = ("cp437", "latin-1", "cp1252")
+_MOJIBAKE_RIGHT_ENCODINGS = ("cp932", "utf-8")
 
 
-def _resolve_source_path(raw: str, base_dir: str) -> str:
-    """Resolve a texture reference as written by a .mtl, .pmx or Blender."""
-    text = str(raw or "").strip().strip('"')
+@lru_cache(maxsize=8192)
+def _fold_name(text: str) -> str:
+    """Case and Unicode-normalisation insensitive key for a file name."""
+    return unicodedata.normalize("NFC", text).casefold()
+
+
+@lru_cache(maxsize=8192)
+def _mojibake_variants(text: str) -> tuple[str, ...]:
+    """Every spelling of ``text`` a mis-decoded archive could have produced."""
+    variants: set[str] = {text}
+    for target in _MOJIBAKE_RIGHT_ENCODINGS:
+        try:
+            raw = text.encode(target)
+        except (UnicodeEncodeError, LookupError):
+            continue
+        for source in _MOJIBAKE_WRONG_ENCODINGS:
+            try:
+                variants.add(raw.decode(source))
+            except (UnicodeDecodeError, LookupError):
+                continue
+    for source in _MOJIBAKE_WRONG_ENCODINGS:
+        try:
+            raw = text.encode(source)
+        except (UnicodeEncodeError, LookupError):
+            continue
+        for target in _MOJIBAKE_RIGHT_ENCODINGS:
+            try:
+                variants.add(raw.decode(target))
+            except (UnicodeDecodeError, LookupError):
+                continue
+    variants.discard("")
+    return tuple(sorted(variants, key=lambda value: (_fold_name(value), value)))
+
+
+def _suffix_keys(text: str) -> tuple[str, ...]:
+    """Folded spelling keys for ``text``: itself first, then mojibake repairs."""
+    keys: list[str] = []
+    first = _fold_name(text) if text else ""
+    if first:
+        keys.append(first)
+    for variant in _mojibake_variants(text):
+        key = _fold_name(variant)
+        if key and key not in keys:
+            keys.append(key)
+    return tuple(keys)
+
+
+def _preferred_base_texture(parts: list[str]) -> str:
+    """Pick the diffuse image out of PMD's ``face.bmp*toon.sph`` pairs."""
+    for part in parts:
+        if os.path.splitext(part)[1].casefold() in _BASE_IMAGE_EXTENSIONS:
+            return part
+    return parts[0]
+
+
+def _clean_texture_reference(raw) -> str:
+    """Strip quoting, NUL padding and PMD sphere syntax from a reference."""
+    text = str(raw or "")
     if not text:
         return ""
-    text = text.replace("\\", os.sep).replace("/", os.sep)
-    if os.path.isabs(text):
-        return text if os.path.isfile(text) else ""
-    candidate = os.path.join(base_dir, text)
-    if os.path.isfile(candidate):
-        return candidate
-    # PMX archives commonly keep textures in a sibling "tex" folder.
-    for parent in (base_dir, os.path.dirname(os.path.dirname(base_dir))):
-        candidate = os.path.join(parent, text)
-        if os.path.isfile(candidate):
-            return candidate
-
-    # Converted models keep their images in tex/, textures/, images/ and friends.
-    for subdirectory in _TEXTURE_SUBDIRECTORIES:
-        folder = os.path.join(base_dir, subdirectory)
-        if not os.path.isdir(folder):
+    text = text.replace("\x00", "").strip()
+    for _ in range(4):
+        if len(text) >= 2 and text[0] == text[-1] and text[0] in _QUOTE_CHARS:
+            text = text[1:-1].strip()
             continue
-        candidate = os.path.join(folder, text)
-        if os.path.isfile(candidate):
-            return candidate
+        break
+    if not text:
+        return ""
+    if "*" in text:
+        parts = [part.strip().strip(_QUOTE_CHARS) for part in text.split("*")]
+        parts = [part for part in parts if part]
+        if parts:
+            text = _preferred_base_texture(parts)
+    try:
+        if "~" in text:
+            text = os.path.expanduser(text)
+        if "$" in text or "%" in text:
+            text = _ENV_VAR_RE.sub(
+                lambda match: os.environ.get(
+                    match.group("braced")
+                    or match.group("plain")
+                    or match.group("percent")
+                    or "",
+                    match.group(0),
+                ),
+                text,
+            )
+    except (OSError, ValueError):
+        pass
+    return text.replace("\x00", "").strip()
 
-    # Filename case differs from what the source declared (common on Windows
-    # authored assets moved from case-sensitive systems): match the basename.
-    basename = os.path.basename(text)
-    if basename:
-        match = _case_insensitive_file(base_dir, basename)
-        if match:
-            return match
+
+def _relative_tail(text: str) -> str:
+    """Reduce any absolute spelling to the part below its drive or root."""
+    candidate = text.replace("\\", "/")
+    candidate = re.sub(r"^[A-Za-z]:", "", candidate)
+    return candidate.lstrip("/").replace("/", os.sep)
+
+
+def _split_reference(text: str) -> tuple[str, str, str]:
+    """Return ``(tail, basename, stem)`` for a cleaned texture reference."""
+    native = text.replace("\\", os.sep).replace("/", os.sep)
+    absolute = os.path.isabs(native) or bool(_WINDOWS_ABSOLUTE_RE.match(text))
+    tail = _relative_tail(native) if absolute else native
+    prefix = os.curdir + os.sep
+    while tail.startswith(prefix):
+        tail = tail[len(prefix) :]
+    basename = os.path.basename(tail)
+    stem = os.path.splitext(basename)[0]
+    return tail, basename, stem
+
+
+def _texture_subdirectories(directory: str) -> list[str]:
+    """Immediate texture folders of ``directory``, name ordered."""
+    found: list[str] = []
+    try:
+        with os.scandir(directory) as entries:
+            ordered = sorted(entries, key=lambda entry: (entry.name.casefold(), entry.name))
+    except OSError:
+        return found
+    for entry in ordered:
+        if entry.name.casefold() not in _TEXTURE_SUBDIRECTORY_FOLDS:
+            continue
         try:
-            with os.scandir(base_dir) as entries:
-                for entry in entries:
-                    if not entry.is_dir():
-                        continue
-                    match = _case_insensitive_file(entry.path, basename)
-                    if match:
-                        return match
+            if entry.is_dir():
+                found.append(entry.path)
         except OSError:
-            return ""
+            continue
+    return found
+
+
+def _iter_files_breadth_first(root: str, max_depth: int) -> list[str]:
+    """Files under ``root``, shallow level first, each level name sorted."""
+    found: list[str] = []
+    visited: set[str] = set()
+    level: list[tuple[str, int]] = [(os.path.abspath(root), 0)]
+    while level:
+        next_level: list[tuple[str, int]] = []
+        for directory, depth in level:
+            try:
+                real = os.path.realpath(directory)
+            except OSError:
+                real = directory
+            if real in visited:
+                continue
+            visited.add(real)
+            try:
+                with os.scandir(directory) as entries:
+                    ordered = sorted(
+                        entries, key=lambda entry: (entry.name.casefold(), entry.name)
+                    )
+            except OSError:
+                continue
+            for entry in ordered:
+                try:
+                    if entry.is_dir():
+                        if depth < max_depth:
+                            next_level.append((entry.path, depth + 1))
+                        continue
+                    if entry.is_file():
+                        found.append(entry.path)
+                except OSError:
+                    continue
+        level = next_level
+    return found
+
+
+class _TextureDirIndex:
+    """Deterministic, shallow-first index of the images shipped with a model."""
+
+    __slots__ = ("roots", "per_root", "by_name", "by_stem", "files", "resolved")
+
+    def __init__(self) -> None:
+        self.roots: list[str] = []
+        self.per_root: dict[str, dict[str, str]] = {}
+        self.by_name: dict[str, list[str]] = {}
+        self.by_stem: dict[str, list[str]] = {}
+        self.files: list[tuple[str, str, str, str]] = []
+        self.resolved: dict[str, str] = {}
+
+    def add_root(self, root: str, depth: int = _TEXTURE_INDEX_DEPTH) -> None:
+        try:
+            root = os.path.abspath(root)
+        except (OSError, ValueError):
+            return
+        if not root or root in self.per_root:
+            return
+        self.roots.append(root)
+        rel_map: dict[str, str] = {}
+        self.per_root[root] = rel_map
+        for path in _iter_files_breadth_first(root, depth):
+            try:
+                relative = os.path.relpath(path, root)
+            except (OSError, ValueError):
+                continue
+            name = os.path.basename(path)
+            rel_key = _fold_name(relative.replace(os.sep, "/"))
+            name_key = _fold_name(name)
+            stem_key = _fold_name(os.path.splitext(name)[0])
+            rel_map.setdefault(rel_key, path)
+            bucket = self.by_name.setdefault(name_key, [])
+            if path not in bucket:
+                bucket.append(path)
+            stem_bucket = self.by_stem.setdefault(stem_key, [])
+            if path not in stem_bucket:
+                stem_bucket.append(path)
+            self.files.append((rel_key, name_key, stem_key, path))
+
+
+_DIR_INDEX_CACHE: dict[tuple, _TextureDirIndex] = {}
+
+
+def _dir_stamp(directory: str) -> tuple[int, int]:
+    """``(entry count, newest mtime ns)`` so a cached index can be invalidated."""
+    try:
+        with os.scandir(directory) as entries:
+            count = 0
+            newest = 0
+            for entry in entries:
+                count += 1
+                try:
+                    newest = max(newest, entry.stat(follow_symlinks=False).st_mtime_ns)
+                except OSError:
+                    continue
+        return count, newest
+    except OSError:
+        return 0, 0
+
+
+def _texture_index_roots(base_abs: str) -> tuple[tuple[str, int], ...]:
+    """``(root, depth)`` pairs the resolver searches, in priority order."""
+    planned: list[tuple[str, int]] = []
+
+    def plan(root: str, depth: int) -> None:
+        if not root:
+            return
+        try:
+            root = os.path.abspath(root)
+        except (OSError, ValueError):
+            return
+        if not root or any(existing == root for existing, _depth in planned):
+            return
+        if not os.path.isdir(root):
+            return
+        planned.append((root, depth))
+
+    plan(base_abs, _TEXTURE_INDEX_DEPTH)
+    parent = os.path.dirname(base_abs) if base_abs else ""
+    if parent:
+        plan(parent, 0)
+        for subdirectory in _texture_subdirectories(parent):
+            plan(subdirectory, _TEXTURE_INDEX_DEPTH)
+    grandparent = os.path.dirname(parent) if parent else ""
+    if grandparent:
+        plan(grandparent, 0)
+    return tuple(planned)
+
+
+def _get_texture_dir_index(base_abs: str) -> _TextureDirIndex:
+    """Cached index of ``base_abs`` plus the texture folders around it."""
+    roots = _texture_index_roots(base_abs)
+    signature = (roots, tuple((root,) + _dir_stamp(root) for root, _depth in roots))
+    cached = _DIR_INDEX_CACHE.get(signature)
+    if cached is not None:
+        return cached
+    index = _TextureDirIndex()
+    for root, depth in roots:
+        index.add_root(root, depth)
+    if len(_DIR_INDEX_CACHE) >= _TEXTURE_INDEX_CACHE_LIMIT:
+        _DIR_INDEX_CACHE.pop(next(iter(_DIR_INDEX_CACHE)))
+    _DIR_INDEX_CACHE[signature] = index
+    return index
+
+
+def _exact_lookup_directories(base_abs: str) -> tuple[str, ...]:
+    """Directories an exact relative reference may be joined against."""
+    directories: list[str] = []
+    for root in (base_abs, os.path.dirname(base_abs), os.path.dirname(os.path.dirname(base_abs))):
+        if not root:
+            continue
+        try:
+            root = os.path.abspath(root)
+        except (OSError, ValueError):
+            continue
+        if root in directories or not os.path.isdir(root):
+            continue
+        directories.append(root)
+        for subdirectory in _texture_subdirectories(root):
+            if subdirectory not in directories:
+                directories.append(subdirectory)
+    return tuple(directories)
+
+
+def _lookup_relative(index: _TextureDirIndex, tail: str) -> str:
+    """Case/Unicode/mojibake insensitive relative path suffix match."""
+    normalized = tail.replace("\\", "/").replace(os.sep, "/")
+    keys = _suffix_keys(normalized)
+    if not keys:
+        return ""
+    # Spellings are ranked before files: an exact reference always wins over
+    # an unrelated file that happens to match a mojibake repair.
+    for key in keys:
+        for rel_key, _name_key, _stem_key, path in index.files:
+            if rel_key == key or rel_key.endswith("/" + key):
+                return path
     return ""
+
+
+def _lookup_basename(index: _TextureDirIndex, basename: str) -> str:
+    """Case/Unicode/mojibake insensitive file name match."""
+    for key in _suffix_keys(basename):
+        bucket = index.by_name.get(key)
+        if bucket:
+            return bucket[0]
+    return ""
+
+
+def _lookup_stem(index: _TextureDirIndex, stem: str) -> str:
+    """Same stem under another image extension, preferred extension first."""
+    if not stem:
+        return ""
+    for key in _suffix_keys(stem):
+        bucket = index.by_stem.get(key)
+        if not bucket:
+            continue
+        for extension in _BASE_IMAGE_PREFERENCE:
+            for path in bucket:
+                if os.path.splitext(path)[1].casefold() == extension:
+                    return path
+    return ""
+
+
+def _resolve_source_path(
+    raw: str, base_dir: str, *, _dir_index: Optional[_TextureDirIndex] = None
+) -> str:
+    """Resolve a texture reference as written by a .mtl, .pmx, .pmd or Blender.
+
+    ``raw`` is cleaned first (quotes, NUL padding, ``~`` and environment vars,
+    PMD's ``face.bmp*toon.sph`` sphere syntax) and an absolute spelling that
+    does not exist is reduced to its relative tail, so a ``C:\\Users\\...``
+    reference still lands on the ``face.png`` shipped next to the model.
+    Lookups run shallow first: exact relative path, case/Unicode-insensitive
+    suffix, basename, CP932 mojibake repair for Japanese zips unzipped without
+    ``-O cp932``, and finally the same stem under another image extension.
+    """
+    text = _clean_texture_reference(raw)
+    if not text:
+        return ""
+    try:
+        # An empty base directory must never turn into the process CWD: a
+        # stray image in the working directory is not part of the model.
+        base_abs = os.path.abspath(base_dir) if base_dir else ""
+    except (OSError, ValueError):
+        base_abs = ""
+
+    index = _dir_index if _dir_index is not None else _get_texture_dir_index(base_abs)
+    cached = index.resolved.get(text)
+    if cached is not None:
+        return cached
+
+    # An absolute path that really exists (Blender exports and hand written
+    # .mtl files carry them) is used as written. When it does not exist, the
+    # path is reduced to its relative tail below instead of giving up: a
+    # Windows drive or UNC reference authored on another machine still lands
+    # on the image shipped beside the model.
+    native = text.replace("\\", os.sep).replace("/", os.sep)
+    if os.path.isabs(native) or _WINDOWS_ABSOLUTE_RE.match(text):
+        try:
+            if os.path.isfile(native):
+                hit = os.path.abspath(native)
+                index.resolved[text] = hit
+                return hit
+        except (OSError, ValueError):
+            pass
+
+    tail, basename, stem = _split_reference(text)
+
+    hit = ""
+    for directory in _exact_lookup_directories(base_abs):
+        for relative in (tail, basename):
+            if not relative:
+                continue
+            candidate = os.path.join(directory, relative)
+            try:
+                if os.path.isfile(candidate):
+                    hit = os.path.abspath(candidate)
+                    break
+            except (OSError, ValueError):
+                continue
+        if hit:
+            break
+
+    if not hit:
+        hit = _lookup_relative(index, tail)
+    if not hit:
+        hit = _lookup_basename(index, basename)
+    if not hit:
+        hit = _lookup_stem(index, stem)
+
+    index.resolved[text] = hit
+    return hit
 
 
 def _run_blender_extraction(blender_path: str, input_path: str, work_dir: str) -> dict:
@@ -301,14 +721,117 @@ def _alloc_texture_name(source: str, used: set[str]) -> str:
     return candidate
 
 
-def _load_texture_image(path: str) -> Optional[Image.Image]:
+_WIDE_MODES = frozenset({"I;16", "I;16L", "I;16B", "I;16N", "I", "F"})
+
+
+def _samples_to_grey(size: tuple[int, int], values, scale: float) -> Image.Image:
+    """Scale integer or float samples into an 8 bit grey image, clipped."""
+    scaled = bytearray()
+    for value in values:
+        sample = value * scale
+        if sample != sample or sample <= 0.0:
+            scaled.append(0)
+        elif sample >= 255.0:
+            scaled.append(255)
+        else:
+            scaled.append(int(sample + 0.5))
+    return Image.frombytes("L", size, bytes(scaled))
+
+
+def _float_image_to_grey(handle: Image.Image, scale: float) -> Image.Image:
+    """Scale a 32 bit float image to 8 bit grey, clipping at the ends."""
+    values = array.array("f")
+    values.frombytes(handle.tobytes())
+    if sys.byteorder == "big":
+        values.byteswap()
+    return _samples_to_grey(handle.size, values, scale)
+
+
+def _integer_image_to_grey(handle: Image.Image, scale: float) -> Image.Image:
+    """Scale an integer image whose samples overflow the 16 bit point table."""
+    values = array.array("i")
+    values.frombytes(handle.tobytes())
+    if sys.byteorder == "big":
+        values.byteswap()
+    return _samples_to_grey(handle.size, values, scale)
+
+
+def _wide_to_rgba(handle: Image.Image) -> Image.Image:
+    """Scale 16 bit or float grey samples to 8 bit instead of clipping white."""
+    source_mode = handle.mode
+    wide = handle
+    if source_mode != "F":
+        try:
+            wide = handle.convert("I")
+        except (OSError, ValueError):
+            wide = handle
+    low = 0.0
+    high = 0.0
+    try:
+        extrema = wide.getextrema()
+        low = float(extrema[0])
+        high = float(extrema[1])
+    except (AttributeError, TypeError, ValueError, IndexError):
+        low = 0.0
+        high = 0.0
+    if not high or high != high:
+        scale = 1.0
+    elif source_mode == "F":
+        scale = 255.0 if high <= 1.0 else (1.0 if high <= 255.0 else 255.0 / high)
+    elif high <= 255.0:
+        scale = 1.0
+    else:
+        # A 16 bit sample range maps onto the full 8 bit range; only a value
+        # beyond 65535 proves a wider integer container and needs normalising
+        # against its own maximum instead.
+        denominator = 65535.0 if high <= 65535.0 else high
+        scale = 255.0 / denominator
+    if source_mode == "F":
+        return _float_image_to_grey(wide, scale).convert("RGBA")
+    if scale != 1.0:
+        if low >= 0.0 and high <= 65535.0:
+            table = [min(255, max(0, int(round(index * scale)))) for index in range(65536)]
+            return wide.point(table, "L").convert("RGBA")
+        return _integer_image_to_grey(wide, scale).convert("RGBA")
+    return wide.convert("L").convert("RGBA")
+
+
+def _image_to_rgba(handle: Image.Image) -> Image.Image:
+    """Convert a decoded texture to 8 bit RGBA without clipping wide samples."""
+    if handle.mode in _WIDE_MODES:
+        return _wide_to_rgba(handle)
+    return handle.convert("RGBA")
+
+
+def _load_texture_image_with_reason(path: str) -> tuple[Optional[Image.Image], str]:
+    """Decode ``path`` to RGBA, returning ``(image, reason)`` on failure.
+
+    A truncated PNG or JPEG still carries a usable image, so a failed decode is
+    retried once with Pillow's truncated-image tolerance switched on. When both
+    attempts fail the reason carries the exception a caller can report.
+    """
     if not path or not os.path.isfile(path):
-        return None
+        return None, ""
     try:
         with Image.open(path) as handle:
-            return handle.convert("RGBA")
-    except _IMAGE_OPEN_ERRORS:
-        return None
+            return _image_to_rgba(handle), ""
+    except _TEXTURE_DECODE_ERRORS:
+        pass
+
+    previous = ImageFile.LOAD_TRUNCATED_IMAGES
+    ImageFile.LOAD_TRUNCATED_IMAGES = True
+    try:
+        with Image.open(path) as handle:
+            return _image_to_rgba(handle), ""
+    except _TEXTURE_DECODE_ERRORS as exc:
+        return None, f"{type(exc).__name__}: {exc}"
+    finally:
+        ImageFile.LOAD_TRUNCATED_IMAGES = previous
+
+
+def _load_texture_image(path: str) -> Optional[Image.Image]:
+    """Decode ``path`` to RGBA, or ``None`` when it cannot be read."""
+    return _load_texture_image_with_reason(path)[0]
 
 
 def _material_color_key(material: MeshMaterial) -> tuple[int, int, int, int]:
@@ -323,8 +846,38 @@ def _material_color_key(material: MeshMaterial) -> tuple[int, int, int, int]:
 
 def _swatch_image(color) -> Image.Image:
     """Solid 64x64 RGBA swatch standing in for a material with no image."""
-    red, green, blue, alpha = color if color else (255, 255, 255, 255)
+    values: list[int] = []
+    try:
+        numbers = [float(component) for component in (color or ())][:4]
+    except (TypeError, ValueError):
+        numbers = []
+    if len(numbers) == 3:
+        numbers.append(255.0)
+    if len(numbers) == 4:
+        values = [_clamp_byte(component) for component in numbers]
+    if len(values) != 4:
+        values = [255, 255, 255, 255]
+    red, green, blue, alpha = values
     return Image.new("RGBA", (SWATCH_SIZE, SWATCH_SIZE), (red, green, blue, alpha))
+
+
+def _referenced_material_slots(mesh: MeshData) -> Optional[set[int]]:
+    """Material slots ``mesh.faces`` uses, or ``None`` when nothing is culled."""
+    if not mesh.faces:
+        return None
+    slots: set[int] = set()
+    for face in mesh.faces:
+        if not isinstance(face, (list, tuple)) or len(face) < 4:
+            continue
+        try:
+            slot = int(face[3])
+        except (TypeError, ValueError):
+            continue
+        if 0 <= slot < len(mesh.materials):
+            slots.add(slot)
+    # A mesh whose faces reference no valid slot keeps every material rather
+    # than emitting a dictionary with no texture at all.
+    return slots or None
 
 
 def _build_texture_set(
@@ -335,6 +888,9 @@ def _build_texture_set(
     Materials that resolve to the same source image file share one texture
     entry, and untextured materials with the same diffuse colour share one
     synthesized 64x64 swatch, so the dictionary never carries duplicates.
+    Slots no face references are dropped from the dictionary and from the
+    downscale budget: they would cost a texture entry and a ladder rung that
+    nothing in the model can ever sample.
     """
     warnings: list[str] = []
     textures: list[tuple[str, Image.Image]] = []
@@ -347,21 +903,46 @@ def _build_texture_set(
         fallback = sanitize_rw_name(mesh.name or "model")
         mesh.materials = [MeshMaterial(name="material_0", texture_name=fallback)]
 
-    for material in mesh.materials:
+    try:
+        base_abs = os.path.abspath(base_dir) if base_dir else ""
+    except (OSError, ValueError):
+        base_abs = ""
+    # One index per call: every material lookup is then a dictionary hit.
+    dir_index = _get_texture_dir_index(base_abs)
+    referenced = _referenced_material_slots(mesh)
+    unreferenced: list[MeshMaterial] = []
+
+    for slot, material in enumerate(mesh.materials):
+        if referenced is not None and slot not in referenced:
+            unreferenced.append(material)
+            continue
+
         source_hint = (
             material.texture_name or material.texture_path or material.name or "texture"
         )
-        resolved = _resolve_source_path(material.texture_path, base_dir)
-        image = _load_texture_image(resolved)
-        if image is not None:
+        resolved = _resolve_source_path(material.texture_path, base_abs, _dir_index=dir_index)
+        if not resolved and material.texture_name:
+            # A .pmx/.pmd material names its image without a path, and a .mtl
+            # may only carry the stem, so retry against the declared name.
+            resolved = _resolve_source_path(
+                material.texture_name, base_abs, _dir_index=dir_index
+            )
+
+        decode_error = ""
+        if resolved:
             key = os.path.normcase(os.path.abspath(resolved))
             name = name_by_source.get(key)
-            if name is None:
+            if name is not None:
+                # Already decoded for an earlier material: reuse it untouched.
+                material.texture_name = name
+                continue
+            image, decode_error = _load_texture_image_with_reason(resolved)
+            if image is not None:
                 name = _alloc_texture_name(source_hint, used_names)
                 name_by_source[key] = name
                 textures.append((name, image))
-            material.texture_name = name
-            continue
+                material.texture_name = name
+                continue
 
         color = _material_color_key(material)
         name = name_by_swatch.get(color)
@@ -370,11 +951,32 @@ def _build_texture_set(
             name_by_swatch[color] = name
             textures.append((name, _swatch_image(color)))
             synthesized += 1
-            warnings.append(
-                f"material {material.name!r} has no texture image on disk; "
-                f"wrote a {SWATCH_SIZE}x{SWATCH_SIZE} colour swatch named {name!r}"
-            )
+            if decode_error:
+                warnings.append(
+                    f"material {material.name!r} has a texture image at {resolved!r} "
+                    f"that could not be decoded ({decode_error}); wrote a "
+                    f"{SWATCH_SIZE}x{SWATCH_SIZE} colour swatch named {name!r}"
+                )
+            elif material.texture_path or material.texture_name:
+                attempted = material.texture_path or material.texture_name
+                warnings.append(
+                    f"material {material.name!r} has no texture image on disk for "
+                    f"{attempted!r}; wrote a {SWATCH_SIZE}x{SWATCH_SIZE} "
+                    f"colour swatch named {name!r}"
+                )
+            else:
+                warnings.append(
+                    f"material {material.name!r} has no texture image on disk; "
+                    f"wrote a {SWATCH_SIZE}x{SWATCH_SIZE} colour swatch named {name!r}"
+                )
         material.texture_name = name
+
+    if unreferenced:
+        # Dead slots still need a name the dictionary carries, otherwise the
+        # .dff material references a texture the .txd does not hold.
+        fallback_name = textures[0][0] if textures else ""
+        for material in unreferenced:
+            material.texture_name = fallback_name
 
     if synthesized and synthesized == len(textures):
         warnings.append(
@@ -544,6 +1146,7 @@ def convert_3d_to_renderware(
 
     warnings: list[str] = []
     work_dir = ""
+    backend = ""
 
     def _failure(message: str, backend: str = "") -> RwConvertResult:
         return RwConvertResult(
@@ -624,16 +1227,26 @@ def convert_3d_to_renderware(
         warnings.extend(texture_warnings)
         _consolidate_materials(mesh)
 
-        # The .dff and .txd pair shares one budget: the mesh may take at most
-        # 55 percent of it, never eating into a 25 percent reserve for the
-        # texture dictionary. Whatever the mesh leaves is available to the .txd.
-        dff_cap = max(
-            MIN_SIZE_BYTES // 2,
-            min(
-                int(budget_bytes * 0.55),
-                budget_bytes - int(budget_bytes * 0.25),
-            ),
-        )
+        # The .dff and .txd pair shares one budget. Estimate the dictionary at
+        # the top ladder rung first so the mesh only claims what the textures
+        # will not need, instead of a rigid 55 percent split. The dictionary
+        # keeps at least the smaller of its full estimate and half the minimum
+        # file floor, and the mesh never drops below the other half.
+        full_txd_estimate = 0
+        try:
+            full_txd_estimate = estimate_txd_size_bytes(
+                textures, max_dim=1024, compress=True, generate_mipmaps=True
+            )
+        except (TypeError, ValueError):
+            full_txd_estimate = 0
+        txd_reserve = 0
+        if full_txd_estimate > 0:
+            txd_reserve = min(full_txd_estimate + 4096, int(budget_bytes * 0.45))
+            txd_reserve = max(
+                txd_reserve, min(full_txd_estimate, MIN_SIZE_BYTES // 2)
+            )
+        txd_reserve = min(txd_reserve, max(0, budget_bytes - MIN_SIZE_BYTES // 2))
+        dff_cap = max(MIN_SIZE_BYTES // 2, budget_bytes - txd_reserve)
         dff_size, decimation_ratio, vertex_count, triangle_count, dff_warnings = (
             write_dff_with_budget(
                 mesh, dff_path, dff_cap, rw_version, rigged=rigged
@@ -691,6 +1304,14 @@ def convert_3d_to_renderware(
             warnings=warnings,
             error=error,
         )
+    except ValueError as exc:
+        # The decimator cannot shrink coincident or degenerate geometry, so a
+        # mesh above the 65,535 vertex geometry limit reaches the writer's
+        # guard intact and raises there. The texture ladder rejects malformed
+        # images the same way. Both are asset problems, not crashes: report
+        # them through the normal failure result instead of unwinding out of
+        # the public entry point.
+        return _failure(str(exc), backend)
     finally:
         if work_dir:
             shutil.rmtree(work_dir, ignore_errors=True)

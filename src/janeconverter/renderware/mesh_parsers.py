@@ -155,72 +155,293 @@ def _strip_quotes(token: str) -> str:
     return token
 
 
+def _strip_inline_comment(line: str) -> str:
+    """Drop a ``#`` comment while keeping ``#`` that belongs to a name.
+
+    Wavefront assets routinely ship files such as ``face#1.png``, so a ``#``
+    only opens a comment at the head of the line or after whitespace, and
+    never while a single or double quote is still open.
+    """
+    quote = ""
+    for index, char in enumerate(line):
+        if quote:
+            if char == quote:
+                quote = ""
+            continue
+        if char in ("'", '"'):
+            quote = char
+            continue
+        if char == "#" and (index == 0 or line[index - 1].isspace()):
+            return line[:index]
+    return line
+
+
 # Wavefront text from Japanese MMD tools is routinely Shift-JIS, not UTF-8.
-_OBJ_TEXT_ENCODINGS = ("utf-8-sig", "cp932", "latin-1")
+# GB18030 covers Simplified Chinese exports whose bytes are not valid cp932.
+_OBJ_TEXT_ENCODINGS = ("utf-8", "cp932", "gb18030")
+
+
+def _decode_text_line(raw: bytes) -> str:
+    """Decode one raw line, so a single bad byte cannot poison the file.
+
+    ``latin-1`` maps every possible byte value, so it is the terminal branch
+    and a line is always produced.
+    """
+    for encoding in _OBJ_TEXT_ENCODINGS:
+        try:
+            return raw.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("latin-1")
+
+
+def _sniff_utf16(raw: bytes) -> str | None:
+    """Guess a BOM-less UTF-16 byte order from the NUL parity of a sample.
+
+    Ascii-heavy Wavefront text in UTF-16 leaves a NUL in every other byte, so
+    one parity dominates the count. Ordinary UTF-8/Shift-JIS text carries no
+    NUL bytes at all, which keeps this sniff from misfiring.
+    """
+    sample = raw[:4096]
+    sample = sample[: len(sample) - (len(sample) % 2)]
+    pairs = len(sample) // 2
+    if pairs < 2:
+        return None
+    even_nuls = sum(1 for index in range(0, len(sample), 2) if sample[index] == 0)
+    odd_nuls = sum(1 for index in range(1, len(sample), 2) if sample[index] == 0)
+    minority_cap = pairs * 0.05
+    if odd_nuls >= pairs * 0.25 and even_nuls <= minority_cap:
+        return "utf-16-le"
+    if even_nuls >= pairs * 0.25 and odd_nuls <= minority_cap:
+        return "utf-16-be"
+    return None
 
 
 def _read_text_lines(path: str) -> list[str]:
-    """Read a Wavefront text file, detecting UTF-8 versus Shift-JIS.
+    """Read a Wavefront text file, whatever the exporter encoded it as.
 
     MMD exporters write ``.obj``/``.mtl`` in cp932, so a hard UTF-8 read with
     ``errors="replace"`` turns a material name like ``丁`` or ``髪D`` into
     U+FFFD. The declared ``map_Kd`` basename then matches no file on disk, the
     resolver returns nothing, and every material falls back to a blank colour
-    swatch, which is what produces a nearly empty ``.txd``. Decoding is chosen
-    by trying each encoding in order and keeping the first that decodes
-    cleanly; ``latin-1`` never fails, so it is the last resort.
+    swatch, which is what produces a nearly empty ``.txd``.
+
+    A UTF-8 BOM, a UTF-16 BOM and BOM-less UTF-16 are all detected up front.
+    Otherwise the whole file is tried as UTF-8 first; when that fails the raw
+    bytes are split on newlines and each line is decoded on its own, so a pure
+    cp932 file, a pure GB18030 file and a file that mixes UTF-8 and cp932
+    lines all decode without losing either half.
     """
     with open(path, "rb") as handle:
         raw = handle.read()
+    if raw[:2] == b"\xff\xfe":
+        return raw[2:].decode("utf-16-le", "replace").splitlines()
+    if raw[:2] == b"\xfe\xff":
+        return raw[2:].decode("utf-16-be", "replace").splitlines()
     if raw[:3] == b"\xef\xbb\xbf":
         raw = raw[3:]
-    for encoding in _OBJ_TEXT_ENCODINGS:
-        try:
-            return raw.decode(encoding).splitlines()
-        except UnicodeDecodeError:
-            continue
-    return raw.decode("utf-8", "replace").splitlines()
+    utf16_encoding = _sniff_utf16(raw)
+    if utf16_encoding is not None:
+        return raw.decode(utf16_encoding, "replace").splitlines()
+    try:
+        return raw.decode("utf-8").splitlines()
+    except UnicodeDecodeError:
+        chunks = raw.split(b"\n")
+        if chunks and chunks[-1] == b"":
+            chunks.pop()  # a trailing newline is not an extra blank line
+        return [_decode_text_line(chunk.rstrip(b"\r")) for chunk in chunks]
+
+
+_MTL_SINGLE_ARG_OPTIONS = frozenset(
+    {"-blendu", "-blendv", "-clamp", "-cc", "-boost", "-bm", "-texres", "-imfchan", "-type"}
+)
+_MTL_PAIR_ARG_OPTIONS = frozenset({"-mm"})
+_MTL_TRIPLE_ARG_OPTIONS = frozenset({"-o", "-s", "-t"})
+
+
+def _is_float_token(token: str) -> bool:
+    try:
+        float(token)
+    except ValueError:
+        return False
+    return True
+
+
+def _parse_mtl_texture_path(rest: str) -> str:
+    """Extract the filename from a ``map_*`` line, skipping its options.
+
+    Wavefront allows ``-blendu``-style switches (and their operands) ahead of
+    the filename, so ``map_Kd -o 0 0 0 "my face.png"`` has to yield
+    ``my face.png`` and an option-only ``map_Kd -o 0 0 0`` has to yield ``""``.
+    Everything left over is one filename, spaces included.
+    """
+    text = rest.strip()
+    if not text:
+        return ""
+    tokens = text.split()
+    index = 0
+    while index < len(tokens):
+        option = tokens[index].lower()
+        if option in _MTL_SINGLE_ARG_OPTIONS:
+            index += 2
+        elif option in _MTL_PAIR_ARG_OPTIONS:
+            index += 3
+        elif option in _MTL_TRIPLE_ARG_OPTIONS:
+            index += 1
+            consumed = 0
+            while index < len(tokens) and consumed < 3 and _is_float_token(tokens[index]):
+                index += 1
+                consumed += 1
+        else:
+            break
+    remainder = " ".join(tokens[index:]).strip()
+    return _strip_quotes(remainder).strip()
 
 
 def _parse_mtl(path: str) -> dict[str, dict]:
-    """Read a .mtl into ``{name: {"texture": path, "color": (r, g, b, a)}}``."""
+    """Read a .mtl into ``{name: {"texture", "color", "mtl_dir"}}``."""
     materials: dict[str, dict] = {}
     try:
         lines = _read_text_lines(path)
     except OSError:
         return materials
 
+    mtl_dir = os.path.dirname(os.path.abspath(path))
     current: dict | None = None
     for raw in lines:
-        line = raw.strip()
-        if not line or line.startswith("#"):
+        line = _strip_inline_comment(raw).strip()
+        if not line:
             continue
-        parts = line.split()
+        parts = line.split(None, 1)
         keyword = parts[0].lower()
-        if keyword == "newmtl" and len(parts) >= 2:
-            name = " ".join(parts[1:])
-            current = {"texture": "", "color": (255, 255, 255, 255)}
+        rest = parts[1].strip() if len(parts) > 1 else ""
+        if keyword == "newmtl":
+            name = _strip_quotes(rest).strip()
+            if not name:
+                current = None
+                continue
+            current = {"texture": "", "color": (255, 255, 255, 255), "mtl_dir": mtl_dir}
             materials[name] = current
         elif current is None:
             continue
-        elif keyword in ("map_kd", "map_kd_off") and len(parts) >= 2:
-            candidate = _strip_quotes(parts[-1])
-            if candidate.lower() not in ("-clamp", "on", "off"):
+        elif keyword in ("map_kd", "map_kd_off"):
+            candidate = _parse_mtl_texture_path(rest)
+            if candidate:
                 current["texture"] = candidate
-        elif keyword == "kd" and len(parts) >= 4:
+        elif keyword in ("map_ka", "map_d"):
+            # Ambient and opacity maps only stand in when no diffuse map exists.
+            if not current.get("texture"):
+                candidate = _parse_mtl_texture_path(rest)
+                if candidate:
+                    current["texture"] = candidate
+        elif keyword == "kd":
+            values = rest.split()
+            if len(values) < 3:
+                continue
             try:
-                red, green, blue = (float(parts[1]), float(parts[2]), float(parts[3]))
+                red, green, blue = (float(values[0]), float(values[1]), float(values[2]))
             except ValueError:
                 continue
-            current["color"] = tuple(min(max(int(round(c * 255)), 0), 255) for c in (red, green, blue)) + (255,)
-        elif keyword == "d" and len(parts) >= 2:
+            current["color"] = tuple(
+                min(max(int(round(c * 255)), 0), 255) for c in (red, green, blue)
+            ) + (255,)
+        elif keyword == "d":
+            values = rest.split()
+            if values and values[0].lower() == "-halo":
+                values = values[1:]
+            if not values:
+                continue
             try:
-                alpha = min(max(float(parts[1]), 0.0), 1.0)
+                alpha = min(max(float(values[0]), 0.0), 1.0)
             except ValueError:
                 continue
             color = current["color"]
             current["color"] = (color[0], color[1], color[2], int(round(alpha * 255)))
+        elif keyword == "tr":
+            values = rest.split()
+            if not values:
+                continue
+            try:
+                transparency = min(max(float(values[0]), 0.0), 1.0)
+            except ValueError:
+                continue
+            color = current["color"]
+            current["color"] = (
+                color[0],
+                color[1],
+                color[2],
+                int(round((1.0 - transparency) * 255)),
+            )
     return materials
+
+
+def _case_insensitive_dir_entry(directory: str, name: str) -> str:
+    """Return the on-disk entry of ``directory`` that matches ``name``."""
+    try:
+        entries = os.listdir(directory)
+    except OSError:
+        return ""
+    lowered = name.casefold()
+    for entry in entries:
+        if entry.casefold() == lowered:
+            return os.path.join(directory, entry)
+    return ""
+
+
+def _case_insensitive_join(root: str, relative: str) -> str:
+    """Join ``relative`` onto ``root`` matching every segment case-insensitively."""
+    current = root
+    for part in relative.split(os.sep):
+        if not part or part == ".":
+            continue
+        if part == "..":
+            current = os.path.dirname(current)
+            continue
+        direct = os.path.join(current, part)
+        if os.path.exists(direct):
+            current = direct
+            continue
+        match = _case_insensitive_dir_entry(current, part)
+        if not match:
+            return ""
+        current = match
+    return current if os.path.isfile(current) else ""
+
+
+def _resolve_mtllib(library: str, base_dir: str) -> str:
+    """Locate a ``mtllib`` reference, tolerating separators and letter case."""
+    text = _strip_quotes(str(library or "").strip()).strip()
+    if not text:
+        return ""
+    normalized = text.replace("\\", os.sep).replace("/", os.sep)
+    if os.path.isabs(normalized):
+        if os.path.isfile(normalized):
+            return normalized
+        parent = os.path.dirname(normalized)
+        return _case_insensitive_join(parent, os.path.basename(normalized))
+
+    roots = [base_dir]
+    parent = os.path.dirname(base_dir)
+    if parent and parent != base_dir:
+        roots.append(parent)
+    try:
+        roots.extend(
+            os.path.join(base_dir, entry)
+            for entry in os.listdir(base_dir)
+            if os.path.isdir(os.path.join(base_dir, entry))
+        )
+    except OSError:
+        pass
+
+    for root in roots:
+        candidate = os.path.join(root, normalized)
+        if os.path.isfile(candidate):
+            return candidate
+    for root in roots:
+        match = _case_insensitive_join(root, normalized)
+        if match:
+            return match
+    return ""
 
 
 def parse_obj_file(path: str) -> MeshData:
@@ -245,11 +466,11 @@ def parse_obj_file(path: str) -> MeshData:
     base_dir = os.path.dirname(os.path.abspath(path))
 
     for raw_line in lines:
-        line = raw_line.strip()
-        if not line or line[0] == "#":
+        line = _strip_inline_comment(raw_line).strip()
+        if not line:
             continue
         parts = line.split()
-        keyword = parts[0]
+        keyword = parts[0].lower()
         if keyword == "v" and len(parts) >= 4:
             try:
                 raw_positions.append((float(parts[1]), float(parts[2]), float(parts[3])))
@@ -285,9 +506,9 @@ def parse_obj_file(path: str) -> MeshData:
                 b = corners[k]
                 c = corners[k + 1]
                 raw_faces.append((a, b, c, current_material))  # type: ignore[arg-type]
-        elif keyword == "usemtl" and len(parts) >= 2:
-            current_material = " ".join(parts[1:])
-            if current_material not in used_materials:
+        elif keyword == "usemtl":
+            current_material = _strip_quotes(" ".join(parts[1:])).strip()
+            if current_material and current_material not in used_materials:
                 used_materials.append(current_material)
         elif keyword == "mtllib" and len(parts) >= 2:
             mtl_libraries.append(_strip_quotes(" ".join(parts[1:])))
@@ -297,8 +518,28 @@ def parse_obj_file(path: str) -> MeshData:
 
     mtl_data: dict[str, dict] = {}
     for library in mtl_libraries:
-        candidate = library if os.path.isabs(library) else os.path.join(base_dir, library)
-        mtl_data.update(_parse_mtl(candidate))
+        resolved_library = _resolve_mtllib(library, base_dir)
+        if resolved_library:
+            mtl_data.update(_parse_mtl(resolved_library))
+
+    if not mtl_data:
+        # A missing or broken mtllib still leaves the conventional stem.mtl.
+        fallback_name = os.path.splitext(os.path.basename(path))[0] + ".mtl"
+        fallback_path = os.path.join(base_dir, fallback_name)
+        if not os.path.isfile(fallback_path):
+            fallback_path = _case_insensitive_dir_entry(base_dir, fallback_name)
+        if fallback_path:
+            mtl_data.update(_parse_mtl(fallback_path))
+
+    mtl_data_lower = {name.casefold(): info for name, info in mtl_data.items()}
+
+    def _material_info(name: str) -> dict:
+        if not name:
+            return {}
+        info = mtl_data.get(name)
+        if info is not None:
+            return info
+        return mtl_data_lower.get(name.casefold(), {})
 
     if not used_materials:
         used_materials.append("")
@@ -306,12 +547,20 @@ def parse_obj_file(path: str) -> MeshData:
     material_index_of: dict[str, int] = {}
     materials: list[MeshMaterial] = []
     for name in used_materials:
-        info = mtl_data.get(name, {}) if name else {}
+        info = _material_info(name)
         texture_path = str(info.get("texture", "") or "")
+        mtl_dir = str(info.get("mtl_dir", "") or "")
+        if texture_path and mtl_dir and os.path.normcase(mtl_dir) != os.path.normcase(base_dir):
+            normalized_tex = texture_path.replace("\\", os.sep).replace("/", os.sep)
+            if not os.path.isabs(normalized_tex):
+                candidate = os.path.join(mtl_dir, normalized_tex)
+                if os.path.isfile(candidate):
+                    texture_path = candidate
+        texture_basename = os.path.basename(texture_path.replace("\\", "/"))
         materials.append(
             MeshMaterial(
                 name=name or "material_0",
-                texture_name=os.path.splitext(os.path.basename(texture_path))[0] if texture_path else "",
+                texture_name=os.path.splitext(texture_basename)[0] if texture_path else "",
                 texture_path=texture_path,
                 color=tuple(info.get("color", (255, 255, 255, 255))),  # type: ignore[arg-type]
             )
@@ -638,7 +887,9 @@ def parse_pmx_bytes(data: bytes, name: str = "pmx") -> MeshData:
     texture_count = cursor.i32()
     if texture_count < 0:
         raise MeshParseError("negative PMX texture count")
-    texture_paths = [_decode_pmx_text(cursor, encoding) for _ in range(texture_count)]
+    texture_paths = [
+        _decode_pmx_text(cursor, encoding).strip().strip("\x00") for _ in range(texture_count)
+    ]
 
     material_count = cursor.i32()
     if material_count < 0:
@@ -646,8 +897,8 @@ def parse_pmx_bytes(data: bytes, name: str = "pmx") -> MeshData:
     materials: list[MeshMaterial] = []
     material_face_counts: list[int] = []
     for _ in range(material_count):
-        local_name = _decode_pmx_text(cursor, encoding)
-        _decode_pmx_text(cursor, encoding)  # universal name
+        local_name = _decode_pmx_text(cursor, encoding).strip().strip("\x00")
+        universal_name = _decode_pmx_text(cursor, encoding).strip().strip("\x00")
         diffuse = cursor.f32s(4)
         cursor.f32s(3)  # specular
         cursor.f32()  # specularity
@@ -668,7 +919,7 @@ def parse_pmx_bytes(data: bytes, name: str = "pmx") -> MeshData:
             texture_path = texture_paths[texture_index].replace("\\", "/")
         materials.append(
             MeshMaterial(
-                name=local_name or f"material_{len(materials)}",
+                name=local_name or universal_name or f"material_{len(materials)}",
                 texture_name=(
                     os.path.splitext(os.path.basename(texture_path))[0] if texture_path else ""
                 ),
@@ -781,6 +1032,23 @@ def _decode_pmd_field(raw: bytes) -> str:
     return raw.decode("latin-1", "replace").strip()
 
 
+def _parse_pmd_texture_field(raw: str) -> str:
+    """Pick the diffuse name out of PMD's ``face.bmp*toon.sph`` texture field.
+
+    PMD packs the diffuse texture and a sphere map into one 20 byte field
+    separated by ``*``. Sphere tokens (``.sph``/``.spa``) are not diffuse
+    images, so the first token that is neither is the diffuse name.
+    """
+    for token in raw.split("*"):
+        candidate = token.strip().strip("\x00").strip()
+        if not candidate:
+            continue
+        if candidate.lower().endswith((".sph", ".spa")):
+            continue
+        return candidate
+    return ""
+
+
 def parse_pmd_file(path: str) -> MeshData:
     """Parse MMD PMD 1.0 into a triangulated mesh."""
     try:
@@ -825,12 +1093,13 @@ def parse_pmd_file(path: str) -> MeshData:
         cursor.skip(1)  # toon index
         cursor.skip(1)  # edge flag
         face_count = cursor.u32()
-        texture_path = _decode_pmd_field(cursor.read(20))
+        texture_path = _parse_pmd_texture_field(_decode_pmd_field(cursor.read(20)))
+        texture_basename = os.path.basename(texture_path.replace("\\", "/"))
         materials.append(
             MeshMaterial(
                 name=f"material_{index}",
                 texture_name=(
-                    os.path.splitext(os.path.basename(texture_path))[0]
+                    os.path.splitext(texture_basename)[0]
                     if texture_path
                     else ""
                 ),

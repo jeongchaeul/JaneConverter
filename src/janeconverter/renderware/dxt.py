@@ -4,9 +4,10 @@ Deterministic BC1 (DXT1) and BC3 (DXT5) block compression for GTA SA textures.
 San Andreas on PC expects 4x4 block compressed D3D9 textures. Pure Python is
 slow at this, so the encoder is written around three rules:
 
-* gather each 4x4 block with C level ``bytes`` slicing and ``min``/``max``
-  (no per-pixel Python loop for the endpoints),
-* pick the endpoints from the block's RGB565 bounding box,
+* gather each 4x4 block with C level ``bytes`` slicing,
+* pick the two endpoints from actual block pixels (brightest pixel first, then
+  the pixel furthest from it), never from the channel bounding box, whose
+  diagonal can be a colour pair the block does not contain at all,
 * choose the 2 bit indices with an integer projection onto the endpoint axis
   instead of four distance tests per pixel.
 
@@ -34,9 +35,11 @@ _TO6 = tuple((v * 63 + 127) // 255 for v in range(256))
 # bucket 3 the high endpoint (index 0), buckets 1/2 the 1/3 and 2/3 blends
 # (indices 3 and 2 in the 4 colour palette order).
 _COLOR_INDEX = (1, 3, 2, 0)
-# Projection bucket -> DXT5 alpha index: 0 is a0, 7 is a1, 1..6 the blends
-# counted back from a1.
-_ALPHA_INDEX = (0, 7, 6, 5, 4, 3, 2, 1)
+# Projection bucket -> DXT5 alpha index. The encoder writes a0 = amax and
+# a1 = amin, so the block runs in the 8 alpha interpolated mode where index 0
+# is a0 (bucket 7, the maximum) and index 1 is a1 (bucket 0, the minimum);
+# buckets 1..6 land on the blends counted back from a1 (indices 7..2).
+_ALPHA_INDEX = (1, 7, 6, 5, 4, 3, 2, 0)
 # Constant alpha block: a0 == a1 keeps the exact value at index 0.
 _FLAT_ALPHA_BLOCK = tuple(
     _ALPHA_HEAD_STRUCT.pack(value, value) + b"\x00\x00\x00\x00\x00\x00"
@@ -157,8 +160,34 @@ def _color_block(
     gs = r0[1::4] + r1[1::4] + r2[1::4] + r3[1::4]
     bs = r0[2::4] + r1[2::4] + r2[2::4] + r3[2::4]
 
-    c0 = (_to5[max(rs)] << 11) | (_to6[max(gs)] << 5) | _to5[max(bs)]
-    c1 = (_to5[min(rs)] << 11) | (_to6[min(gs)] << 5) | _to5[min(bs)]
+    # Endpoints are two real block pixels. A channel bounding box picks the
+    # corners of the box instead: a red|blue block gets magenta and black, an
+    # axis neither colour lies on, so both collapse onto the black endpoint.
+    # Start at the brightest pixel and jump to the pixel furthest from it: that
+    # pair always spans the colour spread the block actually contains.
+    luma = [rs[i] * 77 + gs[i] * 150 + bs[i] * 29 for i in range(16)]
+    first = 0
+    brightest = luma[0]
+    for i in range(1, 16):
+        if luma[i] > brightest:
+            brightest = luma[i]
+            first = i
+    far_r = rs[first]
+    far_g = gs[first]
+    far_b = bs[first]
+    second = first
+    spread = -1
+    for i in range(16):
+        delta_r = rs[i] - far_r
+        delta_g = gs[i] - far_g
+        delta_b = bs[i] - far_b
+        distance = delta_r * delta_r + delta_g * delta_g + delta_b * delta_b
+        if distance > spread:
+            spread = distance
+            second = i
+
+    c0 = (_to5[far_r] << 11) | (_to6[far_g] << 5) | _to5[far_b]
+    c1 = (_to5[rs[second]] << 11) | (_to6[gs[second]] << 5) | _to5[bs[second]]
     if c0 < c1:
         c0, c1 = c1, c0
     elif c0 == c1:
@@ -178,17 +207,21 @@ def _color_block(
     dg = eg0 - eg1
     db = eb0 - eb1
     denom = dr * dr + dg * dg + db * db
+    half = denom >> 1
     bits = 0
-    if denom:
-        # t = 3 * dot(p - c1, d) / |d|^2, fixed point 16.16.
-        scale = (3 << 16) // denom
-        for i in range(16):
-            t = (((rs[i] - er1) * dr + (gs[i] - eg1) * dg + (bs[i] - eb1) * db) * scale) >> 16
-            if t > 3:
-                t = 3
-            elif t < 0:
-                t = 0
-            bits |= _color_index[t] << (i << 1)
+    # A distinct c0/c1 pair always expands to a non-zero axis, so denom > 0.
+    # t = round(3 * dot(p - c1, d) / |d|^2) in exact integers: a truncated
+    # 16.16 scale used to lose whole buckets on wide blocks (a red|blue pair
+    # has |d|^2 = 130050, where the old scale collapsed to 1).
+    for i in range(16):
+        dot = (rs[i] - er1) * dr + (gs[i] - eg1) * dg + (bs[i] - eb1) * db
+        if dot <= 0:
+            t = 0
+        elif dot >= denom:
+            t = 3
+        else:
+            t = (3 * dot + half) // denom
+        bits |= _color_index[t] << (i << 1)
     return _pack(c0, c1, bits)
 
 

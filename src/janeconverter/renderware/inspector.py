@@ -15,6 +15,9 @@ import struct
 from .constants import (
     DEFAULT_MAX_SIZE_BYTES,
     MAX_VERTICES_PER_GEOMETRY,
+    RASTER_1555,
+    RASTER_4444,
+    RASTER_8888,
     RW_ATOMIC,
     RW_CLUMP,
     RW_FRAME_LIST,
@@ -50,6 +53,11 @@ _D3D_FORMAT_NAMES = {
     51: "A8",
 }
 _COMPRESSED_FORMATS = (b"DXT1", b"DXT2", b"DXT3", b"DXT4", b"DXT5")
+_ALPHA_FORMATS = ("A8R8G8B8", "A4R4G4B4", "A1R5G5B5", "A8")
+# Raster formats with an alpha channel: 1555, 4444 and 8888.
+_RASTER_ALPHA_FORMATS = (RASTER_1555, RASTER_4444, RASTER_8888)
+# D3D8 compression byte values that name an alpha carrying DXT format.
+_D3D8_ALPHA_DXT_TYPES = (3, 5)
 
 
 class _Findings:
@@ -138,12 +146,26 @@ def _parse_texture_native(
         depth, levels, _raster_type, flags = struct.unpack_from("<BBBB", data, data_start + 84)
 
         d3d_format = _format_of(fourcc)
-        has_alpha = bool(flags & 0x01) or fourcc in (b"DXT3", b"DXT4", b"DXT5") or d3d_format in (
-            "A8R8G8B8",
-            "A4R4G4B4",
-            "A1R5G5B5",
-            "A8",
-        )
+        if platform == RW_PLATFORM_D3D8:
+            # D3D8 stores the DXT type index in the byte D3D9 uses as the
+            # RenderWare flag bitfield: 0 none, 1 DXT1, 3 DXT3, 5 DXT5. A DXT1
+            # texture therefore sets bit 0 while carrying no alpha, so the
+            # D3D9 bit test would mark every D3D8 DXT1 texture as alpha. Read
+            # the compression byte by value, and let the raster format cover
+            # uncompressed D3D8 textures (their compression byte is 0).
+            raster_format = struct.unpack_from("<I", data, data_start + 72)[0]
+            has_alpha = (
+                flags in _D3D8_ALPHA_DXT_TYPES
+                or fourcc in (b"DXT3", b"DXT4", b"DXT5")
+                or d3d_format in _ALPHA_FORMATS
+                or (raster_format & 0x0F00) in _RASTER_ALPHA_FORMATS
+            )
+        else:
+            has_alpha = (
+                bool(flags & 0x01)
+                or fourcc in (b"DXT3", b"DXT4", b"DXT5")
+                or d3d_format in _ALPHA_FORMATS
+            )
 
         if findings.platform_id is None:
             findings.platform_id = platform

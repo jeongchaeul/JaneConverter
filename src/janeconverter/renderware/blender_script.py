@@ -73,6 +73,59 @@ DFF_ADDON_MODULES = (
 
 INVALID_FILENAME_CHARS = '<>:"/\\|?*'
 
+# Socket names that carry a surface colour. ``mmd_tools`` shader groups expose
+# ``Base Color``/``Base Tex``, older MMD trees expose ``Diffuse``.
+COLOR_INPUT_NAMES = (
+    "base color",
+    "basecolor",
+    "base color tex",
+    "base tex",
+    "base_tex",
+    "diffuse",
+    "albedo",
+    "color",
+    "colour",
+)
+
+# Sockets that carry data rather than colour: an image wired into one of these
+# is a normal/bump/roughness/sphere map, never the diffuse texture.
+NON_COLOR_NAMES = (
+    "normal",
+    "bump",
+    "tangent",
+    "roughness",
+    "metallic",
+    "metalness",
+    "specular",
+    "glossiness",
+    "gloss",
+    "displacement",
+    "height",
+    "alpha",
+    "transmission",
+    "refraction",
+    "subsurface",
+    "clearcoat",
+    "sheen",
+    "occlusion",
+    "toon",
+    "outline",
+    "mask",
+    "emission",
+    "emit",
+    "sphere",
+    "spa",
+    "spy",
+    "sph",
+)
+
+NON_COLOR_NODE_IDS = frozenset(
+    {"ShaderNodeNormalMap", "ShaderNodeBump", "ShaderNodeTangent"}
+)
+
+# Guard against pathological (or cyclic) node graphs while walking upstream.
+MAX_NODE_DEPTH = 24
+
 
 # ---------------------------------------------------------------------------
 # Path helper (importable outside Blender)
@@ -359,26 +412,207 @@ def _triangulate(mesh) -> None:
     mesh.update()
 
 
+def _node_key(node) -> int:
+    """Stable identity for a node or node tree, so cycles are detectable."""
+    try:
+        pointer = node.as_pointer()
+        if pointer:
+            return pointer
+    except Exception:
+        pass
+    return id(node)
+
+
+def _socket_name(socket) -> str:
+    try:
+        return (getattr(socket, "name", "") or "").strip().lower()
+    except Exception:
+        return ""
+
+
+def _is_color_socket(socket) -> bool:
+    """True for a socket that feeds a diffuse/base colour, not data maps."""
+    name = _socket_name(socket)
+    if not name:
+        return False
+    if any(key in name for key in NON_COLOR_NAMES):
+        return False
+    return any(key in name for key in COLOR_INPUT_NAMES)
+
+
+def _is_principled(node) -> bool:
+    """True for a Principled BSDF across Blender naming schemes.
+
+    ``bl_idname`` is ``ShaderNodeBsdfPrincipled``; ``type`` is
+    ``BSDF_PRINCIPLED``. Older code compared ``bl_idname`` to the type string.
+    """
+    return (
+        getattr(node, "bl_idname", "") == "ShaderNodeBsdfPrincipled"
+        or getattr(node, "type", "") == "BSDF_PRINCIPLED"
+    )
+
+
+def _is_image_node(node) -> bool:
+    return (
+        getattr(node, "bl_idname", "") == "ShaderNodeTexImage"
+        and getattr(node, "image", None) is not None
+    )
+
+
+def _is_group_node(node) -> bool:
+    return getattr(node, "bl_idname", "") == "ShaderNodeGroup"
+
+
+def _image_feeds_non_color(node) -> bool:
+    """True when *node* is wired into a normal/bump/roughness/metallic socket."""
+    for output in getattr(node, "outputs", ()) or ():
+        for link in getattr(output, "links", ()) or ():
+            name = _socket_name(getattr(link, "to_socket", None))
+            if name and any(key in name for key in NON_COLOR_NAMES):
+                return True
+            to_node = getattr(link, "to_node", None)
+            if getattr(to_node, "bl_idname", "") in NON_COLOR_NODE_IDS:
+                return True
+    return False
+
+
+def _fallback_image_node(nodes):
+    """First image node not wired into a data map, else the first image node."""
+    fallback = None
+    for node in nodes:
+        if not _is_image_node(node):
+            continue
+        if _image_feeds_non_color(node):
+            if fallback is None:
+                fallback = node
+            continue
+        return node
+    return fallback
+
+
+def _image_upstream_of_socket(socket, visited, trees, depth=0):
+    """First image node reachable upstream of *socket*."""
+    if socket is None or depth > MAX_NODE_DEPTH:
+        return None
+    for link in getattr(socket, "links", ()) or ():
+        found = _image_upstream_of_node(
+            getattr(link, "from_node", None), visited, trees, depth + 1
+        )
+        if found is not None:
+            return found
+    return None
+
+
+def _image_upstream_of_node(node, visited, trees, depth=0):
+    """Walk upstream from *node*, descending into shader group node trees."""
+    if node is None or depth > MAX_NODE_DEPTH:
+        return None
+    key = _node_key(node)
+    if key in visited:
+        return None
+    visited.add(key)
+    if _is_image_node(node):
+        return node
+    if _is_group_node(node):
+        subtree = getattr(node, "node_tree", None)
+        if subtree is not None:
+            found = _image_in_tree(subtree, visited, trees, depth + 1)
+            if found is not None:
+                return found
+    for socket in getattr(node, "inputs", ()) or ():
+        if not _is_color_socket(socket):
+            continue
+        found = _image_upstream_of_socket(socket, visited, trees, depth + 1)
+        if found is not None:
+            return found
+    return None
+
+
+def _image_in_tree(tree, visited, trees, depth=0):
+    """First colour-feeding image node inside *tree* (group recursion target)."""
+    if tree is None or depth > MAX_NODE_DEPTH:
+        return None
+    tree_key = _node_key(tree)
+    if tree_key in trees:
+        return None
+    trees.add(tree_key)
+    nodes = list(getattr(tree, "nodes", None) or ())
+
+    for node in nodes:
+        if not (_is_principled(node) or _is_group_node(node)):
+            continue
+        for socket in getattr(node, "inputs", ()) or ():
+            if not _is_color_socket(socket):
+                continue
+            found = _image_upstream_of_socket(socket, visited, trees, depth + 1)
+            if found is not None:
+                return found
+
+    for node in nodes:
+        if _is_image_node(node):
+            continue
+        for socket in getattr(node, "inputs", ()) or ():
+            if not _is_color_socket(socket):
+                continue
+            found = _image_upstream_of_socket(socket, visited, trees, depth + 1)
+            if found is not None:
+                return found
+
+    return _fallback_image_node(nodes)
+
+
 def _find_texture_node(material):
-    """Return the image node feeding Base Color, or the first image node."""
+    """Return the image node feeding the material's base colour, if any.
+
+    Walks upstream from the Base Color / Base Tex / Diffuse sockets so Mix,
+    ColorRamp and ``mmd_tools`` shader-group setups resolve to the real diffuse
+    texture instead of a toon or normal map. Falls back to the first image node
+    that is not wired into a normal/bump/roughness/metallic socket.
+    """
     node_tree = getattr(material, "node_tree", None)
     if node_tree is None:
         return None
-    nodes = getattr(node_tree, "nodes", None)
+    nodes = list(getattr(node_tree, "nodes", None) or ())
     if not nodes:
         return None
-    fallback = None
+
+    visited = set()
+    trees = {_node_key(node_tree)}
+
+    # Shader nodes first: Principled BSDF (any naming scheme) and groups.
     for node in nodes:
-        if node.bl_idname != "ShaderNodeTexImage" or getattr(node, "image", None) is None:
+        if not (_is_principled(node) or _is_group_node(node)):
             continue
-        if fallback is None:
-            fallback = node
-        for output in node.outputs:
-            for link in getattr(output, "links", ()):
-                target = getattr(link, "to_socket", None)
-                if target is not None and getattr(target, "name", "") == "Base Color":
-                    return node
-    return fallback
+        for socket in getattr(node, "inputs", ()) or ():
+            if not _is_color_socket(socket):
+                continue
+            found = _image_upstream_of_socket(socket, visited, trees, 0)
+            if found is not None:
+                return found
+
+    # Then any other node with a colour socket (Diffuse BSDF, Emission, Mix).
+    for node in nodes:
+        if _is_image_node(node):
+            continue
+        for socket in getattr(node, "inputs", ()) or ():
+            if not _is_color_socket(socket):
+                continue
+            found = _image_upstream_of_socket(socket, visited, trees, 0)
+            if found is not None:
+                return found
+
+    # Group nodes not reached through an input socket still hide textures.
+    for node in nodes:
+        if not _is_group_node(node):
+            continue
+        subtree = getattr(node, "node_tree", None)
+        if subtree is None:
+            continue
+        found = _image_in_tree(subtree, visited, trees, 0)
+        if found is not None:
+            return found
+
+    return _fallback_image_node(nodes)
 
 
 def _material_color(material) -> list:
@@ -386,7 +620,7 @@ def _material_color(material) -> list:
     node_tree = getattr(material, "node_tree", None)
     if node_tree is not None:
         for node in getattr(node_tree, "nodes", ()) or ():
-            if node.bl_idname != "BSDF_PRINCIPLED":
+            if not _is_principled(node):
                 continue
             socket = node.inputs.get("Base Color")
             if socket is not None:
@@ -410,30 +644,113 @@ def _material_color(material) -> list:
     return [1.0, 1.0, 1.0, 1.0]
 
 
-def _save_texture(bpy, image, tex_dir: str) -> str:
-    """Write *image* into *tex_dir* as PNG and return the written path."""
-    if not tex_dir:
+def _texture_source_path(bpy, image) -> str:
+    """Absolute on-disk path of *image*'s source file, or "" when absent."""
+    try:
+        filepath = getattr(image, "filepath", "") or ""
+    except Exception:
+        return ""
+    if not filepath:
         return ""
     try:
-        os.makedirs(tex_dir, exist_ok=True)
+        resolved = bpy.path.abspath(filepath)
+    except Exception:
+        resolved = filepath
+    if not resolved:
+        return ""
+    try:
+        if os.path.isfile(resolved):
+            return os.path.abspath(resolved)
     except OSError:
         return ""
-    stem = _safe_filename(os.path.splitext(image.name or "texture")[0])
-    target = os.path.join(tex_dir, f"{stem}.png")
+    return ""
 
-    source = ""
+
+def _image_identity(image) -> tuple:
+    """Identity of an image datablock, used to detect texture stem collisions.
+
+    The datablock pointer wins because it survives ``image.save()`` rewriting
+    ``image.filepath``; the datablock name (unique inside ``bpy.data.images``)
+    is the fallback.
+    """
     try:
-        if image.filepath:
-            source = bpy.path.abspath(image.filepath)
+        pointer = int(image.as_pointer() or 0)
     except Exception:
-        source = ""
+        pointer = 0
+    if pointer:
+        return ("pointer", pointer)
+    return ("name", getattr(image, "name", "") or "")
 
-    if source and os.path.isfile(source) and source.lower().endswith(".png"):
+
+def _is_stale_copy(candidate: str, source: str) -> bool:
+    """True when *candidate* looks like an identical earlier copy of *source*."""
+    if not source or not os.path.isfile(candidate):
+        return False
+    try:
+        if os.path.normcase(candidate) == os.path.normcase(source):
+            return True
+        return os.path.getsize(candidate) == os.path.getsize(source)
+    except (OSError, ValueError):
+        return False
+
+
+def _texture_target(tex_dir: str, stem: str, identity, used: dict, source: str = "") -> str:
+    """Collision-free PNG path for *identity* inside *tex_dir*.
+
+    Distinct image datablocks sharing a stem never overwrite each other: the
+    second one gets ``stem_1.png``, the third ``stem_2.png`` and so on.
+    """
+    counter = 0
+    while counter < 10000:
+        filename = f"{stem}.png" if counter == 0 else f"{stem}_{counter}.png"
+        candidate = os.path.abspath(os.path.join(tex_dir, filename))
+        key = os.path.normcase(candidate)
+        owner = used.get(key)
+        if owner is not None:
+            if owner == identity:
+                return candidate
+            counter += 1
+            continue
+        if not os.path.exists(candidate):
+            used[key] = identity
+            return candidate
+        # Left behind by an earlier run: reuse it when it holds the same bytes,
+        # or when the image only lives inside Blender and cannot be compared.
+        if _is_stale_copy(candidate, source) or (counter == 0 and not source):
+            used[key] = identity
+            return candidate
+        counter += 1
+    return os.path.abspath(os.path.join(tex_dir, f"{stem}_{os.getpid()}.png"))
+
+
+def _save_texture(bpy, image, tex_dir: str, used_stems=None) -> str:
+    """Write *image* into *tex_dir* as PNG and return the written path.
+
+    ``used_stems`` maps normalised target paths to the image identity that
+    claimed them so two distinct images with the same stem are kept apart.
+    When the write cannot happen at all the resolved source file is returned
+    instead of dropping the texture and reporting nothing.
+    """
+    source = _texture_source_path(bpy, image)
+    if not tex_dir:
+        return source
+    try:
+        os.makedirs(tex_dir, exist_ok=True)
+    except (OSError, ValueError):
+        return source
+
+    used = {} if used_stems is None else used_stems
+    identity = _image_identity(image)
+    stem = _safe_filename(os.path.splitext(image.name or "texture")[0])
+    target = _texture_target(tex_dir, stem, identity, used, source)
+
+    if source and source.lower().endswith(".png"):
         try:
-            if os.path.normcase(os.path.abspath(source)) != os.path.normcase(os.path.abspath(target)):
+            if os.path.normcase(source) != os.path.normcase(target):
                 shutil.copyfile(source, target)
-            return os.path.abspath(target)
-        except OSError:
+            if os.path.isfile(target):
+                return target
+        except (OSError, ValueError):
             pass
 
     try:
@@ -441,13 +758,14 @@ def _save_texture(bpy, image, tex_dir: str) -> str:
         image.filepath_raw = target
         image.save()
     except Exception:
-        return ""
-    return os.path.abspath(target) if os.path.isfile(target) else ""
+        return source
+    return target if os.path.isfile(target) else source
 
 
 def _collect_materials(bpy, obj, tex_dir: str) -> list:
     """Material records in slot order so face indices stay valid."""
     materials = []
+    used_stems: dict = {}
     slots = getattr(obj, "material_slots", None) or []
     for slot in slots:
         material = getattr(slot, "material", None)
@@ -462,7 +780,7 @@ def _collect_materials(bpy, obj, tex_dir: str) -> list:
         if node is not None and getattr(node, "image", None) is not None:
             image = node.image
             texture_name = image.name or ""
-            texture_path = _save_texture(bpy, image, tex_dir)
+            texture_path = _save_texture(bpy, image, tex_dir, used_stems)
             if texture_path and not texture_name:
                 texture_name = os.path.basename(texture_path)
         materials.append(

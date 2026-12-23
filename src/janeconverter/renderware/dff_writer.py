@@ -1017,45 +1017,66 @@ def decimate_mesh_simple(mesh: MeshData, ratio: float) -> MeshData:
 
     # A triangulated surface covers two dimensions, so the cluster count falls
     # as 1/cell^2 and extent / sqrt(target) lands on the ratio in one pass for
-    # evenly distributed meshes instead of overshooting by 2x per axis.
+    # evenly distributed meshes instead of overshooting by 2x per axis. Tall,
+    # elongated bodies (humanoids, MMD rigs) fill far less of their bounding
+    # cube, so that single guess can deliver a third of the requested ratio.
+    # Search in both directions and clamp the result to the target instead.
     cell = max(extent / max(sqrt(target), 1.0), 1e-6)
     count, clusters, new_indices = _cluster_pass(cell)
-    best: tuple[float, dict, list] = (cell, clusters, new_indices)
-    if count > target:
-        lower_cell = cell
-        upper_cell = None
-        upper_result = None
-        for _attempt in range(12):
-            # Scale by the measured excess; sqrt converges in one or two
-            # passes on surface meshes and still grows geometrically on clouds.
-            scale = sqrt(count / target)
-            if scale < 1.05:
-                scale = 1.05
-            next_cell = cell * scale
-            count, clusters, new_indices = _cluster_pass(next_cell)
-            cell = next_cell
-            if count <= target:
-                upper_cell = cell
-                upper_result = (count, clusters, new_indices)
-                break
-            lower_cell = cell
-            best = (cell, clusters, new_indices)
-        if upper_result is not None:
-            # Tighten the bracket between the last over-target cell and the
-            # first fitting one so the result stays close to the target ratio.
-            best = (upper_cell, upper_result[1], upper_result[2])
-            for _attempt in range(4):
-                middle = (lower_cell + upper_cell) * 0.5
-                count, clusters, new_indices = _cluster_pass(middle)
+    best = (cell, clusters, new_indices, count)
+    if not (target * 0.95 <= count <= target):
+        under = None  # largest cell whose cluster count still fits the target
+        over = None  # smallest cell whose cluster count exceeds it
+        if count > target:
+            # Too many clusters: grow the cell until the count fits, keeping
+            # the last over-target cell as the lower bracket.
+            over = best
+            for _attempt in range(16):
+                scale = sqrt(count / float(target))
+                if scale < 1.05:
+                    scale = 1.05
+                cell *= scale
+                count, clusters, new_indices = _cluster_pass(cell)
                 if count <= target:
-                    upper_cell = middle
-                    best = (middle, clusters, new_indices)
-                else:
-                    lower_cell = middle
-                if upper_cell - lower_cell <= upper_cell * 0.08:
+                    under = (cell, clusters, new_indices, count)
                     break
+                over = (cell, clusters, new_indices, count)
+        else:
+            # Too few clusters: shrink the cell so the mesh keeps more
+            # geometry. Stop when the count reaches the target or when it
+            # plateaus (every unique spatial position is already in use).
+            under = best
+            for _attempt in range(16):
+                next_cell = cell * 0.5
+                if next_cell < 1e-7:
+                    break
+                next_count, next_clusters, next_indices = _cluster_pass(next_cell)
+                if next_count <= count:
+                    break
+                cell, count = next_cell, next_count
+                clusters, new_indices = next_clusters, next_indices
+                if count >= target:
+                    over = (cell, clusters, new_indices, count)
+                    break
+                under = (cell, clusters, new_indices, count)
+        best = under if under is not None else over
+        if under is not None and over is not None and under[0] > over[0]:
+            # Bisect the bracket for the largest cluster count at or below the
+            # target, so the delivered ratio matches the request.
+            low_cell = over[0]
+            high_cell = under[0]
+            for _attempt in range(12):
+                if high_cell - low_cell <= high_cell * 1e-3:
+                    break
+                middle = (low_cell + high_cell) * 0.5
+                middle_count, middle_clusters, middle_indices = _cluster_pass(middle)
+                if middle_count <= target:
+                    high_cell = middle
+                    best = (middle, middle_clusters, middle_indices, middle_count)
+                else:
+                    low_cell = middle
 
-    _cell, clusters, new_indices = best
+    clusters, new_indices = best[1], best[2]
     new_count = len(clusters)
     if new_count >= len(verts):
         return mesh
@@ -1216,18 +1237,15 @@ def write_dff_with_budget(
         return build_dff_bytes(candidate, rw_version)
 
     estimated = _estimate(current)
-    data = _build(current) if estimated <= max_size_bytes else None
+    over_ratio = None
     attempts = 0
-    while (
-        (len(data) if data is not None else estimated) > max_size_bytes
-        and attempts < 12
-    ):
+    while estimated > max_size_bytes and attempts < 12:
         # DFF size tracks the vertex and triangle counts, so scale the budget
         # ratio by how far over the limit the last attempt landed. The estimate
         # mirrors the serialized size exactly, so rejected decimations never
         # need to pack bytes.
-        current_size = len(data) if data is not None else estimated
-        shortfall = max_size_bytes / float(current_size)
+        over_ratio = ratio
+        shortfall = max_size_bytes / float(estimated)
         ratio *= min(max(shortfall * 0.92, 0.25), 0.95)
         if ratio * original_count < 3:
             break
@@ -1237,13 +1255,31 @@ def write_dff_with_budget(
         current = candidate
         attempts += 1
         estimated = _estimate(current)
-        if estimated <= max_size_bytes:
-            data = _build(current)
-        else:
-            data = None
 
-    if data is None:
-        data = _build(current)
+    # One pass can land well under the ceiling when the size/vertex curve is
+    # steep, which throws away mesh quality for nothing. Climb back toward the
+    # budget with estimate-only bisection: no packing and no disk writes until
+    # the best ratio is known.
+    if (
+        over_ratio is not None
+        and estimated <= max_size_bytes
+        and estimated < max_size_bytes * 0.78
+        and over_ratio > ratio
+    ):
+        for _attempt in range(3):
+            if over_ratio - ratio <= 1e-6:
+                break
+            middle = (ratio + over_ratio) * 0.5
+            candidate = decimate_mesh_simple(mesh, middle)
+            if len(candidate.vertices) >= len(current.vertices):
+                break
+            candidate_estimate = _estimate(candidate)
+            if candidate_estimate <= max_size_bytes:
+                ratio, current, estimated = middle, candidate, candidate_estimate
+            else:
+                over_ratio = middle
+
+    data = _build(current)
 
     if len(data) > max_size_bytes:
         warnings.append(
