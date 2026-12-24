@@ -78,10 +78,14 @@ from .ped_rig import (
     SA_BONE_COUNT,
     SA_SKELETON,
     PedRig,
+    SaSkeleton,
     compute_ped_rig,
     serialize_inverse_bind_matrix,
 )
 from .txd_writer import sanitize_rw_name
+
+# Frame the rigged Atomic points at: retail ped DFFs use the Pelvis (frame 2).
+_SA_PED_ATOMIC_FRAME = 2
 
 # Geometry flags used by stock SA ped skins: positions, textured, normals,
 # light and one explicit UV set (bit 16), with no prelit colour block.
@@ -581,7 +585,10 @@ def _build_rigged_geometry(mesh: MeshData, rw_version: int, rig: PedRig) -> byte
     face_material_count = max(1, len(mesh.materials))
     triangles: list[tuple[int, int, int, int]] = []
     append_triangle = triangles.append
-    for face in mesh.faces:
+    # The fit may have reversed the winding when it mirrored the source axes, so
+    # the rig's face list is authoritative for rigged geometry.
+    source_faces = rig.faces if rig.faces is not None else mesh.faces
+    for face in source_faces:
         if len(face) < 4:
             continue
         v0, v1, v2, material = face[0], face[1], face[2], face[3]
@@ -701,19 +708,23 @@ def _build_rigged_geometry(mesh: MeshData, rw_version: int, rig: PedRig) -> byte
     return _raw_chunk(RW_GEOMETRY, b"".join(parts), rw_version)
 
 
-def _build_rigged_frame_list(rw_version: int) -> bytes:
+def _build_rigged_frame_list(
+    rw_version: int, skeleton: SaSkeleton = SA_SKELETON
+) -> bytes:
     """33-frame hierarchy: unnamed root plus the 32 HAnim bones.
 
     Every bone frame carries the real local rest matrix (rotation and offset)
-    rather than an identity 3x3, because ``.ifp`` quaternions compose against
-    the bone-local rest rotation and identity frames lay the ped out sideways.
+    from *skeleton* rather than an identity 3x3, because ``.ifp`` quaternions
+    compose against the bone-local rest rotation and identity frames lay the ped
+    out sideways. A fitted rig passes its own skeleton so the FrameList and the
+    ``SkinPLG`` matrices describe the same body.
     """
     frames = bytearray()
     # Frame 0: unnamed scene root at origin, parent -1, matflag 0x00020003.
     frames += _pack_floats((1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0))
     frames += struct.pack("<iI", -1, 0x00020003)
     for index, bone in enumerate(SA_BONES):
-        local = SA_SKELETON.local_matrices[index]
+        local = skeleton.local_matrices[index]
         frames += _pack_floats(
             (
                 local[0], local[1], local[2],
@@ -764,8 +775,16 @@ def _build_rigged_frame_list(rw_version: int) -> bytes:
 
 
 def _build_rigged_atomic(rw_version: int) -> bytes:
+    """Atomic pointing at the Pelvis frame, exactly like retail ``ballas1.dff``.
+
+    Stock ped DFFs set ``atomic.frame == 2``. Their ``SkinPLG`` matrices are then
+    ``world_atomic @ inverse(FrameList world k)``, which is ``inverse(bind world
+    k)`` because the Pelvis bind world is the identity.
+    """
     struct_chunk = _raw_chunk(
-        RW_STRUCT, struct.pack("<IIII", 0, 0, RPATOMIC_SA_DEFAULT, 0), rw_version
+        RW_STRUCT,
+        struct.pack("<IIII", _SA_PED_ATOMIC_FRAME, 0, RPATOMIC_SA_DEFAULT, 0),
+        rw_version,
     )
     right_to_render = _raw_chunk(
         RW_RIGHT_TO_RENDER, struct.pack("<II", RW_SKIN_PLG, 1), rw_version
@@ -941,7 +960,7 @@ def build_dff_bytes(
         )
         payload = bytearray()
         payload += _raw_chunk(RW_STRUCT, struct.pack("<III", 1, 0, 0), rw_version)
-        payload += _build_rigged_frame_list(rw_version)
+        payload += _build_rigged_frame_list(rw_version, rig.skeleton)
         payload += geometry_list
         payload += _build_rigged_atomic(rw_version)
         payload += _raw_chunk(RW_EXTENSION, b"", rw_version)

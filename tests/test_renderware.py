@@ -99,13 +99,37 @@ from janeconverter.renderware.geometry_layout import (
     has_surface_properties,
 )
 from janeconverter.renderware.ped_rig import (
+    BONE_HEAD,
+    BONE_L_CALF,
+    BONE_L_FINGER,
+    BONE_L_FINGER01,
+    BONE_L_FOOT,
+    BONE_L_FOREARM,
+    BONE_L_HAND,
+    BONE_L_THIGH,
+    BONE_L_TOE,
+    BONE_L_UPPERARM,
+    BONE_PELVIS,
+    BONE_R_CALF,
+    BONE_R_FINGER,
+    BONE_R_FINGER01,
+    BONE_R_FOOT,
+    BONE_R_FOREARM,
+    BONE_R_HAND,
+    BONE_R_THIGH,
+    BONE_R_TOE,
+    BONE_R_UPPERARM,
+    BONE_SPINE1,
     SA_BONES,
     SA_BONE_COUNT,
+    SA_GROUND_X,
     SA_SKELETON,
+    SA_STOCK_LOCAL_ROTATIONS,
+    SA_TARGET_HEIGHT,
     build_sa_ped_rig,
     compute_ped_rig,
+    invert_rigid_matrix,
     map_pmx_bones_to_sa,
-    matmul3,
     matmul4,
 )
 
@@ -3127,7 +3151,13 @@ def test_map_pmx_bones_to_sa_jp_and_en():
         ("Neck", 4),
         ("Head", 5),
         ("Jaw", 6),
-        ("Clavicle", 9),
+        # A side-less limb name no longer defaults to the left side: the ladder
+        # refuses to guess, the bone has no mapped ancestor, and the keyword
+        # fallback lands on Spine1. Guessing LEFT welded right-side bones to the
+        # left arm on retail rigs, so the ambiguity is now explicit.
+        ("Clavicle", 3),
+        ("UpperArm", 3),
+        ("Hand", 3),
         ("L Clavicle", 9),
         ("R Clavicle", 15),
         ("L UpperArm", 10),
@@ -3176,6 +3206,67 @@ def test_map_pmx_bones_walks_unmapped_children_to_sa_ancestors():
     assert alt_mapped == [5, 1, 3]
 
 
+# Back accessories ride the upper spine. A wing, cape or flutter ribbon used to
+# fall through to a finger bone whenever the name happened to contain a finger
+# word ("wing" + "_01_" + a side prefix), which welded an entire wing sheet to
+# one hand and tore the model apart in SA-MP.
+@pytest.mark.parametrize(
+    "name",
+    [
+        "はばたき全親",
+        "羽ばたき親",
+        "fluttering master",
+        "FlutterMaster",
+        "Skn_L_WingA_01_1",
+        "Skn_R_WingA_01_1",
+        "WingA",
+        "cape",
+        "Cape_L",
+        "feather",
+        "Feather_R_02",
+    ],
+)
+def test_back_accessories_map_to_the_upper_spine(name):
+    mapped = map_pmx_bones_to_sa([name])
+    assert mapped == [BONE_SPINE1], name
+    assert BONE_L_FINGER not in mapped
+    assert BONE_R_FINGER not in mapped
+    assert BONE_L_FINGER01 not in mapped
+    assert BONE_R_FINGER01 not in mapped
+
+
+# Short limb and finger words ("arm", "leg", "ring") must not fire inside longer
+# words that merely contain them.
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [("garment", BONE_SPINE1), ("allegro", BONE_SPINE1), ("earring", BONE_HEAD)],
+)
+def test_accessory_names_never_match_limb_or_finger_bones(name, expected):
+    mapped = map_pmx_bones_to_sa([name])
+    assert mapped == [expected], name
+    limb_or_finger = {
+        BONE_L_UPPERARM,
+        BONE_R_UPPERARM,
+        BONE_L_FOREARM,
+        BONE_R_FOREARM,
+        BONE_L_HAND,
+        BONE_R_HAND,
+        BONE_L_FINGER,
+        BONE_R_FINGER,
+        BONE_L_FINGER01,
+        BONE_R_FINGER01,
+        BONE_L_THIGH,
+        BONE_R_THIGH,
+        BONE_L_CALF,
+        BONE_R_CALF,
+        BONE_L_FOOT,
+        BONE_R_FOOT,
+        BONE_L_TOE,
+        BONE_R_TOE,
+    }
+    assert not limb_or_finger & set(mapped), name
+
+
 def test_canonical_sa_bone_table_and_inverse_bind_matrices():
     expected = [
         (1, 0, 0, "Root", 0x00),
@@ -3202,11 +3293,13 @@ def test_canonical_sa_bone_table_and_inverse_bind_matrices():
         (22, 4, 302, "L breast", 0x03),
         (23, 4, 301, "R breast", 0x01),
         (24, 3, 201, "Belly", 0x01),
-        (25, 3, 41, "L Thigh", 0x02),
+        # Retail ballas1.dff parents both thighs to the Pelvis (frame 2), not to
+        # the Spine. Every stock ped folds the legs straight off the hips.
+        (25, 2, 41, "L Thigh", 0x02),
         (26, 25, 42, "L Calf", 0x00),
         (27, 26, 43, "L Foot", 0x00),
         (28, 27, 44, "L Toe0", 0x01),
-        (29, 3, 51, "R Thigh", 0x00),
+        (29, 2, 51, "R Thigh", 0x00),
         (30, 29, 52, "R Calf", 0x00),
         (31, 30, 53, "R Foot", 0x00),
         (32, 31, 54, "R Toe0", 0x01),
@@ -3218,39 +3311,38 @@ def test_canonical_sa_bone_table_and_inverse_bind_matrices():
     ] == expected
 
     positions = {bone.name: SA_SKELETON.positions[index] for index, bone in enumerate(SA_BONES)}
+    # Retail ballas1.dff rest pose in the Pelvis-bind space a stock ped uses:
+    # +X Up, +Y Forward, +Z Left. The Pelvis is the bind anchor at the origin,
+    # the head pivot sits above 0.6 on Up, and the sole plane is X = -0.999.
     assert positions["Root"] == pytest.approx((0.0, 0.0, 0.0))
-    assert positions["Pelvis"][2] == pytest.approx(0.0, abs=0.05)
-    assert positions["Head"][2] == pytest.approx(0.68, abs=0.05)
-    assert positions["L Foot"][2] == pytest.approx(-0.85, abs=0.05)
-    assert positions["L Toe0"][2] == pytest.approx(-0.92, abs=0.05)
-    for left, right in (
-        ("Bip01 L Clavicle", "Bip01 R Clavicle"),
-        ("L UpperArm", "R UpperArm"),
-        ("L Forearm", "R Forearm"),
-        ("L Hand", "R Hand"),
-        ("L Thigh", "R Thigh"),
-        ("L Calf", "R Calf"),
-        ("L Foot", "R Foot"),
-        ("L Toe0", "R Toe0"),
-        ("L breast", "R breast"),
-    ):
-        lx, ly, lz = positions[left]
-        rx, ry, rz = positions[right]
-        assert lx == pytest.approx(-rx, abs=1e-6)
-        assert ly == pytest.approx(ry, abs=1e-6)
-        assert lz == pytest.approx(rz, abs=1e-6)
+    assert positions["Pelvis"] == pytest.approx((0.0, 0.0, 0.0))
+    assert positions["Head"][0] > 0.6
+    assert positions["L Toe0"][0] < -0.9
+    assert positions["R Toe0"][0] < -0.9
+    assert positions["L Foot"][0] < -0.8
+    # The toe tip is in front of the ankle, which is what makes a ped walk
+    # forward instead of skating backwards.
+    assert positions["L Toe0"][1] > positions["L Foot"][1]
+    assert positions["R Toe0"][1] > positions["R Foot"][1]
+    # Left is +Z and right is -Z, so the two thighs sit on opposite sides of the
+    # Pelvis instead of both straddling it.
+    assert positions["L Thigh"][2] > 0.0
+    assert positions["R Thigh"][2] < 0.0
+    assert positions["L Thigh"][0] == pytest.approx(positions["R Thigh"][0], abs=1e-6)
 
     identity = (1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+    # A stock ped bind pair is rigid to well under float32 noise: the worst
+    # deviation over the whole 32 bone chain is ~9e-16.
+    worst = 0.0
     for index in range(SA_BONE_COUNT):
         world = SA_SKELETON.world_matrices[index]
         inverse = SA_SKELETON.inverse_bind_matrices[index]
-        product = matmul4(inverse, world)
-        for actual, wanted in zip(product, identity):
-            assert abs(actual - wanted) < 1e-5, index
-        # And the other order too (rigid transforms commute with their inverse).
-        product_reverse = matmul4(world, inverse)
-        for actual, wanted in zip(product_reverse, identity):
-            assert abs(actual - wanted) < 1e-5, index
+        product = matmul4(world, inverse)
+        worst = max(
+            worst,
+            max(abs(actual - wanted) for actual, wanted in zip(product, identity)),
+        )
+    assert worst < 1e-12
 
 
 def _is_identity_rotation(rotation) -> bool:
@@ -3324,61 +3416,84 @@ def test_rigged_frames_carry_gta_ped_bone_orientations():
     assert rotations[0] == pytest.approx((1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0))
     assert translations[0] == pytest.approx((0.0, 0.0, 0.0))
 
-    # The Root bone carries the verified stock emmet.dff axes: local X along
-    # world +Y, local Y along world +Z, local Z along world +X.
-    assert rotations[1] == pytest.approx(
-        (0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0)
+    # Every bone frame carries the exact retail ballas1.dff local rest rotation.
+    # The frame is not identity rotated: .ifp animation quaternions compose
+    # against the bone-local rest rotation, so a synthetic orientation lays the
+    # ped out sideways in SA-MP no matter how correct the bind matrices are.
+    for frame in range(1, 33):
+        assert rotations[frame] == pytest.approx(
+            SA_STOCK_LOCAL_ROTATIONS[frame - 1], abs=1e-5
+        ), frame
+
+    # Root and Pelvis both carry the retail cyclic permutation: local X along
+    # world +Z, local Y along world +X, local Z along world +Y.
+    cyclic = (0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0)
+    assert rotations[1] == pytest.approx(cyclic, abs=1e-5)
+    assert rotations[2] == pytest.approx(cyclic, abs=1e-5)
+
+    frames = {bone.name: index + 1 for index, bone in enumerate(SA_BONES)}
+    retail = {
+        bone.name: SA_STOCK_LOCAL_ROTATIONS[index]
+        for index, bone in enumerate(SA_BONES)
+    }
+
+    # Spine1 is an exact identity in the retail file. Spine is the one frame
+    # that is only near identity: ballas1.dff carries a 0.046 degree residual
+    # tilt on it, so 7.96e-4 off the diagonal, not float noise.
+    assert rotations[frames["Spine1"]] == pytest.approx(
+        (1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0), abs=1e-9
+    )
+    assert rotations[frames["Spine"]] == pytest.approx(
+        (1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0), abs=1e-3
     )
 
-    # A bone whose world orientation equals its parent's has an identity local
-    # matrix. That covers the ten leaves (Jaw, both brows, both finger tips,
-    # both breasts, Belly, both toes), which have no direction of their own and
-    # inherit, plus the vertical torso chain (Spine, Spine1, Neck), which aims
-    # its X axis at +Z exactly like Pelvis does. 19 of the 32 frames therefore
-    # carry a non-identity local rotation, and the ten leaves are a subset.
-    def frame_world_rotation(frame: int):
-        if frame == 0:
-            return (1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
-        world = SA_SKELETON.world_matrices[frame - 1]
-        return (
-            world[0], world[1], world[2],
-            world[4], world[5], world[6],
-            world[8], world[9], world[10],
-        )
+    # The head, neck, arms and legs all carry a real retail orientation: a neck
+    # leaning 16.5 degrees, a head tilted back 13.8, arms hanging out and down,
+    # thighs folded under the Pelvis and feet rolled to the sole plane.
+    for name in (
+        "Neck",
+        "Head",
+        "Jaw",
+        "Bip01 L Clavicle",
+        "Bip01 R Clavicle",
+        "L UpperArm",
+        "R UpperArm",
+        "L Forearm",
+        "R Forearm",
+        "L Hand",
+        "R Hand",
+        "L Thigh",
+        "R Thigh",
+        "L Calf",
+        "R Calf",
+        "L Foot",
+        "R Foot",
+        "L Toe0",
+        "R Toe0",
+    ):
+        assert rotations[frames[name]] == pytest.approx(retail[name], abs=1e-5), name
+        assert not _is_identity_rotation(rotations[frames[name]]), name
 
-    leaf_frames = {
-        index + 1
-        for index, bone in enumerate(SA_BONES)
-        if not any(other.parent_frame == bone.frame_index for other in SA_BONES)
-    }
-    assert len(leaf_frames) == 10
-    inherited = {
-        frame
-        for frame in range(1, 33)
-        if all(
-            abs(actual - wanted) < 1e-9
-            for actual, wanted in zip(
-                frame_world_rotation(frame), frame_world_rotation(parents[frame])
-            )
-        )
-    }
-    assert leaf_frames <= inherited
+    # Exactly one of the 32 frames is identity rotated (Spine1) and the other 31
+    # carry a real orientation, which is the retail split.
     oriented = [
         frame for frame in range(1, 33) if not _is_identity_rotation(rotations[frame])
     ]
-    assert {frame for frame in range(1, 33) if frame not in oriented} == inherited
-    assert len(oriented) == 19
+    assert oriented == [frame for frame in range(1, 33) if frame != frames["Spine1"]]
 
-    # Every bone's composed world rotation matches the 4x4 the skeleton holds.
+    # Every frame, anchored to the Atomic's frame (the Pelvis, frame 2), matches
+    # the 4x4 the skeleton holds. The Atomic points at the Pelvis, so the engine
+    # works in Pelvis-bind space and the raw FrameList worlds are not the bind
+    # worlds: world_frame2 is a rigid transform of its own.
+    pelvis_inverse = invert_rigid_matrix(worlds[2])
     for index in range(1, 33):
-        world = worlds[index]
+        anchored = matmul4(worlds[index], pelvis_inverse)
         expected = SA_SKELETON.world_matrices[index - 1]
-        assert world[0:3] == pytest.approx(expected[0:3], abs=1e-5)
-        assert world[4:7] == pytest.approx(expected[4:7], abs=1e-5)
-        assert world[8:11] == pytest.approx(expected[8:11], abs=1e-5)
+        assert anchored == pytest.approx(expected, abs=1e-5), index
 
-    # Stock ped bind matrices are never identity rotated: 32 out of 32 carry a
-    # real orientation, which is what stops SA-MP laying the ped out sideways.
+    # Stock ped bind matrices are never identity rotated except the Pelvis bind
+    # that the Atomic anchors on: 31 of the 32 carry a real orientation, which is
+    # what stops SA-MP laying the ped out sideways.
     bind_matrices = _skin_plg_bind_matrices(data)
     assert len(bind_matrices) == SA_BONE_COUNT
     rotated_binds = [
@@ -3392,33 +3507,39 @@ def test_rigged_frames_carry_gta_ped_bone_orientations():
             )
         )
     ]
-    assert len(rotated_binds) == SA_BONE_COUNT
+    assert rotated_binds == [
+        index for index in range(SA_BONE_COUNT) if index != BONE_PELVIS
+    ]
 
-    # Every written frame and its serialized bind matrix cancel out.
+    # Every written frame and its serialized bind matrix cancel out once the
+    # frame is anchored to the Pelvis, which is the space SkinPLG is written in.
     for index in range(SA_BONE_COUNT):
         restored = list(bind_matrices[index])
         restored[15] = 1.0
-        assert matmul4(worlds[index + 1], restored) == pytest.approx(identity, abs=1e-4)
+        anchored = matmul4(worlds[index + 1], pelvis_inverse)
+        assert matmul4(anchored, restored) == pytest.approx(identity, abs=1e-4), index
 
-    # L UpperArm's local X axis points at L Forearm, so an animation that swings
-    # the arm rotates about the elbow the way the stock skeleton does.
-    upper_arm = next(index for index, bone in enumerate(SA_BONES) if bone.name == "L UpperArm")
-    forearm = next(index for index, bone in enumerate(SA_BONES) if bone.name == "L Forearm")
-    origin = SA_SKELETON.positions[upper_arm]
-    target = SA_SKELETON.positions[forearm]
-    delta = (target[0] - origin[0], target[1] - origin[1], target[2] - origin[2])
-    length = math.sqrt(delta[0] ** 2 + delta[1] ** 2 + delta[2] ** 2)
-    direction = (delta[0] / length, delta[1] / length, delta[2] / length)
-    axis_x = worlds[upper_arm + 1][0:3]
-    assert sum(a * b for a, b in zip(axis_x, direction)) > 0.99
+    # The bind anchor is the Pelvis frame itself, so its matrix is exactly the
+    # identity and the Root slot carries the retail padding bind.
+    pelvis_bind = list(bind_matrices[BONE_PELVIS])
+    assert pelvis_bind[15] == 0.0  # the stock fourth column / homogeneous quirk
+    pelvis_bind[15] = 1.0
+    assert pelvis_bind == pytest.approx(identity, abs=1e-5)
+    root_bind = list(bind_matrices[0])
+    assert root_bind[15] == 0.0
+    root_bind[15] = 1.0
+    assert root_bind == pytest.approx(SA_SKELETON.local_matrices[BONE_PELVIS], abs=1e-5)
 
 
 def test_compute_ped_rig_keeps_already_sa_scale_mesh_untouched():
+    # Retail Pelvis-bind space: +X Up, +Y Forward, +Z Left. A mesh that already
+    # sits there (soles on SA_GROUND_X, Pelvis on the origin, 1.87 m tall) must
+    # come through byte for byte.
     vertices = [
-        (-0.2, 0.0, -0.92),
-        (0.2, 0.0, -0.92),
-        (0.2, 0.0, 0.83),
-        (-0.2, 0.0, 0.83),
+        (SA_GROUND_X, -0.2, -0.2),
+        (SA_GROUND_X, 0.2, -0.2),
+        (SA_GROUND_X + SA_TARGET_HEIGHT, 0.2, 0.2),
+        (SA_GROUND_X + SA_TARGET_HEIGHT, -0.2, 0.2),
     ]
     mesh = MeshData(
         name="sa_scale",
@@ -3431,6 +3552,9 @@ def test_compute_ped_rig_keeps_already_sa_scale_mesh_untouched():
     rig = compute_ped_rig(mesh)
     assert rig.fitted is False
     assert rig.vertices == vertices
+    assert rig.faces == mesh.faces
+    # The retail skeleton is the bind anchor, so its Pelvis sits on the origin.
+    assert rig.skeleton.positions[BONE_PELVIS] == pytest.approx((0.0, 0.0, 0.0))
     for indices_row, weights_row in zip(rig.bone_indices, rig.bone_weights):
         assert all(0 <= bone < 32 for bone in indices_row)
         assert sum(weights_row) == pytest.approx(1.0)
@@ -3448,9 +3572,12 @@ def test_compute_ped_rig_fits_tall_mmd_scale_mesh():
     )
     rig = compute_ped_rig(mesh)
     assert rig.fitted is True
-    zs = [vertex[2] for vertex in rig.vertices]
-    assert max(zs) - min(zs) == pytest.approx(1.75, abs=1e-3)
-    assert min(zs) == pytest.approx(-0.92, abs=1e-3)
+    # Up is X in retail Pelvis-bind space, so the 20 unit Z-up mesh is rescaled
+    # onto the retail 1.87 m body with its soles on SA_GROUND_X.
+    xs = [vertex[0] for vertex in rig.vertices]
+    assert max(xs) - min(xs) == pytest.approx(SA_TARGET_HEIGHT, abs=1e-3)
+    assert min(xs) == pytest.approx(SA_GROUND_X, abs=1e-3)
+    assert rig.vertices[2][0] == pytest.approx(SA_GROUND_X + SA_TARGET_HEIGHT, abs=1e-3)
     assert len(rig.bone_indices) == mesh.vertex_count
     for weights_row in rig.bone_weights:
         assert sum(weights_row) == pytest.approx(1.0)
@@ -3467,9 +3594,153 @@ def test_compute_ped_rig_rotates_y_up_mmd_mesh_to_z_up():
     )
     rig = compute_ped_rig(mesh)
     assert rig.fitted is True
-    zs = [vertex[2] for vertex in rig.vertices]
-    assert max(zs) - min(zs) == pytest.approx(1.75, abs=1e-3)
-    assert min(zs) == pytest.approx(-0.92, abs=1e-3)
+    # The Y-up source is mapped onto the retail frame: +Y Up becomes +X, so the
+    # vertex at y = 0.9 is the crown and y = -0.85 the sole plane.
+    xs = [vertex[0] for vertex in rig.vertices]
+    assert max(xs) - min(xs) == pytest.approx(SA_TARGET_HEIGHT, abs=1e-3)
+    assert min(xs) == pytest.approx(SA_GROUND_X, abs=1e-3)
+    assert rig.vertices[3][0] == pytest.approx(max(xs))
+    assert rig.vertices[0][0] == pytest.approx(min(xs))
+    # Source +X is Left, so it becomes retail +Z and stays on its own side.
+    assert rig.vertices[1][2] > 0.0
+    assert rig.vertices[2][2] < 0.0
+
+
+def _outward_fraction(vertices, normals, faces) -> float:
+    """Share of triangles whose geometric normal agrees with their vertex normals."""
+    if not faces:
+        return 1.0
+    agree = 0
+    for face in faces:
+        a, b, c = face[0], face[1], face[2]
+        ax, ay, az = vertices[a]
+        bx, by, bz = vertices[b]
+        cx, cy, cz = vertices[c]
+        ux, uy, uz = bx - ax, by - ay, bz - az
+        vx, vy, vz = cx - ax, cy - ay, cz - az
+        nx = uy * vz - uz * vy
+        ny = uz * vx - ux * vz
+        nz = ux * vy - uy * vx
+        length = math.sqrt(nx * nx + ny * ny + nz * nz)
+        if length < 1e-12:
+            continue
+        nx, ny, nz = nx / length, ny / length, nz / length
+        total = 0.0
+        for corner in (a, b, c):
+            normal = normals[corner]
+            total += nx * normal[0] + ny * normal[1] + nz * normal[2]
+        if total > 0.0:
+            agree += 1
+    return agree / len(faces)
+
+
+def _oriented_y_up_tetra():
+    """Y-up convex tetra, outward wound, with exact per-face outward normals."""
+    corners = [
+        (0.4, 0.8, 0.4),
+        (0.4, -0.8, -0.4),
+        (-0.4, 0.8, -0.4),
+        (-0.4, -0.8, 0.4),
+    ]
+    faces = [(0, 1, 2), (0, 3, 1), (0, 2, 3), (1, 3, 2)]
+    vertices: list[tuple[float, float, float]] = []
+    normals: list[tuple[float, float, float]] = []
+    triangles: list[tuple[int, int, int, int]] = []
+    for a, b, c in faces:
+        va, vb, vc = corners[a], corners[b], corners[c]
+        u = (vb[0] - va[0], vb[1] - va[1], vb[2] - va[2])
+        w = (vc[0] - va[0], vc[1] - va[1], vc[2] - va[2])
+        n = (
+            u[1] * w[2] - u[2] * w[1],
+            u[2] * w[0] - u[0] * w[2],
+            u[0] * w[1] - u[1] * w[0],
+        )
+        length = math.sqrt(n[0] ** 2 + n[1] ** 2 + n[2] ** 2)
+        normal = (n[0] / length, n[1] / length, n[2] / length)
+        base = len(vertices)
+        vertices.extend([va, vb, vc])
+        normals.extend([normal, normal, normal])
+        triangles.append((base, base + 1, base + 2, 0))
+    return vertices, normals, triangles
+
+
+def test_ped_fit_flips_triangle_winding_when_it_mirrors_the_source_axes():
+    vertices, normals, faces = _oriented_y_up_tetra()
+    mesh = MeshData(
+        name="tetra",
+        vertices=list(vertices),
+        normals=list(normals),
+        uvs=[(0.0, 0.0)] * len(vertices),
+        faces=list(faces),
+        materials=[MeshMaterial(name="Mat")],
+    )
+    # The fixture is outward as authored in Y-up source space.
+    assert _outward_fraction(vertices, normals, faces) == pytest.approx(1.0)
+
+    rig = compute_ped_rig(mesh)
+    assert rig.fitted is True
+    # The Y-up map reflects the source (determinant -1), so every triangle has
+    # to come back with its last two corners exchanged: (a, b, c) -> (a, c, b).
+    assert rig.faces == [(a, c, b, material) for a, b, c, material in faces]
+    # That swap is what keeps the surface facing outward after the mirror.
+    assert _outward_fraction(rig.vertices, rig.normals, rig.faces) > 0.99
+    # Without it the very same fit would be inside out.
+    assert _outward_fraction(rig.vertices, rig.normals, faces) == pytest.approx(0.0)
+
+
+def test_pmx_with_giant_back_wings_still_pins_the_pelvis_to_the_origin():
+    # A Y-up MMD / PMX ped whose wings reach 5.8 m behind the back. Bounding box
+    # or vertex-centre fitting would shove the whole body forward until the wing
+    # span balanced out; the Pelvis bone has to stay the anchor instead.
+    mesh = MeshData(
+        name="winged",
+        vertices=[
+            (0.0, 0.0, 0.0),  # sole
+            (0.0, 0.9, 0.0),  # exactly on the Pelvis pivot
+            (0.0, 1.6, 0.0),  # crown
+            (0.0, 1.2, 5.8),  # wing tip, 5.8 m behind the back
+        ],
+        normals=[(0.0, 0.0, 1.0)] * 4,
+        uvs=[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)],
+        faces=[(0, 1, 2, 0), (1, 2, 3, 0)],
+        materials=[MeshMaterial(name="Mat")],
+        bone_names=[
+            "全ての親",
+            "センター",
+            "上半身",
+            "上半身2",
+            "首",
+            "頭",
+            "左足",
+            "右足",
+            "はばたき全親",
+        ],
+        bone_parents=[-1, 0, 1, 2, 3, 4, 1, 1, 3],
+        bone_positions=[
+            (0.0, 0.9, 0.0),
+            (0.0, 0.9, 0.0),
+            (0.0, 1.05, 0.0),
+            (0.0, 1.2, 0.0),
+            (0.0, 1.4, 0.0),
+            (0.0, 1.5, 0.0),
+            (0.08, 0.9, 0.0),
+            (-0.08, 0.9, 0.0),
+            (0.0, 1.2, 5.8),
+        ],
+    )
+    rig = compute_ped_rig(mesh)
+    assert rig.fitted is True
+    # The Pelvis is the bind anchor, so it stays on the origin and so does the
+    # vertex sitting on it: zero forward shift, zero lateral shift.
+    assert rig.skeleton.positions[BONE_PELVIS] == pytest.approx((0.0, 0.0, 0.0))
+    assert rig.vertices[1] == pytest.approx((0.0, 0.0, 0.0), abs=1e-9)
+    # The sole still lands on the retail sole plane, so the wings cannot stretch
+    # the body to make room for themselves either.
+    xs = [vertex[0] for vertex in rig.vertices]
+    assert min(xs) == pytest.approx(SA_GROUND_X, abs=1e-6)
+    # And the wing really is behind the body: source +Z (the MMD back direction)
+    # becomes retail -Y, which is behind a ped because +Y is Forward.
+    assert rig.vertices[3][1] < -5.0
 
 
 def test_decimate_mesh_simple_preserves_bone_weights_and_metadata():
@@ -3571,35 +3842,29 @@ def _assert_samp_skin_layout(data: bytes):
         (1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
     )
     assert local_positions[0] == pytest.approx((0.0, 0.0, 0.0))
-    world_positions = [(0.0, 0.0, 0.0)]
-    world_rotations = [(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)]
+    frame_worlds = [
+        (1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+    ]
     for index, bone in enumerate(SA_BONES, start=1):
         assert frame_parents[index] == bone.parent_frame
         assert frame_flags[index] == 0x00000003
-        parent_world = world_positions[bone.parent_frame]
-        parent_rotation = world_rotations[bone.parent_frame]
         local = local_positions[index]
-        # Row vectors: a local offset reaches world space through the parent
-        # rotation, so the composing matrices are not addition-only.
-        rotated = (
-            local[0] * parent_rotation[0]
-            + local[1] * parent_rotation[3]
-            + local[2] * parent_rotation[6],
-            local[0] * parent_rotation[1]
-            + local[1] * parent_rotation[4]
-            + local[2] * parent_rotation[7],
-            local[0] * parent_rotation[2]
-            + local[1] * parent_rotation[5]
-            + local[2] * parent_rotation[8],
+        rotation = frame_rotations[index]
+        local_matrix = (
+            rotation[0], rotation[1], rotation[2], 0.0,
+            rotation[3], rotation[4], rotation[5], 0.0,
+            rotation[6], rotation[7], rotation[8], 0.0,
+            local[0], local[1], local[2], 1.0,
         )
-        world = (
-            parent_world[0] + rotated[0],
-            parent_world[1] + rotated[1],
-            parent_world[2] + rotated[2],
-        )
-        world_positions.append(world)
-        world_rotations.append(matmul3(frame_rotations[index], parent_rotation))
-        assert world == pytest.approx(SA_SKELETON.positions[index - 1], abs=1e-5)
+        # Row vectors: local @ parent, so an offset reaches world space through
+        # the parent rotation and the composition is not addition-only.
+        frame_worlds.append(tuple(matmul4(local_matrix, frame_worlds[bone.parent_frame])))
+
+    # Root and Pelvis carry the retail cyclic permutation, and the Pelvis local
+    # matrix is offset inside it, so the raw frame worlds are not the bind
+    # worlds: the Pelvis anchor (frame 2) is what every bind is written against.
+    assert frame_rotations[1] == pytest.approx(SA_STOCK_LOCAL_ROTATIONS[0], abs=1e-5)
+    assert frame_rotations[2] == pytest.approx(SA_STOCK_LOCAL_ROTATIONS[1], abs=1e-5)
 
     frame_extensions = frame_children[1:]
     assert len(frame_extensions) == 33
@@ -3716,35 +3981,29 @@ def _assert_samp_skin_layout(data: bytes):
     matrices = struct.unpack_from(f"<{32 * 16}f", skin, position)
     position += matrices_size
     identity = (1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+    # The Atomic points at the Pelvis (frame 2, asserted below), so SkinPLG is
+    # written in Pelvis-bind space and every bind is anchored to that frame, not
+    # to the scene root. Frame 2 is therefore the identity anchor itself.
+    pelvis_inverse = invert_rigid_matrix(frame_worlds[2])
     for bone_index in range(32):
         matrix = matrices[bone_index * 16 : (bone_index + 1) * 16]
         assert matrix[3] == 0.0
         assert matrix[7] == 0.0
         assert matrix[11] == 0.0
         assert matrix[15] == 0.0
-        # The bind 3x3 is the transpose of the bone's world rotation. Stock ped
-        # bind matrices are never identity rotated, and the frames above have to
-        # agree with them or the engine skins against the wrong rest pose.
-        bone_rotation = world_rotations[bone_index + 1]
-        assert matrix[0:3] == pytest.approx(
-            (bone_rotation[0], bone_rotation[3], bone_rotation[6]), abs=1e-5
-        )
-        assert matrix[4:7] == pytest.approx(
-            (bone_rotation[1], bone_rotation[4], bone_rotation[7]), abs=1e-5
-        )
-        assert matrix[8:11] == pytest.approx(
-            (bone_rotation[2], bone_rotation[5], bone_rotation[8]), abs=1e-5
-        )
         # Restoring the homogeneous element gives the true rigid inverse, so the
-        # bone's world matrix and its bind matrix have to cancel out.
+        # Pelvis-anchored frame world and its bind matrix have to cancel out.
         restored = list(matrix)
         restored[15] = 1.0
-        product = matmul4(SA_SKELETON.world_matrices[bone_index], restored)
-        assert product == pytest.approx(identity, abs=1e-4)
-        # Translation is minus the bone's world origin through the bind rotation.
-        assert matrix[12:15] == pytest.approx(
-            SA_SKELETON.inverse_bind_matrices[bone_index][12:15], abs=1e-5
-        )
+        anchored = matmul4(frame_worlds[bone_index + 1], pelvis_inverse)
+        assert invert_rigid_matrix(restored) == pytest.approx(anchored, abs=1e-5), bone_index
+        assert matmul4(anchored, restored) == pytest.approx(identity, abs=1e-4)
+    # Root owns no geometry: its bind matrix is the retail padding bind and no
+    # vertex may reference it.
+    assert 0 not in used_bones
+    for slot in range(indices_size):
+        if vertex_weights[slot] > 0.0:
+            assert vertex_indices[slot] != 0
     assert position + 12 == len(skin)
     assert skin[position:] == b"\x00" * 12
 
@@ -3755,7 +4014,8 @@ def _assert_samp_skin_layout(data: bytes):
         _packed_chunks(data, clump_children[3][1], clump_children[3][2])
     )
     assert [entry[0] for entry in atomic_children] == [RW_STRUCT, RW_EXTENSION]
-    assert struct.unpack_from("<IIII", data, atomic_children[0][1]) == (0, 0, 5, 0)
+    # Retail ballas1.dff points its Atomic at frame 2, the Pelvis.
+    assert struct.unpack_from("<IIII", data, atomic_children[0][1]) == (2, 0, 5, 0)
     right_children = list(
         _packed_chunks(data, atomic_children[1][1], atomic_children[1][2])
     )
@@ -3794,9 +4054,10 @@ def test_samp_skin_pmx_conversion_roundtrip(tmp_path):
     vertex_count, triangle_count, used_bones = _assert_samp_skin_layout(data)
     assert vertex_count == 6
     assert triangle_count == 2
-    # PMX bones mapped onto SA indices: Root, Pelvis, Spine, Spine1, Neck, Head
-    # (the hair bone walks to Head; the negative-index vertex falls back to Head).
-    assert used_bones == [0, 1, 2, 3, 4, 5]
+    # PMX bones mapped onto SA indices: Pelvis, Spine, Spine1, Neck, Head (the
+    # hair bone walks to Head; the negative-index vertex falls back to Head).
+    # Root is slot 0 and never weighted: its bind matrix is retail padding.
+    assert used_bones == [1, 2, 3, 4, 5]
 
 
 @pytest.mark.usefixtures("no_blender")
@@ -3848,9 +4109,11 @@ def test_samp_skin_obj_fallback_weights_and_budget(tmp_path):
     mesh = parse_obj_file(str(obj_path))
     rig = compute_ped_rig(mesh)
     assert rig.fitted is True
-    zs = [vertex[2] for vertex in rig.vertices]
-    assert max(zs) - min(zs) == pytest.approx(1.75, abs=1e-3)
-    assert min(zs) == pytest.approx(-0.92, abs=1e-3)
+    # Up is X in retail Pelvis-bind space, so the 20 unit Z-up OBJ is rescaled
+    # onto the retail 1.87 m body with its soles on SA_GROUND_X.
+    xs = [vertex[0] for vertex in rig.vertices]
+    assert max(xs) - min(xs) == pytest.approx(SA_TARGET_HEIGHT, abs=1e-3)
+    assert min(xs) == pytest.approx(SA_GROUND_X, abs=1e-3)
     for indices_row, weights_row in zip(rig.bone_indices, rig.bone_weights):
         assert all(0 <= bone < 32 for bone in indices_row)
         assert sum(weights_row) == pytest.approx(1.0)
