@@ -8,6 +8,9 @@ import { RenderWareConverterView } from "./RenderWareConverterView";
 const bridge = vi.hoisted(() => ({
   choose3dModelFile: vi.fn(),
   choose3dModelFolder: vi.fn(),
+  choose3dModelFiles: vi.fn(),
+  chooseFolder: vi.fn(),
+  rwDiscoverBatchSources: vi.fn(),
   chooseRwFile: vi.fn(),
   rwDetectBlender: vi.fn(),
   rwInspect: vi.fn(),
@@ -68,6 +71,10 @@ describe("RenderWareConverterView", () => {
     document.body.appendChild(container);
     vi.clearAllMocks();
     bridge.rwDetectBlender.mockResolvedValue(readyBlender);
+    // Defaults for the batch bridge surface so an unset mock never leaks a
+    // stale implementation from an earlier test into the single-model flow.
+    bridge.choose3dModelFiles.mockResolvedValue([]);
+    bridge.rwDiscoverBatchSources.mockImplementation(async (path: string) => [path]);
   });
 
   it("renders the 3D dropzone, budget control and target preset", async () => {
@@ -669,5 +676,207 @@ describe("RenderWareConverterView", () => {
       button.textContent?.includes("Convert to DFF / TXD"),
     ) as HTMLButtonElement | undefined;
     expect(convertBtn?.disabled).toBe(false);
+  });
+
+  it("queues two multi-selected models and converts both sequentially", async () => {
+    bridge.choose3dModelFiles.mockResolvedValue([
+      "D:\\Projects\\hero.pmx",
+      "D:\\Projects\\rival.pmx",
+    ]);
+    bridge.rwConvert.mockImplementation(async (source: string) => ({
+      success: true,
+      inputPath: source,
+      dffPath: source.replace(/\.pmx$/i, ".dff"),
+      txdPath: source.replace(/\.pmx$/i, ".txd"),
+      dffSizeBytes: 1000000,
+      txdSizeBytes: 400000,
+      maxSizeBytes: 3355443,
+      withinSizeBudget: true,
+      vertexCount: 4000,
+      triangleCount: 3000,
+      textureCount: 4,
+      decimationRatio: 0.7,
+      textureMaxDim: 512,
+      backendUsed: "blender-mmd_tools",
+      preset: "gtasa",
+      verified: true,
+      previewVerified: true,
+      warnings: [],
+      error: null,
+    }));
+
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(<RenderWareConverterView onStatus={vi.fn()} />);
+    });
+
+    const browseBtn = Array.from(container.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("Browse 3D model"),
+    );
+    await act(async () => {
+      browseBtn?.click();
+    });
+
+    expect(bridge.choose3dModelFiles).toHaveBeenCalledTimes(1);
+    expect(container.textContent).toContain("Batch queue (2 models)");
+    expect(container.textContent).toContain("hero.pmx");
+    expect(container.textContent).toContain("rival.pmx");
+    expect(container.textContent).toContain("Convert 2 models to DFF / TXD");
+
+    const batchBtn = Array.from(container.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("Convert 2 models"),
+    ) as HTMLButtonElement | undefined;
+    await act(async () => {
+      batchBtn?.click();
+    });
+
+    expect(bridge.rwConvert).toHaveBeenCalledTimes(2);
+    expect(bridge.rwConvert).toHaveBeenNthCalledWith(
+      1,
+      "D:\\Projects\\hero.pmx",
+      undefined,
+      3.2,
+      undefined,
+      true,
+      "gtasa",
+    );
+    expect(bridge.rwConvert).toHaveBeenNthCalledWith(
+      2,
+      "D:\\Projects\\rival.pmx",
+      undefined,
+      3.2,
+      undefined,
+      true,
+      "gtasa",
+    );
+    expect(container.textContent).toContain("2 of 2 converted");
+  });
+
+  it("expands a parent folder into a three item batch via rwDiscoverBatchSources", async () => {
+    bridge.choose3dModelFolder.mockResolvedValue("D:\\Projects\\Pack");
+    bridge.rwDiscoverBatchSources.mockResolvedValue([
+      "D:\\Projects\\Pack\\a_hero.zip",
+      "D:\\Projects\\Pack\\b_rival.zip",
+      "D:\\Projects\\Pack\\Miku",
+    ]);
+
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(<RenderWareConverterView onStatus={vi.fn()} />);
+    });
+
+    const folderBtn = Array.from(container.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("Choose folder"),
+    );
+    await act(async () => {
+      folderBtn?.click();
+    });
+
+    expect(bridge.rwDiscoverBatchSources).toHaveBeenCalledWith("D:\\Projects\\Pack");
+    expect(container.textContent).toContain("Batch queue (3 models)");
+    expect(container.textContent).toContain("a_hero.zip");
+    expect(container.textContent).toContain("b_rival.zip");
+    expect(container.textContent).toContain("Miku");
+    expect(container.textContent).toContain("Convert 3 models to DFF / TXD");
+  });
+
+  it("keeps converting after the first model of a batch fails", async () => {
+    bridge.choose3dModelFiles.mockResolvedValue([
+      "D:\\Projects\\broken.pmx",
+      "D:\\Projects\\good.pmx",
+    ]);
+    bridge.rwConvert.mockImplementation(async (source: string) => {
+      if (source.includes("broken")) {
+        throw new Error("Blender could not import this mesh");
+      }
+      return {
+        success: true,
+        inputPath: source,
+        dffPath: "D:\\Projects\\converted\\good.dff",
+        txdPath: "D:\\Projects\\converted\\good.txd",
+        dffSizeBytes: 1000000,
+        txdSizeBytes: 400000,
+        maxSizeBytes: 3355443,
+        withinSizeBudget: true,
+        vertexCount: 4000,
+        triangleCount: 3000,
+        textureCount: 4,
+        decimationRatio: 0.7,
+        textureMaxDim: 512,
+        backendUsed: "blender-mmd_tools",
+        preset: "gtasa",
+        verified: true,
+        previewVerified: true,
+        warnings: [],
+        error: null,
+      };
+    });
+
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(<RenderWareConverterView onStatus={vi.fn()} />);
+    });
+
+    const browseBtn = Array.from(container.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("Browse 3D model"),
+    );
+    await act(async () => {
+      browseBtn?.click();
+    });
+
+    const batchBtn = Array.from(container.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("Convert 2 models"),
+    ) as HTMLButtonElement | undefined;
+    await act(async () => {
+      batchBtn?.click();
+    });
+
+    expect(bridge.rwConvert).toHaveBeenCalledTimes(2);
+    expect(container.textContent).toContain("1 succeeded, 1 failed");
+    expect(container.textContent).toContain("Blender could not import this mesh");
+    expect(container.textContent).toContain("Failed");
+    expect(container.textContent).toContain("Done");
+  });
+
+  it("removes one item and clears the whole batch queue", async () => {
+    bridge.choose3dModelFiles.mockResolvedValue([
+      "D:\\Projects\\hero.pmx",
+      "D:\\Projects\\rival.pmx",
+      "D:\\Projects\\villain.pmx",
+    ]);
+
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(<RenderWareConverterView onStatus={vi.fn()} />);
+    });
+
+    const browseBtn = Array.from(container.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("Browse 3D model"),
+    );
+    await act(async () => {
+      browseBtn?.click();
+    });
+    expect(container.textContent).toContain("Batch queue (3 models)");
+
+    const removeBtn = Array.from(container.querySelectorAll("button")).find(
+      (button) => button.getAttribute("aria-label") === "Remove rival.pmx from the batch queue",
+    );
+    expect(removeBtn).toBeDefined();
+    await act(async () => {
+      removeBtn?.click();
+    });
+
+    expect(container.textContent).toContain("Batch queue (2 models)");
+    expect(container.textContent).not.toContain("rival.pmx");
+
+    const clearBtn = Array.from(container.querySelectorAll("button")).find(
+      (button) => button.textContent?.trim() === "Clear",
+    );
+    await act(async () => {
+      clearBtn?.click();
+    });
+
+    expect(container.textContent).not.toContain("Batch queue");
+    expect(bridge.rwConvert).not.toHaveBeenCalled();
   });
 });

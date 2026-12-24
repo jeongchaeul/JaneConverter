@@ -1705,6 +1705,8 @@ def _reject_renderware_source_misuse(args: argparse.Namespace, parser: argparse.
         stray_flags.append("--rw-preset")
     if getattr(args, "rw_blender_path", None):
         stray_flags.append("--rw-blender-path")
+    if getattr(args, "rw_batch", None):
+        stray_flags.append("--rw-batch")
     if stray_flags:
         parser.error(
             f"Wrong converter mode: {', '.join(stray_flags)} only apply to RenderWare commands. "
@@ -1818,6 +1820,13 @@ def main():
     )
     parser.add_argument("--rw-inspect", default=None, help="Inspect a RenderWare .dff or .txd file and output JSON metadata")
     parser.add_argument("--rw-convert", default=None, help="Convert a 3D asset (.obj .stl .pmx .pmd .fbx .glb .gltf .dae .ply .blend .x3d), a model folder, or a .zip of one into a RenderWare .dff + .txd pair")
+    parser.add_argument(
+        "--rw-batch",
+        nargs="+",
+        metavar="PATH",
+        default=None,
+        help="Convert several 3D assets, .zip archives, or folders of models/.zip files into RenderWare .dff + .txd pairs and output JSON; exits 1 when any item fails",
+    )
     parser.add_argument("--rw-output-dir", default=None, help="Optional destination folder for the converted .dff and .txd files")
     parser.add_argument("--rw-max-size-mb", type=float, default=None, help="Combined .dff + .txd size budget in MB for the RenderWare pair (default: the preset budget, 3.2 MB, or 8.0 MB for rw36/samp_skin)")
     parser.add_argument("--rw-verify-preview", action="store_true", help="Deeply validate the written RenderWare stream after conversion")
@@ -1933,6 +1942,24 @@ def main():
                 sys.exit(1)
         except Exception as error:
             print(json.dumps({"success": False, "error": str(error)}))
+            sys.exit(1)
+        return
+    if args.rw_batch:
+        from .renderware import convert_3d_batch_to_renderware
+        try:
+            payload = convert_3d_batch_to_renderware(
+                args.rw_batch,
+                output_dir=args.rw_output_dir,
+                max_size_mb=args.rw_max_size_mb,
+                blender_path=args.rw_blender_path,
+                verify_preview=args.rw_verify_preview,
+                preset=args.rw_preset,
+            )
+            print(json.dumps(payload))
+            if not payload["success"]:
+                sys.exit(1)
+        except Exception as error:
+            print(json.dumps({"success": False, "error": str(error), "total": 0, "succeeded": 0, "failed": 0, "results": []}))
             sys.exit(1)
         return
     if args.compatibility_info:

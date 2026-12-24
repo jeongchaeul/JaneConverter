@@ -44,6 +44,7 @@ from ..paths import DEFAULT_CONVERTED_DIR
 from .blender_script import materialize_blender_script
 from .constants import (
     ARCHIVE_3D_INPUT_EXTENSIONS,
+    DEFAULT_RW_PRESET,
     MAX_TEX_NAME_LEN,
     MODEL_3D_INPUT_EXTENSIONS,
     NATIVE_PARSE_EXTENSIONS,
@@ -1827,3 +1828,368 @@ def convert_3d_to_renderware(
     finally:
         if work_dir:
             shutil.rmtree(work_dir, ignore_errors=True)
+
+
+# --- batch discovery and conversion --------------------------------------
+# A download folder usually holds one item per model: some are still .zip
+# archives, some were already unzipped into a model folder, and each of those
+# folders may carry a tex/ tree that must never be mistaken for a second model.
+# Discovery therefore answers "which entries are candidates" and leaves the
+# single-model-folder case to the existing container resolution.
+
+# Depth a candidate subfolder is searched for a model file or archive.
+_BATCH_SCAN_DEPTH = 2
+# Everything discovery treats as a convertible payload: model files plus the
+# archive containers ``convert_3d_to_renderware`` can open.
+_BATCH_MODEL_EXTENSIONS = frozenset(MODEL_3D_INPUT_EXTENSIONS)
+_BATCH_ARCHIVE_EXTENSIONS = frozenset(ARCHIVE_3D_INPUT_EXTENSIONS)
+# Folders that only ever hold material images, never a model of their own.
+_PURE_ASSET_DIRECTORY_FOLDS = frozenset(
+    name.casefold()
+    for name in (
+        "tex",
+        "textures",
+        "texture",
+        "images",
+        "img",
+        "maps",
+        "spa",
+        "sph",
+        "materials",
+        "mat",
+    )
+)
+
+
+def _folder_holds_batch_model(root: str, max_depth: int = _BATCH_SCAN_DEPTH) -> bool:
+    """True when a model file or .zip lives within ``max_depth`` of ``root``."""
+    try:
+        level: list[tuple[str, int]] = [(os.path.abspath(root), 0)]
+    except (OSError, ValueError):
+        return False
+    visited: set[str] = set()
+    while level:
+        next_level: list[tuple[str, int]] = []
+        for directory, depth in level:
+            try:
+                real = os.path.realpath(directory)
+            except OSError:
+                real = directory
+            if real in visited:
+                continue
+            visited.add(real)
+            try:
+                with os.scandir(directory) as entries:
+                    ordered = sorted(
+                        entries, key=lambda entry: (entry.name.casefold(), entry.name)
+                    )
+            except OSError:
+                continue
+            for entry in ordered:
+                try:
+                    if entry.is_dir():
+                        # tex/ and __MACOSX/ never carry a model of their own,
+                        # so descending into them only costs stat calls.
+                        if (
+                            depth < max_depth
+                            and not _is_skipped_scan_directory(entry.name)
+                            and entry.name.casefold() not in _PURE_ASSET_DIRECTORY_FOLDS
+                        ):
+                            next_level.append((entry.path, depth + 1))
+                        continue
+                    if not entry.is_file():
+                        continue
+                except OSError:
+                    continue
+                extension = os.path.splitext(entry.name)[1].lower()
+                if (
+                    extension in _BATCH_MODEL_EXTENSIONS
+                    or extension in _BATCH_ARCHIVE_EXTENSIONS
+                ):
+                    return True
+        level = next_level
+    return False
+
+
+def discover_3d_batch_sources(path: str) -> list[str]:
+    """Expand one batch entry into the individual sources it stands for.
+
+    * A file (model or ``.zip``) returns itself.
+    * A folder that is *one* extracted model returns itself: a ``.pmx`` beside
+      its ``tex/`` tree is a single model, not a batch of one texture folder.
+    * Any other folder returns its direct ``.zip`` files, its direct model
+      files and the subfolders that hold a model within
+      :data:`_BATCH_SCAN_DEPTH` levels, all in casefolded name order. Asset
+      folders (``tex``, ``textures``, ``images``, ...), ``__MACOSX`` and hidden
+      folders are never candidates.
+    * Anything else returns itself so the caller reports its own clean error
+      instead of a silently empty batch.
+    """
+    raw = str(path or "").strip()
+    if not raw:
+        return []
+    try:
+        source = os.path.abspath(os.path.expanduser(raw))
+    except (OSError, ValueError):
+        return [raw]
+    try:
+        if os.path.isfile(source):
+            return [source]
+        if not os.path.isdir(source):
+            return [source]
+    except OSError:
+        return [source]
+
+    try:
+        with os.scandir(source) as entries:
+            ordered = sorted(entries, key=lambda entry: (entry.name.casefold(), entry.name))
+    except OSError:
+        return [source]
+
+    candidates: list[tuple[str, str, str]] = []
+    archives: list[str] = []
+    models: list[str] = []
+    subfolders: list[str] = []
+    for entry in ordered:
+        try:
+            if entry.is_dir():
+                if _is_skipped_scan_directory(entry.name):
+                    continue
+                if entry.name.casefold() in _PURE_ASSET_DIRECTORY_FOLDS:
+                    continue
+                if _folder_holds_batch_model(entry.path):
+                    subfolders.append(entry.path)
+                continue
+            if not entry.is_file():
+                continue
+        except OSError:
+            continue
+        extension = os.path.splitext(entry.name)[1].lower()
+        if extension in _BATCH_ARCHIVE_EXTENSIONS:
+            archives.append(entry.path)
+        elif extension in _BATCH_MODEL_EXTENSIONS:
+            models.append(entry.path)
+
+    # One model (or several siblings) and nothing else is a single extracted
+    # model folder, which the container resolution already handles correctly.
+    if models and not archives and not subfolders:
+        return [source]
+    if not archives and not subfolders:
+        return [source]
+
+    for candidate in archives + models + subfolders:
+        candidates.append((os.path.basename(candidate).casefold(), os.path.basename(candidate), candidate))
+    candidates.sort()
+    ordered_paths: list[str] = []
+    for _fold, _name, candidate in candidates:
+        if candidate not in ordered_paths:
+            ordered_paths.append(candidate)
+    return ordered_paths or [source]
+
+
+def _batch_target_budget(preset: str, max_size_mb: Optional[float]) -> tuple[dict, int]:
+    """Preset table entry and byte budget a batch failure result reports."""
+    target = get_rw_preset(preset)
+    if max_size_mb is None:
+        max_size_mb = float(target["default_max_size_mb"])
+    try:
+        budget = int(max(float(max_size_mb), 0.0) * 1024 * 1024)
+    except (TypeError, ValueError):
+        budget = int(float(target["default_max_size_mb"]) * 1024 * 1024)
+    return target, max(MIN_SIZE_BYTES, budget)
+
+
+def _batch_failure_result(
+    item: str, error: str, preset: str, max_size_mb: Optional[float]
+) -> RwConvertResult:
+    """Failure result for an item that raised instead of returning one."""
+    target, budget = _batch_target_budget(preset, max_size_mb)
+    try:
+        resolved = os.path.abspath(os.path.expanduser(str(item or "")))
+    except (OSError, ValueError):
+        resolved = str(item or "")
+    return RwConvertResult(
+        success=False,
+        input_path=resolved,
+        dff_path="",
+        txd_path="",
+        dff_size_bytes=0,
+        txd_size_bytes=0,
+        max_size_bytes=budget,
+        within_size_budget=False,
+        vertex_count=0,
+        triangle_count=0,
+        texture_count=0,
+        decimation_ratio=0.0,
+        texture_max_dim=0,
+        backend_used="",
+        verified=False,
+        preview_verified=False,
+        preset=str(target["id"]),
+        warnings=[],
+        error=error,
+    )
+
+
+def _relocate_pair_file(source: str, destination: str) -> str:
+    """Move ``source`` to ``destination``, returning where it really landed."""
+    if not source or not destination:
+        return source
+    try:
+        if os.path.abspath(source) == os.path.abspath(destination):
+            return source
+    except (OSError, ValueError):
+        pass
+    try:
+        os.makedirs(os.path.dirname(destination) or os.curdir, exist_ok=True)
+    except OSError:
+        return source
+    try:
+        os.replace(source, destination)
+        return destination
+    except OSError:
+        pass
+    try:
+        # A cross-device move falls back to a copy so the pair survives the
+        # staging directory being removed underneath it.
+        shutil.copy2(source, destination)
+        return destination
+    except OSError:
+        return source
+
+
+def _place_batch_result(
+    result: RwConvertResult, shared_dir: str, claimed: dict[str, str]
+) -> RwConvertResult:
+    """Move a staged pair into ``shared_dir`` without ever overwriting a sibling.
+
+    ``claimed`` maps a casefolded output stem to the item that produced it, so
+    the second item asking for the same stem lands in its own subfolder
+    (``stem-2``, ``stem-3``, ...) instead of replacing the first pair.
+    """
+    dff_name = os.path.basename(result.dff_path or "")
+    txd_name = os.path.basename(result.txd_path or "")
+    stem = os.path.splitext(dff_name or txd_name)[0] or "model"
+    key = stem.casefold()
+    target_dir = shared_dir
+    if key in claimed:
+        folder = stem
+        counter = 2
+        while folder.casefold() in claimed:
+            folder = f"{stem}-{counter}"
+            counter += 1
+        claimed[folder.casefold()] = result.input_path
+        target_dir = os.path.join(shared_dir, folder)
+    else:
+        claimed[key] = result.input_path
+
+    if result.dff_path:
+        result.dff_path = _relocate_pair_file(
+            result.dff_path, os.path.join(target_dir, dff_name)
+        )
+    if result.txd_path:
+        result.txd_path = _relocate_pair_file(
+            result.txd_path, os.path.join(target_dir, txd_name)
+        )
+    return result
+
+
+def convert_3d_batch_to_renderware(
+    sources: list[str],
+    output_dir: Optional[str] = None,
+    *,
+    max_size_mb: Optional[float] = None,
+    blender_path: Optional[str] = None,
+    verify_preview: bool = False,
+    prefer_blender: bool = True,
+    preset: str = DEFAULT_RW_PRESET,
+) -> dict:
+    """Convert every model a list of files, archives or folders stands for.
+
+    Each entry is expanded by :func:`discover_3d_batch_sources` and deduplicated
+    on its canonical path, so passing a folder and one of the models inside it
+    converts that model once. A single item failing (a truncated archive, an
+    unsupported file, a mesh the writers reject) never aborts the run: the
+    failure is reported in that item's result and the rest still convert.
+
+    With a shared ``output_dir`` the pairs are written flat, but two models
+    whose resolved stems collide are never allowed to overwrite each other: the
+    later one is placed in its own ``stem-N`` subfolder. Items are staged in a
+    temporary directory under ``output_dir`` first, so a collision is decided
+    from the stem the conversion really produced rather than from a guess about
+    the model inside an archive.
+
+    The return value is a plain dict: ``success`` is true only when at least one
+    item converted and nothing failed, alongside ``total``, ``succeeded``,
+    ``failed`` and the per-item ``results``.
+    """
+    expanded: list[str] = []
+    seen: set[str] = set()
+    for entry in sources or []:
+        for item in discover_3d_batch_sources(entry):
+            try:
+                key = os.path.normcase(os.path.realpath(item))
+            except (OSError, ValueError):
+                key = os.path.normcase(str(item))
+            if key in seen:
+                continue
+            seen.add(key)
+            expanded.append(item)
+
+    results: list[RwConvertResult] = []
+    shared_dir = ""
+    staging_root = ""
+    if output_dir:
+        try:
+            shared_dir = os.path.abspath(os.path.expanduser(str(output_dir)))
+        except (OSError, ValueError):
+            shared_dir = ""
+    if shared_dir:
+        try:
+            os.makedirs(shared_dir, exist_ok=True)
+            staging_root = tempfile.mkdtemp(prefix=".jc-rw-batch-", dir=shared_dir)
+        except OSError:
+            staging_root = ""
+
+    claimed: dict[str, str] = {}
+    try:
+        for index, item in enumerate(expanded):
+            stage = ""
+            if staging_root:
+                stage = os.path.join(staging_root, f"item-{index:04d}")
+                try:
+                    os.makedirs(stage, exist_ok=True)
+                except OSError:
+                    stage = ""
+            try:
+                result = convert_3d_to_renderware(
+                    input_path=item,
+                    output_dir=stage or (shared_dir or output_dir),
+                    max_size_mb=max_size_mb,
+                    blender_path=blender_path,
+                    verify_preview=verify_preview,
+                    prefer_blender=prefer_blender,
+                    preset=preset,
+                )
+            except Exception as exc:  # one broken item must never abort a batch
+                result = _batch_failure_result(
+                    item, f"{type(exc).__name__}: {exc}", preset, max_size_mb
+                )
+            if stage and (result.dff_path or result.txd_path):                # A pair that was written but failed verification is still
+                # reported at its real location, so the message names a file
+                # the user can inspect.
+                result = _place_batch_result(result, shared_dir, claimed)
+            results.append(result)
+    finally:
+        if staging_root:
+            shutil.rmtree(staging_root, ignore_errors=True)
+
+    succeeded = sum(1 for result in results if result.success)
+    failed = len(results) - succeeded
+    return {
+        "success": succeeded > 0 and failed == 0,
+        "total": len(results),
+        "succeeded": succeeded,
+        "failed": failed,
+        "results": [result.to_dict() for result in results],
+    }

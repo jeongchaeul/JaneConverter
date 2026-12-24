@@ -6608,3 +6608,309 @@ def test_cli_rw_convert_accepts_a_zip_archive(tmp_path, capsys):
     assert os.path.basename(payload["dffPath"]) == "CliPack.dff"
     assert os.path.isfile(payload["dffPath"])
     assert os.path.isfile(payload["txdPath"])
+
+
+# --- 13. batch discovery and batch conversion -----------------------------
+
+
+def _write_extracted_model(folder, stem: str, texture_name: str = "tex/Face.png"):
+    """Write ``<folder>/<stem>.pmx`` plus the ``tex/Face.png`` it references."""
+    os.makedirs(os.path.join(str(folder), "tex"), exist_ok=True)
+    image = write_png(os.path.join(str(folder), "tex", "Face.png"), 64, 64, (60, 120, 210), mode="RGB")
+    model = os.path.join(str(folder), f"{stem}.pmx")
+    with open(model, "wb") as handle:
+        handle.write(build_pmx_bytes(texture_name))
+    return model, image
+
+
+def test_discover_batch_sources_returns_a_single_extracted_model_folder(tmp_path):
+    from janeconverter.renderware import discover_3d_batch_sources
+
+    # Remielle-White/ as it lands after unzipping: one .pmx beside its tex/ tree.
+    folder = tmp_path / "Remielle-White"
+    _write_extracted_model(folder, "Remielle-White-NoHandChestCollision")
+
+    discovered = discover_3d_batch_sources(str(folder))
+
+    assert discovered == [os.path.abspath(str(folder))]
+
+
+def test_discover_batch_sources_expands_archives_and_model_subfolders(tmp_path):
+    from janeconverter.renderware import discover_3d_batch_sources
+
+    pack = tmp_path / "downloads"
+    pack.mkdir()
+    _write_zip(str(pack / "Alpha.zip"), [(b"Alpha/Alpha.pmx", build_pmx_bytes("missing.png"))])
+    _write_extracted_model(pack / "Beta", "Beta")
+    # Neither of these is a model: one is an MMD asset tree, the other macOS junk.
+    (pack / "tex").mkdir()
+    (pack / "tex" / "Decoy.pmx").write_bytes(build_pmx_bytes())
+    (pack / "__MACOSX").mkdir()
+    (pack / "__MACOSX" / "Junk.pmx").write_bytes(build_pmx_bytes())
+    # A folder with no model at any depth is not a candidate either.
+    (pack / "notes").mkdir()
+    (pack / "notes" / "readme.txt").write_text("nothing here", encoding="utf-8")
+
+    discovered = discover_3d_batch_sources(str(pack))
+
+    expected = [str(pack / "Alpha.zip"), str(pack / "Beta")]
+    assert discovered == expected
+    assert all(os.path.isabs(path) for path in discovered)
+    names = [os.path.basename(path).casefold() for path in discovered]
+    assert names == sorted(names)
+    assert not any("decoy" in name or "junk" in name or "notes" in name for name in names)
+
+
+def test_discover_batch_sources_passes_files_and_missing_paths_through(tmp_path):
+    from janeconverter.renderware import discover_3d_batch_sources
+
+    archive = _write_zip(
+        str(tmp_path / "Single.zip"), [(b"Single/Single.pmx", build_pmx_bytes("missing.png"))]
+    )
+    assert discover_3d_batch_sources(archive) == [os.path.abspath(archive)]
+
+    model, _image = _write_extracted_model(tmp_path / "Model", "Model")
+    assert discover_3d_batch_sources(model) == [os.path.abspath(model)]
+
+    ghost = str(tmp_path / "ghost.obj")
+    assert discover_3d_batch_sources(ghost) == [os.path.abspath(ghost)]
+
+
+@pytest.mark.usefixtures("no_blender")
+def test_convert_batch_resolves_a_mixed_batch_with_partial_failure(tmp_path):
+    """A .zip, an extracted folder and a corrupt .zip: 2 succeed, 1 fails."""
+    from janeconverter.renderware import convert_3d_batch_to_renderware
+
+    pack = tmp_path / "downloads"
+    pack.mkdir()
+
+    # 1. A .zip holding the model and the texture its material references.
+    face = write_png(str(tmp_path / "Face.png"), 64, 64, (200, 90, 60), mode="RGB")
+    with open(face, "rb") as handle:
+        face_bytes = handle.read()
+    archive = _write_zip(
+        str(pack / "Packed.zip"),
+        [
+            (b"Packed/Packed.pmx", build_pmx_bytes("tex/Face.png")),
+            (b"Packed/tex/Face.png", face_bytes),
+        ],
+    )
+    # 2. An already extracted model folder with its own tex/ tree.
+    extracted = pack / "Extracted"
+    _write_extracted_model(extracted, "Extracted")
+    # 3. An unreadable archive, which must fail without touching the others.
+    corrupt = pack / "Corrupt.zip"
+    corrupt.write_bytes(b"definitely not a zip archive")
+
+    output = tmp_path / "out"
+    payload = convert_3d_batch_to_renderware(
+        [archive, str(extracted), str(corrupt)], output_dir=str(output)
+    )
+
+    assert payload["total"] == 3
+    assert payload["succeeded"] == 2
+    assert payload["failed"] == 1
+    assert payload["success"] is False
+    assert len(payload["results"]) == 3
+
+    by_input = {os.path.basename(result["input_path"]): result for result in payload["results"]}
+    assert by_input["Packed.zip"]["success"] is True
+    assert by_input["Extracted"]["success"] is True
+    assert by_input["Corrupt.zip"]["success"] is False
+    assert "not a readable .zip archive" in by_input["Corrupt.zip"]["error"]
+
+    # Both valid pairs kept the real textures, so no swatch was substituted.
+    written_pairs = []
+    for name in ("Packed.zip", "Extracted"):
+        result = by_input[name]
+        assert result["texture_count"] == 1, result["warnings"]
+        assert not any("swatch" in note for note in result["warnings"]), result["warnings"]
+        assert os.path.isfile(result["dff_path"])
+        assert os.path.isfile(result["txd_path"])
+        assert os.path.dirname(result["dff_path"]) == str(output)
+        textures = inspect_rw_file(result["txd_path"]).textures
+        assert len(textures) == 1
+        assert textures[0].width == 64
+        written_pairs.append(result)
+
+    # Nothing was overwritten and nothing leaked into a staging directory.
+    assert {os.path.basename(r["dff_path"]) for r in written_pairs} == {"Packed.dff", "Extracted.dff"}
+    assert sorted(os.listdir(str(output))) == ["Extracted.dff", "Extracted.txd", "Packed.dff", "Packed.txd"]
+    assert os.path.getsize(written_pairs[0]["dff_path"]) == written_pairs[0]["dff_size_bytes"]
+
+
+@pytest.mark.usefixtures("no_blender")
+def test_convert_batch_never_overwrites_colliding_output_stems(tmp_path):
+    """Two archives whose model shares a stem each get their own pair."""
+    from janeconverter.renderware import convert_3d_batch_to_renderware
+
+    pack = tmp_path / "downloads"
+    pack.mkdir()
+    first = _write_zip(
+        str(pack / "First.zip"), [(b"First/Model.pmx", build_pmx_bytes("missing.png"))]
+    )
+    second = _write_zip(
+        str(pack / "Second.zip"), [(b"Second/Model.pmx", build_pmx_bytes("missing.png"))]
+    )
+
+    output = tmp_path / "out"
+    payload = convert_3d_batch_to_renderware([first, second], output_dir=str(output))
+
+    assert payload["total"] == 2
+    assert payload["succeeded"] == 2
+    assert payload["failed"] == 0
+    assert payload["success"] is True
+
+    dff_paths = [result["dff_path"] for result in payload["results"]]
+    assert len(set(os.path.normcase(path) for path in dff_paths)) == 2
+    for path in dff_paths:
+        assert os.path.isfile(path)
+    # The first keeps the flat stem, the second lands in its own subfolder.
+    assert os.path.basename(dff_paths[0]) == "Model.dff"
+    assert os.path.dirname(dff_paths[0]) == str(output)
+    assert os.path.basename(dff_paths[1]) == "Model.dff"
+    assert os.path.dirname(dff_paths[1]) != str(output)
+    assert os.path.isdir(os.path.dirname(dff_paths[1]))
+    # Every staged pair was relocated, leaving no work directory behind.
+    assert sorted(os.listdir(str(output))) == ["Model-2", "Model.dff", "Model.txd"]
+    assert os.path.isfile(os.path.join(str(output), "Model-2", "Model.dff"))
+    assert os.path.isfile(os.path.join(str(output), "Model-2", "Model.txd"))
+
+
+@pytest.mark.usefixtures("no_blender")
+def test_convert_batch_deduplicates_repeated_entries(tmp_path):
+    """The same source named twice, in either spelling, converts once."""
+    from janeconverter.renderware import convert_3d_batch_to_renderware
+
+    pack = tmp_path / "downloads"
+    pack.mkdir()
+    model, _image = _write_extracted_model(pack / "Solo", "Solo")
+    folder = str(pack / "Solo")
+
+    payload = convert_3d_batch_to_renderware(
+        [folder, folder, model, model + os.sep], output_dir=str(tmp_path / "out")
+    )
+
+    # The folder is one extracted model, the bare .pmx is a second source, so
+    # the two distinct paths survive while each repeat collapses.
+    assert payload["total"] == 2
+    assert {os.path.basename(result["input_path"]) for result in payload["results"]} == {
+        "Solo",
+        "Solo.pmx",
+    }
+    assert payload["succeeded"] == 2
+    assert payload["failed"] == 0
+    assert payload["success"] is True
+
+    repeated = convert_3d_batch_to_renderware(
+        [str(pack), str(pack)], output_dir=str(tmp_path / "out2")
+    )
+    assert repeated["total"] == 1
+    assert repeated["succeeded"] == 1
+
+
+@pytest.mark.usefixtures("no_blender")
+def test_cli_rw_batch_schema(tmp_path, capsys):
+    from janeconverter.cli import main
+
+    pack = tmp_path / "downloads"
+    pack.mkdir()
+    _write_zip(str(pack / "CliA.zip"), [(b"CliA/CliA.pmx", build_pmx_bytes("missing.png"))])
+    _write_extracted_model(pack / "CliB", "CliB")
+    (pack / "CliBroken.zip").write_bytes(b"not a zip at all")
+
+    argv = sys.argv
+    try:
+        sys.argv = [
+            "janeconverter",
+            "--rw-batch",
+            str(pack / "CliA.zip"),
+            str(pack / "CliB"),
+            str(pack / "CliBroken.zip"),
+            "--rw-output-dir",
+            str(tmp_path / "out"),
+        ]
+        with pytest.raises(SystemExit) as excinfo:
+            main()
+    finally:
+        sys.argv = argv
+
+    # One item failed, so the CLI reports failure on stdout while still
+    # emitting the whole batch payload.
+    assert excinfo.value.code == 1
+    payload = json.loads(capsys.readouterr().out.strip())
+    assert payload["total"] == 3
+    assert payload["succeeded"] == 2
+    assert payload["failed"] == 1
+    assert payload["success"] is False
+    assert len(payload["results"]) == 3
+    for result in payload["results"]:
+        assert set(result) == set(
+            {
+                "success",
+                "input_path",
+                "dff_path",
+                "txd_path",
+                "dff_size_bytes",
+                "txd_size_bytes",
+                "max_size_bytes",
+                "within_size_budget",
+                "vertex_count",
+                "triangle_count",
+                "texture_count",
+                "decimation_ratio",
+                "texture_max_dim",
+                "backend_used",
+                "verified",
+                "preview_verified",
+                "preset",
+                "warnings",
+                "error",
+            }
+        )
+    assert sorted(os.listdir(str(tmp_path / "out"))) == [
+        "CliA.dff",
+        "CliA.txd",
+        "CliB.dff",
+        "CliB.txd",
+    ]
+
+
+@pytest.mark.usefixtures("no_blender")
+def test_cli_rw_batch_exits_zero_when_every_item_succeeds(tmp_path, capsys):
+    from janeconverter.cli import main
+
+    pack = tmp_path / "downloads"
+    pack.mkdir()
+    _write_zip(str(pack / "OkA.zip"), [(b"OkA/OkA.pmx", build_pmx_bytes("missing.png"))])
+    _write_extracted_model(pack / "OkB", "OkB")
+
+    argv = sys.argv
+    try:
+        sys.argv = [
+            "janeconverter",
+            "--rw-batch",
+            str(pack),
+        ]
+        main()
+    finally:
+        sys.argv = argv
+
+    payload = json.loads(capsys.readouterr().out.strip())
+    assert payload["success"] is True
+    assert payload["total"] == 2
+    assert payload["succeeded"] == 2
+    assert payload["failed"] == 0
+
+
+def test_cli_rw_batch_flag_is_registered():
+    from janeconverter.cli import main
+
+    argv = sys.argv
+    try:
+        sys.argv = ["janeconverter", "--help"]
+        with pytest.raises(SystemExit) as excinfo:
+            main()
+    finally:
+        sys.argv = argv
+    assert excinfo.value.code == 0

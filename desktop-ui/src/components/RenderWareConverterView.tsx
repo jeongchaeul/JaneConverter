@@ -10,11 +10,14 @@ import {
   FolderOpen,
   HardDrive,
   Layers,
+  ListChecks,
   LoaderCircle,
   Play,
+  Plus,
   RefreshCw,
   Sliders,
   Wand2,
+  X,
 } from "lucide-react";
 import { motion, AnimatePresence } from "framer-motion";
 import type { RwAddonSetupResult, RwBlenderInfo, RwConvertResult, RwInspectResult } from "../bridge";
@@ -97,6 +100,33 @@ const UNKNOWN_BLENDER: RwBlenderInfo = {
   dragonff: false,
 };
 
+type BatchStatus = "queued" | "converting" | "done" | "failed";
+
+interface BatchItem {
+  /** Stable key: the source path, which is also what the engine converts. */
+  path: string;
+  /** Display label: the file name, or the folder name for a model folder. */
+  label: string;
+  status: BatchStatus;
+  /** Populated once a conversion succeeds or fails. */
+  result?: RwConvertResult;
+  error?: string;
+}
+
+function batchLabel(path: string): string {
+  const name = baseName(path);
+  return name || path;
+}
+
+function batchItem(path: string, existing: BatchItem[]): BatchItem | null {
+  const clean = path.trim();
+  if (!clean) return null;
+  // The queue is keyed by source path, so the same model is never converted
+  // twice just because it was picked from the dialog and then dropped again.
+  if (existing.some((item) => item.path === clean)) return null;
+  return { path: clean, label: batchLabel(clean), status: "queued" };
+}
+
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
   if (bytes < 1024) return `${Math.round(bytes)} B`;
@@ -159,6 +189,15 @@ export function RenderWareConverterView({ onStatus, initialFilePath }: RenderWar
   const [convertError, setConvertError] = useState<string | null>(null);
   const [isConvertDragOver, setIsConvertDragOver] = useState<boolean>(false);
   const modelInputRef = useRef<HTMLInputElement>(null);
+
+  // Batch queue. A queue of zero or one model behaves exactly like the single
+  // model flow above, so the batch panel only appears once there are two.
+  const [batchQueue, setBatchQueue] = useState<BatchItem[]>([]);
+  const [batchOutputDir, setBatchOutputDir] = useState<string>("");
+  const [batchRunning, setBatchRunning] = useState<boolean>(false);
+  const [batchProgress, setBatchProgress] = useState<{ current: number; total: number } | null>(null);
+  const [batchSummary, setBatchSummary] = useState<string | null>(null);
+  const cancelBatchRef = useRef<boolean>(false);
 
   // Inspect existing DFF/TXD
   const [inspectPath, setInspectPath] = useState<string>("");
@@ -303,15 +342,207 @@ export function RenderWareConverterView({ onStatus, initialFilePath }: RenderWar
     }
   }, [initialFilePath]);
 
+  /**
+   * Resolves the sources from the multi-select picker. The bridge is typed with
+   * the multi-select command, but an older desktop build may not expose it, so
+   * a missing or failing picker returns an empty list and the caller falls back
+   * to the single-file dialog.
+   */
+  async function pickModelFiles(): Promise<string[]> {
+    const picker = (bridge as Partial<typeof bridge>).choose3dModelFiles;
+    if (typeof picker !== "function") return [];
+    try {
+      const picked = await picker.call(bridge);
+      if (!Array.isArray(picked)) return [];
+      return picked
+        .filter((entry): entry is string => typeof entry === "string")
+        .map((entry) => entry.trim())
+        .filter((entry) => entry.length > 0);
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * Routes freshly chosen sources. One source keeps the seamless single-model
+   * flow untouched; two or more open the batch queue, which is the only place
+   * where a shared output folder and per-model progress make sense.
+   */
+  function queueSources(paths: string[]) {
+    const cleaned = paths.map((path) => path.trim()).filter((path) => path.length > 0);
+    if (cleaned.length === 0) return;
+
+    setConvertResult(null);
+    setConvertError(null);
+    setBatchSummary(null);
+
+    const next = [...batchQueue];
+    for (const path of cleaned) {
+      const item = batchItem(path, next);
+      if (item) next.push(item);
+    }
+    if (next.length === 0) return;
+
+    if (next.length === 1) {
+      setBatchQueue([]);
+      setModelPath(next[0].path);
+      onStatus(`Loaded 3D model: ${next[0].label}`);
+      return;
+    }
+
+    const added = next.length - batchQueue.length;
+    setBatchQueue(next);
+    // The queue owns the work from here, so the single-path field steps aside
+    // instead of showing a stale model that is not part of the batch.
+    setModelPath("");
+    onStatus(
+      added > 0
+        ? `Queued ${next.length} models for batch conversion.`
+        : `Batch queue already holds ${next.length} models.`,
+    );
+  }
+
+  function handleRemoveBatchItem(path: string) {
+    if (batchRunning) return;
+    const remaining = batchQueue.filter((item) => item.path !== path);
+    setBatchSummary(null);
+    if (remaining.length === 0) {
+      setBatchQueue([]);
+      onStatus("Removed the last queued model.");
+      return;
+    }
+    if (remaining.length === 1) {
+      // A single leftover collapses back into the plain single-model flow so
+      // there is never a one-item "batch" with a hidden panel.
+      setBatchQueue([]);
+      setModelPath(remaining[0].path);
+      onStatus(`Keep ${remaining[0].label} as the selected model.`);
+      return;
+    }
+    setBatchQueue(remaining);
+    onStatus(`Removed ${batchLabel(path)} from the batch queue.`);
+  }
+
+  function handleClearBatch() {
+    if (batchRunning) return;
+    setBatchQueue([]);
+    setBatchSummary(null);
+    onStatus("Cleared the batch queue.");
+  }
+
+  async function handleCancelBatch() {
+    cancelBatchRef.current = true;
+    onStatus("Cancelling the batch after the current model finishes...");
+  }
+
+  /**
+   * Converts the queue one model at a time. Each model is isolated in its own
+   * try/catch so a single bad mesh never stops the rest of the batch.
+   */
+  async function handleBatchConvert() {
+    const items = [...batchQueue];
+    if (items.length === 0 || batchRunning) return;
+
+    cancelBatchRef.current = false;
+    setBatchRunning(true);
+    setBatchSummary(null);
+    setConvertError(null);
+    setConvertResult(null);
+    setBatchProgress({ current: 1, total: items.length });
+    setBatchQueue(items.map((item) => ({ ...item, status: "queued", result: undefined, error: undefined })));
+
+    let succeeded = 0;
+    let failed = 0;
+    let current = 0;
+
+    for (const item of items) {
+      if (cancelBatchRef.current) break;
+      current += 1;
+      if (isMountedRef.current) setBatchProgress({ current, total: items.length });
+      if (isMountedRef.current) {
+        setBatchQueue((queue) =>
+          queue.map((entry) =>
+            entry.path === item.path
+              ? { ...entry, status: "converting", result: undefined, error: undefined }
+              : entry,
+          ),
+        );
+      }
+
+      try {
+        const result = await bridge.rwConvert(
+          item.path,
+          batchOutputDir.trim() || undefined,
+          effectiveMaxSizeMb,
+          customBlenderPath.trim() || undefined,
+          verifyPreview,
+          activePreset.id,
+        );
+        if (!isMountedRef.current) break;
+        if (result.success) {
+          succeeded += 1;
+          setBatchQueue((queue) =>
+            queue.map((entry) =>
+              entry.path === item.path ? { ...entry, status: "done", result, error: undefined } : entry,
+            ),
+          );
+        } else {
+          failed += 1;
+          const message = result.error || "The RenderWare conversion did not complete.";
+          setBatchQueue((queue) =>
+            queue.map((entry) =>
+              entry.path === item.path ? { ...entry, status: "failed", result, error: message } : entry,
+            ),
+          );
+        }
+      } catch (err) {
+        if (!isMountedRef.current) break;
+        failed += 1;
+        const message = err instanceof Error ? err.message : String(err);
+        setBatchQueue((queue) =>
+          queue.map((entry) =>
+            entry.path === item.path ? { ...entry, status: "failed", error: message } : entry,
+          ),
+        );
+      }
+    }
+
+    if (!isMountedRef.current) return;
+    setBatchRunning(false);
+    setBatchProgress(null);
+
+    const cancelled = cancelBatchRef.current && current < items.length;
+    const processed = succeeded + failed;
+    const summary = cancelled
+      ? `${succeeded} of ${items.length} converted before you cancelled, ${failed} failed.`
+      : failed === 0
+        ? `${succeeded} of ${items.length} converted.`
+        : `${succeeded} succeeded, ${failed} failed.`;
+    setBatchSummary(summary);
+    onStatus(
+      cancelled
+        ? `Batch cancelled after ${processed} of ${items.length} models.`
+        : failed === 0
+          ? `Batch complete: ${succeeded} of ${items.length} converted.`
+          : `Batch finished: ${succeeded} succeeded, ${failed} failed.`,
+    );
+  }
+
   async function handleBrowseModel() {
     try {
+      // The multi-select picker is preferred so one dialog covers a single
+      // model and a whole pack. An older bridge without it falls back to the
+      // single-file picker instead of failing.
+      const picked = await pickModelFiles();
+      if (picked.length > 0) {
+        setMode("convert");
+        queueSources(picked);
+        return;
+      }
       const selected = await bridge.choose3dModelFile();
       if (selected) {
         setMode("convert");
-        setModelPath(selected);
-        setConvertResult(null);
-        setConvertError(null);
-        onStatus(`Loaded 3D model: ${baseName(selected)}`);
+        queueSources([selected]);
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -325,16 +556,81 @@ export function RenderWareConverterView({ onStatus, initialFilePath }: RenderWar
   async function handleBrowseModelFolder() {
     try {
       const selected = await bridge.choose3dModelFolder();
-      if (selected) {
-        setMode("convert");
-        setModelPath(selected);
-        setConvertResult(null);
-        setConvertError(null);
-        onStatus(`Loaded 3D model folder: ${baseName(selected) || selected}`);
+      if (!selected) return;
+      setMode("convert");
+      // A chosen folder may be one model packing its own tex/ images, or a
+      // parent folder holding a whole pack. The engine decides, so the UI does
+      // not have to guess from the folder name.
+      let expanded: string[] = [];
+      try {
+        const found = await bridge.rwDiscoverBatchSources(selected);
+        if (Array.isArray(found)) {
+          expanded = found.filter((entry) => typeof entry === "string" && entry.trim());
+        }
+      } catch {
+        expanded = [];
       }
+      if (expanded.length > 1) {
+        queueSources(expanded);
+        return;
+      }
+      const single = expanded[0] ?? selected;
+      setModelPath(single);
+      setConvertResult(null);
+      setConvertError(null);
+      setBatchQueue([]);
+      setBatchSummary(null);
+      onStatus(`Loaded 3D model folder: ${baseName(single) || single}`);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       onStatus(`Could not open the folder picker: ${msg}`);
+    }
+  }
+
+  /** Adds freshly picked files to the batch queue. */
+  async function handleAddBatchFiles() {
+    try {
+      const picked = await pickModelFiles();
+      if (picked.length === 0) return;
+      setMode("convert");
+      queueSources(picked);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      onStatus(`Could not open the model picker: ${msg}`);
+    }
+  }
+
+  async function handleAddBatchFolder() {
+    try {
+      const selected = await bridge.choose3dModelFolder();
+      if (!selected) return;
+      let expanded: string[] = [];
+      try {
+        const found = await bridge.rwDiscoverBatchSources(selected);
+        if (Array.isArray(found)) {
+          expanded = found.filter((entry) => typeof entry === "string" && entry.trim());
+        }
+      } catch {
+        expanded = [];
+      }
+      setMode("convert");
+      queueSources(expanded.length > 0 ? expanded : [selected]);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      onStatus(`Could not open the folder picker: ${msg}`);
+    }
+  }
+
+  async function handleChooseBatchOutputDir() {
+    try {
+      const selected = await bridge.chooseFolder();
+      if (selected && isMountedRef.current) {
+        setBatchOutputDir(selected);
+        onStatus(`Batch output folder: ${selected}`);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      onStatus(`Could not open the output folder picker: ${msg}`);
     }
   }
 
@@ -364,19 +660,28 @@ export function RenderWareConverterView({ onStatus, initialFilePath }: RenderWar
   function handleConvertDrop(event: DragEvent<HTMLDivElement>) {
     event.preventDefault();
     setIsConvertDragOver(false);
-    const file = event.dataTransfer.files && event.dataTransfer.files[0];
-    if (!file) return;
-    const path = (file as unknown as { path?: string }).path || file.name;
-    if (isRenderWarePath(path)) {
-      setMode("inspect");
-      void handleInspect(path);
-    } else if (isModelSourcePath(path)) {
+    const files = event.dataTransfer?.files ? Array.from(event.dataTransfer.files) : [];
+    if (files.length === 0) return;
+    const paths = files.map((file) => (file as unknown as { path?: string }).path || file.name);
+    const models: string[] = [];
+    let inspectTarget: string | null = null;
+    for (const path of paths) {
+      if (isRenderWarePath(path)) {
+        inspectTarget = inspectTarget ?? path;
+      } else if (isModelSourcePath(path)) {
+        models.push(path);
+      }
+    }
+    if (models.length > 0) {
       setMode("convert");
-      setModelPath(path);
-      setConvertResult(null);
-      setConvertError(null);
-      onStatus(`Loaded 3D model: ${baseName(path)}`);
-    } else {
+      queueSources(models);
+    }
+    if (inspectTarget) {
+      setMode("inspect");
+      void handleInspect(inspectTarget);
+      return;
+    }
+    if (models.length === 0) {
       onStatus(`Please drop a 3D model (${modelFilterList()}) or a RenderWare file (${rwFilterList()}).`);
     }
   }
@@ -749,17 +1054,17 @@ export function RenderWareConverterView({ onStatus, initialFilePath }: RenderWar
             <input
               ref={modelInputRef}
               type="file"
+              multiple
               accept={MODEL_EXTENSIONS.map((ext) => `.${ext}`).join(",")}
               className="hidden"
               onChange={(event) => {
-                const file = event.target.files && event.target.files[0];
-                if (!file) return;
-                const path = (file as unknown as { path?: string }).path || file.name;
+                const files = event.target.files ? Array.from(event.target.files) : [];
+                if (files.length === 0) return;
+                const paths = files.map(
+                  (file) => (file as unknown as { path?: string }).path || file.name,
+                );
                 setMode("convert");
-                setModelPath(path);
-                setConvertResult(null);
-                setConvertError(null);
-                onStatus(`Loaded 3D model: ${file.name}`);
+                queueSources(paths);
               }}
             />
 
@@ -768,12 +1073,18 @@ export function RenderWareConverterView({ onStatus, initialFilePath }: RenderWar
             </div>
 
             <h3 className="mt-3 text-sm font-medium text-white">
-              {modelPath ? "Loaded 3D model" : "Drop a 3D model, .zip pack, or model folder"}
+              {batchQueue.length > 1
+                ? `Batch queue ready (${batchQueue.length} models)`
+                : modelPath
+                  ? "Loaded 3D model"
+                  : "Drop a 3D model, .zip pack, or model folder"}
             </h3>
             <p className="mx-auto mt-1 max-w-lg break-all text-xs leading-relaxed text-zinc-500">
-              {modelPath
-                ? modelPath
-                : "Point at a .zip archive or the whole model folder to keep tex/ images together automatically."}
+              {batchQueue.length > 1
+                ? "Drop more models or use the batch buttons below. Each model converts on its own, so one failure never stops the rest."
+                : modelPath
+                  ? modelPath
+                  : "Point at a .zip archive or the whole model folder to keep tex/ images together automatically."}
             </p>
 
             <div className="mt-4 flex flex-wrap items-center justify-center gap-2.5">
@@ -793,7 +1104,7 @@ export function RenderWareConverterView({ onStatus, initialFilePath }: RenderWar
                 <FolderOpen size={13} className="text-zinc-400" />
                 Choose folder
               </button>
-              {modelPath && (
+              {modelPath && batchQueue.length === 0 && (
                 <button
                   type="button"
                   onClick={() => {
@@ -913,28 +1224,232 @@ export function RenderWareConverterView({ onStatus, initialFilePath }: RenderWar
 
             <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/[0.06] pt-3">
               <div className="text-[11px] text-zinc-500">
-                Headless Blender decimation can take a minute or two on heavy MMD meshes.
+                {batchQueue.length > 1
+                  ? `Batch mode: ${batchQueue.length} models convert one after another.`
+                  : "Headless Blender decimation can take a minute or two on heavy MMD meshes."}
               </div>
-              <button
-                type="button"
-                disabled={converting || !modelPath.trim()}
-                onClick={() => void handleConvert()}
-                className="primary-button flex items-center gap-2 px-4 py-2 text-xs font-semibold disabled:opacity-50"
-              >
-                {converting ? (
-                  <>
-                    <LoaderCircle size={14} className="animate-spin" />
-                    Building RenderWare pair...
-                  </>
-                ) : (
-                  <>
-                    <Box size={13} />
-                    Convert to DFF / TXD
-                  </>
-                )}
-              </button>
+              {batchQueue.length > 1 ? (
+                <button
+                  type="button"
+                  disabled={batchRunning}
+                  onClick={() => void handleBatchConvert()}
+                  className="primary-button flex items-center gap-2 px-4 py-2 text-xs font-semibold disabled:opacity-50"
+                >
+                  {batchRunning ? (
+                    <>
+                      <LoaderCircle size={14} className="animate-spin" />
+                      Converting {batchProgress?.current ?? 1} of {batchQueue.length}...
+                    </>
+                  ) : (
+                    <>
+                      <ListChecks size={13} />
+                      Convert {batchQueue.length} models to DFF / TXD
+                    </>
+                  )}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={converting || !modelPath.trim()}
+                  onClick={() => void handleConvert()}
+                  className="primary-button flex items-center gap-2 px-4 py-2 text-xs font-semibold disabled:opacity-50"
+                >
+                  {converting ? (
+                    <>
+                      <LoaderCircle size={14} className="animate-spin" />
+                      Building RenderWare pair...
+                    </>
+                  ) : (
+                    <>
+                      <Box size={13} />
+                      Convert to DFF / TXD
+                    </>
+                  )}
+                </button>
+              )}
             </div>
           </div>
+
+          {/* Batch queue */}
+          {batchQueue.length > 1 && (
+            <div className="panel space-y-3 p-5">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.06] pb-3">
+                <div className="flex items-center gap-2">
+                  <ListChecks size={14} className="text-cyan-300" />
+                  <h4 className="text-sm font-semibold text-white">
+                    Batch queue ({batchQueue.length} models)
+                  </h4>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={batchRunning}
+                    onClick={() => void handleAddBatchFiles()}
+                    className="subtle-button flex items-center gap-1.5 px-2.5 py-1 text-[11px] disabled:opacity-40"
+                  >
+                    <Plus size={11} />
+                    Add files
+                  </button>
+                  <button
+                    type="button"
+                    disabled={batchRunning}
+                    onClick={() => void handleAddBatchFolder()}
+                    className="subtle-button flex items-center gap-1.5 px-2.5 py-1 text-[11px] disabled:opacity-40"
+                  >
+                    <FolderOpen size={11} />
+                    Add folder
+                  </button>
+                  <button
+                    type="button"
+                    disabled={batchRunning}
+                    onClick={handleClearBatch}
+                    className="subtle-button px-2.5 py-1 text-[11px] text-zinc-400 disabled:opacity-40"
+                  >
+                    Clear
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-end gap-2">
+                <div className="min-w-0 flex-1 space-y-1.5">
+                  <label className="text-[11px] font-medium text-zinc-400">
+                    Shared output folder (optional)
+                  </label>
+                  <input
+                    type="text"
+                    value={batchOutputDir}
+                    readOnly
+                    placeholder="Leave blank to write beside each source"
+                    className="field w-full px-3 py-1.5 text-xs font-medium"
+                  />
+                </div>
+                <button
+                  type="button"
+                  disabled={batchRunning}
+                  onClick={() => void handleChooseBatchOutputDir()}
+                  className="subtle-button flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] disabled:opacity-40"
+                >
+                  <FolderOpen size={11} />
+                  Choose output folder
+                </button>
+                {batchOutputDir && (
+                  <button
+                    type="button"
+                    disabled={batchRunning}
+                    onClick={() => setBatchOutputDir("")}
+                    className="subtle-button px-2.5 py-1.5 text-[11px] text-zinc-400 disabled:opacity-40"
+                  >
+                    Clear output
+                  </button>
+                )}
+              </div>
+
+              <div className="space-y-2">
+                {batchQueue.map((item) => (
+                  <div
+                    key={item.path}
+                    className="rounded-xl border border-white/[0.06] bg-black/20 p-3"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="truncate text-xs font-medium text-white" title={item.path}>
+                          {item.label}
+                        </div>
+                        <div className="truncate font-mono text-[10px] text-zinc-500" title={item.path}>
+                          {item.path}
+                        </div>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        <span
+                          className={
+                            "rounded border px-1.5 py-0.5 text-[9px] font-medium " +
+                            (item.status === "done"
+                              ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+                              : item.status === "failed"
+                                ? "border-rose-500/30 bg-rose-500/10 text-rose-300"
+                                : item.status === "converting"
+                                  ? "border-cyan-500/30 bg-cyan-500/10 text-cyan-300"
+                                  : "border-white/[0.08] bg-white/[0.04] text-zinc-400")
+                          }
+                        >
+                          {item.status === "done"
+                            ? "Done"
+                            : item.status === "failed"
+                              ? "Failed"
+                              : item.status === "converting"
+                                ? "Converting..."
+                                : "Queued"}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={batchRunning}
+                          onClick={() => handleRemoveBatchItem(item.path)}
+                          aria-label={`Remove ${item.label} from the batch queue`}
+                          className="subtle-button flex items-center justify-center px-1.5 py-0.5 text-[11px] text-zinc-400 disabled:opacity-40"
+                        >
+                          <X size={11} />
+                        </button>
+                      </div>
+                    </div>
+
+                    {item.status === "done" && item.result && (
+                      <div className="mt-2 flex flex-wrap items-center gap-3 text-[10px] text-zinc-400">
+                        <span>.dff {formatBytes(item.result.dffSizeBytes)}</span>
+                        <span>.txd {formatBytes(item.result.txdSizeBytes)}</span>
+                        <button
+                          type="button"
+                          onClick={() => void handleOpenFolder(item.result?.dffPath || item.path)}
+                          className="subtle-button flex items-center gap-1 px-2 py-0.5 text-[10px]"
+                        >
+                          <FolderOpen size={10} />
+                          Show in folder
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleCopyPath(item.result?.dffPath || item.path)}
+                          className="subtle-button flex items-center gap-1 px-2 py-0.5 text-[10px]"
+                        >
+                          <Copy size={10} />
+                          Copy path
+                        </button>
+                      </div>
+                    )}
+
+                    {item.status === "failed" && item.error && (
+                      <p className="mt-2 break-words text-[10px] leading-relaxed text-rose-300/90">
+                        {item.error}
+                      </p>
+                    )}
+                  </div>
+                ))}
+              </div>
+
+              {batchRunning && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-cyan-500/25 bg-cyan-500/[0.06] px-3 py-2 text-[11px] text-cyan-200">
+                  <span>
+                    Converting {batchProgress?.current ?? 1} of {batchQueue.length}...
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void handleCancelBatch()}
+                    className="subtle-button px-2.5 py-1 text-[11px] text-cyan-200 hover:border-cyan-500/40"
+                  >
+                    Cancel remaining
+                  </button>
+                </div>
+              )}
+
+              {batchSummary && (
+                <div
+                  role="status"
+                  className="flex items-center gap-2 rounded-xl border border-white/[0.08] bg-white/[0.03] p-3 text-[11px] text-zinc-300"
+                >
+                  <Check size={12} className="shrink-0 text-emerald-400" />
+                  <span>{batchSummary}</span>
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Conversion outcome */}
           <AnimatePresence>

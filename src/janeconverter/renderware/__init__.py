@@ -38,7 +38,9 @@ from .constants import (
 from .converter import (
     RwConvertError,
     blender_info_payload,
+    convert_3d_batch_to_renderware,
     convert_3d_to_renderware,
+    discover_3d_batch_sources,
     mesh_from_payload,
 )
 from .dff_writer import (
@@ -78,6 +80,8 @@ from .verifier import verify_rw_pair
 __all__ = [
     # pipeline
     "convert_3d_to_renderware",
+    "convert_3d_batch_to_renderware",
+    "discover_3d_batch_sources",
     "mesh_from_payload",
     "blender_info_payload",
     "RwConvertError",

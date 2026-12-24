@@ -1,6 +1,8 @@
 use crate::model::{RwAddonSetupResult, RwBlenderInfo, RwConvertResult, RwInspectResult};
 use crate::paths::{find_python, packaged_engine, project_root};
 use rfd::FileDialog;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
@@ -21,30 +23,239 @@ const RW_MODEL_EXTENSIONS: &[&str] = &[
     "pmx", "pmd", "fbx", "obj", "glb", "gltf", "dae", "stl", "ply", "blend", "zip",
 ];
 
+/// Directories that only ever hold images or material side files. A batch scan
+/// never queues one of these as its own model, and never descends into one
+/// looking for models, because a `tex/` folder next to a mesh is part of that
+/// mesh rather than a second job.
+const RW_ASSET_DIRS: &[&str] = &[
+    "tex",
+    "textures",
+    "texture",
+    "images",
+    "img",
+    "maps",
+    "spa",
+    "sph",
+    "materials",
+    "mat",
+];
+
+/// How deep below a candidate subdirectory a model still counts. One packed
+/// release commonly nests `Character/Hero/model.pmx`, so two levels covers that
+/// without turning a whole drive scan into a queue.
+const RW_DISCOVERY_DEPTH: usize = 2;
+
+/// The picker and the multi-select picker share one filter stack so the two
+/// dialogs can never drift apart.
+fn rw_model_dialog(title: &str) -> FileDialog {
+    FileDialog::new()
+        .set_title(title)
+        .add_filter(
+            "3D Models & ZIP Packs (*.pmx;*.pmd;*.fbx;*.obj;*.glb;*.gltf;*.dae;*.stl;*.ply;*.blend;*.zip)",
+            RW_MODEL_EXTENSIONS,
+        )
+        .add_filter("MMD Model (*.pmx;*.pmd)", &["pmx", "pmd"])
+        .add_filter("Blender Scene (*.blend)", &["blend"])
+        .add_filter(
+            "Wavefront / FBX / glTF (*.obj;*.fbx;*.glb;*.gltf)",
+            &["obj", "fbx", "glb", "gltf"],
+        )
+        .add_filter("ZIP Pack (*.zip)", &["zip"])
+}
+
 #[tauri::command]
 pub async fn choose_3d_model_file() -> Option<String> {
     tauri::async_runtime::spawn_blocking(|| {
-        FileDialog::new()
-            .set_title(
-                "Choose a 3D Model or ZIP pack (.pmx, .pmd, .fbx, .obj, .glb, .gltf, .dae, .stl, .ply, .blend, .zip)",
-            )
-            .add_filter(
-                "3D Models & ZIP Packs (*.pmx;*.pmd;*.fbx;*.obj;*.glb;*.gltf;*.dae;*.stl;*.ply;*.blend;*.zip)",
-                RW_MODEL_EXTENSIONS,
-            )
-            .add_filter("MMD Model (*.pmx;*.pmd)", &["pmx", "pmd"])
-            .add_filter("Blender Scene (*.blend)", &["blend"])
-            .add_filter(
-                "Wavefront / FBX / glTF (*.obj;*.fbx;*.glb;*.gltf)",
-                &["obj", "fbx", "glb", "gltf"],
-            )
-            .add_filter("ZIP Pack (*.zip)", &["zip"])
-            .pick_file()
-            .map(|path| path.display().to_string())
+        rw_model_dialog(
+            "Choose a 3D Model or ZIP pack (.pmx, .pmd, .fbx, .obj, .glb, .gltf, .dae, .stl, .ply, .blend, .zip)",
+        )
+        .pick_file()
+        .map(|path| path.display().to_string())
     })
     .await
     .ok()
     .flatten()
+}
+
+/// Multi-select sibling of `choose_3d_model_file`, used by the batch queue.
+/// Returns an empty list when the dialog is dismissed so the caller can keep
+/// the current selection untouched.
+#[tauri::command]
+pub async fn rw_choose_3d_model_files() -> Vec<String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        rw_model_dialog("Choose 3D models or ZIP packs (multi-select, Ctrl or Shift to add)")
+            .pick_files()
+            .map(|paths| {
+                paths
+                    .into_iter()
+                    .map(|path| path.display().to_string())
+                    .collect()
+            })
+            .unwrap_or_default()
+    })
+    .await
+    .unwrap_or_default()
+}
+
+fn entry_label(path: &Path) -> String {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+fn path_extension_lower(path: &Path) -> String {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .map(|extension| extension.to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+fn is_archive_file(path: &Path) -> bool {
+    path.is_file() && path_extension_lower(path) == "zip"
+}
+
+/// A direct model input: any accepted mesh format that is not the `.zip`
+/// archive, which the batch scan queues as a whole pack instead.
+fn is_model_file(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    let extension = path_extension_lower(path);
+    if extension.is_empty() || extension == "zip" {
+        return false;
+    }
+    RW_MODEL_EXTENSIONS.contains(&extension.as_str())
+}
+
+fn is_hidden_entry(name: &str) -> bool {
+    name.starts_with('.')
+}
+
+fn is_asset_dir(name: &str) -> bool {
+    RW_ASSET_DIRS
+        .iter()
+        .any(|asset| name.eq_ignore_ascii_case(asset))
+}
+
+/// Reads a directory sorted case-insensitively, so a batch queue is stable
+/// between runs and between platforms instead of following the filesystem's
+/// arbitrary enumeration order.
+fn sorted_entries(dir: &Path) -> Vec<PathBuf> {
+    let Ok(reader) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut entries: Vec<PathBuf> = reader
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .collect();
+    entries.sort_by(|left, right| {
+        let left_label = entry_label(left).to_ascii_lowercase();
+        let right_label = entry_label(right).to_ascii_lowercase();
+        left_label
+            .cmp(&right_label)
+            .then_with(|| entry_label(left).cmp(&entry_label(right)))
+    });
+    entries
+}
+
+/// True when `dir` holds a model or a `.zip` pack within `depth` levels.
+fn contains_model_source(dir: &Path, depth: usize) -> bool {
+    if depth == 0 {
+        return false;
+    }
+    for entry in sorted_entries(dir) {
+        if entry.is_dir() {
+            if contains_model_source(&entry, depth - 1) {
+                return true;
+            }
+        } else if is_model_file(&entry) || is_archive_file(&entry) {
+            return true;
+        }
+    }
+    false
+}
+
+fn sort_case_insensitive(paths: &mut [PathBuf]) {
+    paths.sort_by(|left, right| {
+        entry_label(left)
+            .to_ascii_lowercase()
+            .cmp(&entry_label(right).to_ascii_lowercase())
+            .then_with(|| entry_label(left).cmp(&entry_label(right)))
+    });
+}
+
+/// Expands one chosen path into the list of models a batch run should convert.
+///
+/// A file is already a single job. A folder is treated as one model when it is
+/// really one model (a mesh beside its `tex/` images), and as a batch when it
+/// holds several `.zip` packs or several subfolders that each contain a model,
+/// which is the shape a downloaded model pack arrives in.
+pub fn discover_batch_sources(path: &Path) -> Vec<String> {
+    let single = || vec![path.display().to_string()];
+    if !path.is_dir() {
+        return if path.as_os_str().is_empty() {
+            Vec::new()
+        } else {
+            single()
+        };
+    }
+
+    let mut archives: Vec<PathBuf> = Vec::new();
+    let mut models: Vec<PathBuf> = Vec::new();
+    let mut subdirectories: Vec<PathBuf> = Vec::new();
+
+    for entry in sorted_entries(path) {
+        let name = entry_label(&entry);
+        if name.is_empty() || is_hidden_entry(&name) || name.eq_ignore_ascii_case("__MACOSX") {
+            continue;
+        }
+        if entry.is_dir() {
+            if is_asset_dir(&name) {
+                continue;
+            }
+            if contains_model_source(&entry, RW_DISCOVERY_DEPTH) {
+                subdirectories.push(entry);
+            }
+            continue;
+        }
+        if is_archive_file(&entry) {
+            archives.push(entry);
+        } else if is_model_file(&entry) {
+            models.push(entry);
+        }
+    }
+
+    if !models.is_empty() && archives.is_empty() && subdirectories.is_empty() {
+        // A lone mesh beside its images, or a flat folder of parts that the
+        // engine resolves as one model.
+        return single();
+    }
+
+    if archives.is_empty() && subdirectories.is_empty() {
+        return single();
+    }
+
+    let mut batch: Vec<PathBuf> = Vec::new();
+    batch.extend(archives);
+    batch.extend(models);
+    batch.extend(subdirectories);
+    sort_case_insensitive(&mut batch);
+    batch
+        .into_iter()
+        .map(|entry| entry.display().to_string())
+        .collect()
+}
+
+#[tauri::command]
+pub async fn rw_discover_batch_sources(path: String) -> Vec<String> {
+    let trimmed = path.trim().to_string();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    tauri::async_runtime::spawn_blocking(move || discover_batch_sources(Path::new(&trimmed)))
+        .await
+        .unwrap_or_default()
 }
 
 /// Picks a whole model folder instead of one file. This is the recommended
@@ -237,6 +448,58 @@ pub async fn rw_convert(
 mod tests {
     use super::*;
 
+    /// Builds a throwaway directory tree under the system temp dir. The
+    /// workspace has no `tempfile` dev-dependency, so the helper keeps its own
+    /// unique name and removes itself on drop instead of adding a crate.
+    struct TempTree(PathBuf);
+
+    impl TempTree {
+        fn new(label: &str) -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or(0);
+            let root = std::env::temp_dir().join(format!(
+                "janeconverter-rw-{label}-{}-{nanos}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&root).expect("create temp tree");
+            Self(root)
+        }
+
+        fn root(&self) -> &Path {
+            &self.0
+        }
+
+        fn dir(&self, relative: &str) -> PathBuf {
+            let path = self.0.join(relative);
+            fs::create_dir_all(&path).expect("create temp subdirectory");
+            path
+        }
+
+        fn file(&self, relative: &str) -> PathBuf {
+            let path = self.0.join(relative);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).expect("create temp parent");
+            }
+            fs::write(&path, b"stub").expect("write temp file");
+            path
+        }
+    }
+
+    impl Drop for TempTree {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn labels(paths: &[String]) -> Vec<String> {
+        paths
+            .iter()
+            .map(|path| entry_label(Path::new(path)))
+            .collect()
+    }
+
     #[test]
     fn model_extensions_accept_zip_packs_beside_every_mesh_format() {
         assert!(RW_MODEL_EXTENSIONS.contains(&"zip"));
@@ -407,5 +670,100 @@ mod tests {
         // heavy high-quality conversion is never killed by this bridge.
         assert!(RW_CONVERT_TIMEOUT.as_secs() >= 900);
         assert!(RW_CONVERT_TIMEOUT > RW_INSPECT_TIMEOUT);
+    }
+
+    #[test]
+    fn discover_keeps_a_single_model_folder_whole() {
+        // One .pmx beside its tex/ images is one model, not a two-item batch,
+        // so the engine still sees the folder and can resolve the textures.
+        let tree = TempTree::new("single-model");
+        tree.file("hero.pmx");
+        tree.file("tex/body.png");
+        tree.file("tex/face.png");
+
+        let discovered = discover_batch_sources(tree.root());
+
+        assert_eq!(discovered, vec![tree.root().display().to_string()]);
+    }
+
+    #[test]
+    fn discover_returns_a_plain_file_as_its_own_batch() {
+        let tree = TempTree::new("one-file");
+        let model = tree.file("hero.zip");
+
+        let discovered = discover_batch_sources(&model);
+
+        assert_eq!(discovered, vec![model.display().to_string()]);
+    }
+
+    #[test]
+    fn discover_expands_a_pack_of_archives_and_model_folders() {
+        let tree = TempTree::new("batch-pack");
+        tree.file("a_hero.zip");
+        tree.file("b_rival.zip");
+        tree.file("loose.fbx");
+        tree.file("Miku/body.pmx");
+        tree.file("Miku/tex/body.png");
+        tree.file("Nested/Deep/model.glb");
+        // Noise a real download carries: macOS metadata, hidden folders and a
+        // bare image folder must never become queued jobs.
+        tree.file("__MACOSX/._a_hero.zip");
+        tree.file(".git/objects/blob.pmx");
+        tree.file("Textures/skin.png");
+        tree.file("tex/ignored.png");
+        tree.dir("Empty");
+        tree.file("readme.txt");
+
+        let discovered = discover_batch_sources(tree.root());
+        let names = labels(&discovered);
+
+        assert_eq!(
+            names,
+            vec!["a_hero.zip", "b_rival.zip", "loose.fbx", "Miku", "Nested",]
+        );
+        assert!(!names.contains(&"tex".to_string()));
+        assert!(!names.contains(&"Textures".to_string()));
+        assert!(!names.contains(&"__MACOSX".to_string()));
+        assert!(!names.contains(&"Empty".to_string()));
+        assert!(!names.contains(&"readme.txt".to_string()));
+    }
+
+    #[test]
+    fn discover_ignores_archive_only_subdirectories() {
+        // A subfolder with no model and no zip inside depth two is a support
+        // folder, so a flat model folder keeps collapsing to one job.
+        let tree = TempTree::new("support-only");
+        tree.file("hero.pmx");
+        tree.file("docs/notes.txt");
+
+        let discovered = discover_batch_sources(tree.root());
+
+        assert_eq!(discovered, vec![tree.root().display().to_string()]);
+    }
+
+    #[test]
+    fn discover_sorts_deterministically_regardless_of_case() {
+        let tree = TempTree::new("sorting");
+        tree.file("zeta.zip");
+        tree.file("Alpha.zip");
+        tree.file("mike.zip");
+
+        let names = labels(&discover_batch_sources(tree.root()));
+
+        assert_eq!(names, vec!["Alpha.zip", "mike.zip", "zeta.zip"]);
+    }
+
+    #[test]
+    fn discover_returns_nothing_for_an_empty_path() {
+        assert!(discover_batch_sources(Path::new("")).is_empty());
+    }
+
+    #[test]
+    fn asset_directory_names_cover_the_common_texture_folders() {
+        for name in ["tex", "TEX", "Textures", "texture", "images", "maps", "mat"] {
+            assert!(is_asset_dir(name), "{name} must count as an asset folder");
+        }
+        assert!(!is_asset_dir("Miku"));
+        assert!(!is_asset_dir("model"));
     }
 }
