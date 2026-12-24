@@ -487,10 +487,29 @@ _JP_EXACT = {
 }
 
 _JP_PREFIXES: tuple[tuple[str, int, int], ...] = (
-    ("左足首", BONE_L_FOOT, BONE_L_FOOT),
-    ("右足首", BONE_R_FOOT, BONE_R_FOOT),
+    # Toe box first. 足先 / つま先 / 爪先 / 足指 all mean "toe tip", and on an MMD
+    # ped the shoe is skinned to them (``左足先EX`` plus its ``Skn_*_FootTie_*``
+    # children). They must resolve BEFORE the bare 足 -> Thigh prefix below,
+    # otherwise the readme's shoe lands on the upper leg: ``左足先EX`` starts with
+    # ``左足``, so it used to be read as a thigh bone and 29.5% of the boot was
+    # welded to the hips.
+    ("左足先", BONE_L_TOE, BONE_L_TOE),
+    ("右足先", BONE_R_TOE, BONE_R_TOE),
     ("左つま先", BONE_L_TOE, BONE_L_TOE),
     ("右つま先", BONE_R_TOE, BONE_R_TOE),
+    ("左爪先", BONE_L_TOE, BONE_L_TOE),
+    ("右爪先", BONE_R_TOE, BONE_R_TOE),
+    ("左足指", BONE_L_TOE, BONE_L_TOE),
+    ("右足指", BONE_R_TOE, BONE_R_TOE),
+    # Ankle and heel names sit on the foot, also ahead of 足 -> Thigh: ``左足首D``
+    # and ``左足首補助`` carry the whole heel of the boot, and かかと / 踵 are the
+    # same joint under their everyday names.
+    ("左足首", BONE_L_FOOT, BONE_L_FOOT),
+    ("右足首", BONE_R_FOOT, BONE_R_FOOT),
+    ("左かかと", BONE_L_FOOT, BONE_L_FOOT),
+    ("右かかと", BONE_R_FOOT, BONE_R_FOOT),
+    ("左踵", BONE_L_FOOT, BONE_L_FOOT),
+    ("右踵", BONE_R_FOOT, BONE_R_FOOT),
     ("左ひざ", BONE_L_CALF, BONE_L_CALF),
     ("右ひざ", BONE_R_CALF, BONE_R_CALF),
     ("左手首", BONE_L_HAND, BONE_L_HAND),
@@ -955,6 +974,9 @@ class PedRig:
     # Faces in retail winding. The fit mirrors the source axes, so the corner
     # order may differ from ``mesh.faces``; the writer must use these.
     faces: list[tuple[int, int, int, int]] | None = None
+    # The arm rest-pose retarget that ran, or ``None`` when the source was
+    # already at the retail arm angle (or had no usable arm chain).
+    arm_retarget: "ArmRetarget | None" = None
 
     @property
     def world_matrices(self) -> tuple[tuple[float, ...], ...]:
@@ -1194,6 +1216,11 @@ _PRIMARY_BONE_NAMES: dict[int, tuple[str, ...]] = {
     BONE_R_CALF: ("右ひざ", "rightleg", "rcalf", "rightcalf", "rightlowerleg"),
     BONE_L_FOOT: ("左足首", "leftfoot", "lfoot", "leftankle"),
     BONE_R_FOOT: ("右足首", "rightfoot", "rfoot", "rightankle"),
+    # The toe pivot only ever comes from a real toe bone, so the shoe's tip bone
+    # (``左足先EX`` on an MMD ped) anchors the slot instead of the slot inheriting
+    # a retail offset off the ankle.
+    BONE_L_TOE: ("左つま先", "左足先", "lefttoe", "lefttoe0", "ltoe", "ltoe0"),
+    BONE_R_TOE: ("右つま先", "右足先", "righttoe", "righttoe0", "rtoe", "rtoe0"),
 }
 
 # Words that mark a bone as an accessory rather than anatomy.
@@ -1300,6 +1327,364 @@ def _fitted_bone_positions(
             anchor[2] + retail[2] - retail_parent[2],
         )
     return [position or (0.0, 0.0, 0.0) for position in positions]
+
+
+# --- arm rest-pose retargeting --------------------------------------------
+
+# The two arm chains, shoulder pivot to fingertip. These are the only bones that
+# ever take a non-identity skinning delta, so the torso, wings, head, breasts,
+# hands-free sleeves and legs come through completely untouched.
+SA_ARM_CHAINS: tuple[tuple[int, ...], ...] = (
+    (BONE_L_UPPERARM, BONE_L_FOREARM, BONE_L_HAND, BONE_L_FINGER, BONE_L_FINGER01),
+    (BONE_R_UPPERARM, BONE_R_FOREARM, BONE_R_HAND, BONE_R_FINGER, BONE_R_FINGER01),
+)
+
+# Retail ``ballas1.dff`` hangs its upper arms 69.7 degrees below horizontal on
+# the left and 68.8 on the right (both read off SA_BONE_POSITIONS). A source
+# whose upper arm already sits this close to that angle is retail posed (a stock
+# rig, a re-export, or a mesh whose arm bones fell back to retail offsets), so it
+# is left alone rather than nudged by float noise.
+SA_ARM_RETARGET_MIN_DEGREES = 3.0
+
+
+def _unit3(vector: Sequence[float]) -> tuple[float, float, float] | None:
+    """Normalised vector, or ``None`` when it is degenerate or non-finite."""
+    x, y, z = float(vector[0]), float(vector[1]), float(vector[2])
+    length = math.sqrt(x * x + y * y + z * z)
+    if not math.isfinite(length) or length <= 1e-12:
+        return None
+    return (x / length, y / length, z / length)
+
+
+def _angle_between_degrees(
+    direction_a: Sequence[float], direction_b: Sequence[float]
+) -> float:
+    """Angle in degrees between two directions, clamped against round-off."""
+    unit_a = _unit3(direction_a)
+    unit_b = _unit3(direction_b)
+    if unit_a is None or unit_b is None:
+        return 0.0
+    dot = (
+        unit_a[0] * unit_b[0]
+        + unit_a[1] * unit_b[1]
+        + unit_a[2] * unit_b[2]
+    )
+    return math.degrees(math.acos(max(-1.0, min(1.0, dot))))
+
+
+def rotation_between(
+    direction_a: Sequence[float], direction_b: Sequence[float]
+) -> tuple[float, ...] | None:
+    """Shortest-arc 3D rotation ``R`` with ``direction_a @ R == direction_b``.
+
+    Rodrigues' formula applied to the orthonormal pair, so the result is
+    orthonormal to 1e-16 with determinant ``+1`` and no quaternion round trip.
+    The matrix is row-major in the same row-vector convention as
+    :func:`rotate3`, so a delta transform is ``(v - src) @ R + dst``.
+    """
+    unit_a = _unit3(direction_a)
+    unit_b = _unit3(direction_b)
+    if unit_a is None or unit_b is None:
+        return None
+    ax, ay, az = unit_a
+    bx, by, bz = unit_b
+    cosine = ax * bx + ay * by + az * bz
+    if cosine >= 1.0 - 1e-15:
+        return IDENTITY_ROTATION
+    if cosine <= -1.0 + 1e-15:
+        # Opposite directions: a half turn about any perpendicular axis works.
+        axis = _unit3(cross3(unit_a, (0.0, 1.0, 0.0))) or _unit3(
+            cross3(unit_a, (1.0, 0.0, 0.0))
+        )
+        if axis is None:
+            return IDENTITY_ROTATION
+        nx, ny, nz = axis
+        return (
+            2.0 * nx * nx - 1.0, 2.0 * nx * ny, 2.0 * nx * nz,
+            2.0 * ny * nx, 2.0 * ny * ny - 1.0, 2.0 * ny * nz,
+            2.0 * nz * nx, 2.0 * nz * ny, 2.0 * nz * nz - 1.0,
+        )
+    # Rc = c*I + K + v v^T / (1 + c) rotates a onto b for column vectors. The
+    # row-vector convention this module uses needs the transpose, and K^T = -K,
+    # so every entry is ``c*d_ij - K_ij + v_i*v_j/(1+c)``.
+    vx = ay * bz - az * by
+    vy = az * bx - ax * bz
+    vz = ax * by - ay * bx
+    k = 1.0 / (1.0 + cosine)
+    return (
+        cosine + vx * vx * k, vz + vx * vy * k, -vy + vx * vz * k,
+        -vz + vy * vx * k, cosine + vy * vy * k, vx + vy * vz * k,
+        vy + vz * vx * k, -vx + vz * vy * k, cosine + vz * vz * k,
+    )
+
+
+def _stock_arm_directions(
+    chain: Sequence[int],
+) -> tuple[tuple[float, float, float], ...] | None:
+    """Retail unit bone axes for one arm chain, straight out of SA_BONE_POSITIONS."""
+    upper, fore, hand, finger, finger01 = chain
+    directions = []
+    for parent, child in (
+        (upper, fore),
+        (fore, hand),
+        (hand, finger),
+        (finger, finger01),
+    ):
+        parent_pivot = SA_BONE_POSITIONS[parent]
+        child_pivot = SA_BONE_POSITIONS[child]
+        unit = _unit3(
+            (
+                child_pivot[0] - parent_pivot[0],
+                child_pivot[1] - parent_pivot[1],
+                child_pivot[2] - parent_pivot[2],
+            )
+        )
+        if unit is None:
+            return None
+        directions.append(unit)
+    return tuple(directions)
+
+
+@dataclass(frozen=True)
+class ArmRetarget:
+    """A completed arm rest-pose retarget: target skeleton plus moved geometry."""
+
+    positions: list[tuple[float, float, float]]
+    vertices: list[tuple[float, float, float]]
+    normals: list[tuple[float, float, float]]
+    source_degrees: tuple[float, float]
+    target_degrees: tuple[float, float]
+
+
+def _arm_angle_below_horizontal(
+    positions: Sequence[Sequence[float]], chain: Sequence[int]
+) -> float:
+    """How far one upper arm hangs below the horizontal plane, in degrees.
+
+    Retail ``ballas1.dff`` measures 69.7 on the left and 68.8 on the right; an
+    MMD T-pose measures 0 and its authored A-pose about 37, which is exactly the
+    flare that turns the ``ped.ifp`` idle into an "O".
+    """
+    upper, fore = chain[0], chain[1]
+    delta = (
+        float(positions[fore][0]) - float(positions[upper][0]),
+        float(positions[fore][1]) - float(positions[upper][1]),
+        float(positions[fore][2]) - float(positions[upper][2]),
+    )
+    horizontal = math.hypot(delta[1], delta[2])
+    if math.hypot(horizontal, delta[0]) <= 1e-12:
+        return 0.0
+    return math.degrees(math.atan2(-delta[0], horizontal))
+
+
+def retarget_arm_rest_pose(
+    positions: Sequence[Sequence[float]],
+    vertices: Sequence[Sequence[float]],
+    normals: Sequence[Sequence[float]],
+    bone_indices: Sequence[Sequence[int]],
+    bone_weights: Sequence[Sequence[float]],
+) -> ArmRetarget | None:
+    """Rotate both arm chains onto the retail ``ballas1.dff`` rest angle.
+
+    The mesh arrives in retail Pelvis-bind space (+X Up, +Y Forward, +Z Left)
+    with its own authored rest pose, which for an MMD / PMX ped hangs the arms at
+    an A-pose: about 37 degrees below horizontal against retail's 69.7. Left
+    alone, ``ped.ifp`` rotates that flare inward and the forearms cross into an
+    "O". So the target skeleton keeps every shoulder pivot exactly where the
+    character has it, lays the rest of each chain along the retail bone axes at
+    the character's own limb lengths, and the mesh is carried there by linear
+    blend skinning against its own already-mapped SA weights.
+
+    Every joint stays continuous because each bone's delta is
+    ``v -> (v - src) @ R + dst`` and ``R`` maps the source bone vector onto the
+    retail one: the elbow resolves to ``dst[forearm]`` from either side to float
+    precision, and so does the wrist. Only the ten arm bones ever take a
+    non-identity delta, so torso, wings, hair, breasts and legs are bit-identical.
+
+    Returns ``None`` when nothing is worth retargeting: no usable arm chain, or
+    both upper arms already within :data:`SA_ARM_RETARGET_MIN_DEGREES` of retail.
+    """
+    if len(positions) != SA_BONE_COUNT:
+        return None
+    if not vertices:
+        return None
+    source = [tuple(float(c) for c in p[:3]) for p in positions]
+    targets = list(source)
+    deltas: dict[
+        int, tuple[tuple[float, ...], tuple[float, float, float], tuple[float, float, float]]
+    ] = {}
+    source_degrees: list[float] = []
+    target_degrees: list[float] = []
+
+    for chain in SA_ARM_CHAINS:
+        upper, fore, hand, finger, finger01 = chain
+        stock = _stock_arm_directions(chain)
+        if stock is None:
+            continue
+        u_stock, f_stock, h_stock, t_stock = stock
+        upper_pivot = source[upper]
+        fore_pivot = source[fore]
+        hand_pivot = source[hand]
+        finger_pivot = source[finger]
+        finger_tip = source[finger01]
+        u_src = (
+            fore_pivot[0] - upper_pivot[0],
+            fore_pivot[1] - upper_pivot[1],
+            fore_pivot[2] - upper_pivot[2],
+        )
+        f_src = (
+            hand_pivot[0] - fore_pivot[0],
+            hand_pivot[1] - fore_pivot[1],
+            hand_pivot[2] - fore_pivot[2],
+        )
+        h_src = (
+            finger_pivot[0] - hand_pivot[0],
+            finger_pivot[1] - hand_pivot[1],
+            finger_pivot[2] - hand_pivot[2],
+        )
+        t_src = (
+            finger_tip[0] - finger_pivot[0],
+            finger_tip[1] - finger_pivot[1],
+            finger_tip[2] - finger_pivot[2],
+        )
+        unit_u = _unit3(u_src)
+        unit_f = _unit3(f_src)
+        if unit_u is None or unit_f is None:
+            continue
+        deviation = min(
+            _angle_between_degrees(unit_u, u_stock),
+            _angle_between_degrees(unit_u, (-u_stock[0], -u_stock[1], -u_stock[2])),
+        )
+        if deviation < SA_ARM_RETARGET_MIN_DEGREES:
+            continue
+        # One shortest-arc rotation per bone, each mapping that bone's own source
+        # axis onto its retail axis. Rotating hand and finger by the forearm's
+        # rotation instead would break continuity at the hand->finger joint and
+        # pinch the palm, so every bone gets its own.
+        unit_h = _unit3(h_src)
+        unit_t = _unit3(t_src)
+        if unit_h is None:
+            unit_h = unit_f
+        if unit_t is None:
+            unit_t = unit_h
+        rotations = [
+            rotation_between(unit_u, u_stock),
+            rotation_between(unit_f, f_stock),
+            rotation_between(unit_h, h_stock),
+            rotation_between(unit_t, t_stock),
+        ]
+        if any(rotation is None for rotation in rotations):
+            continue
+        r_upper, r_fore, r_hand, r_finger = rotations
+        length_u = math.sqrt(u_src[0] ** 2 + u_src[1] ** 2 + u_src[2] ** 2)
+        length_f = math.sqrt(f_src[0] ** 2 + f_src[1] ** 2 + f_src[2] ** 2)
+        length_h = math.sqrt(h_src[0] ** 2 + h_src[1] ** 2 + h_src[2] ** 2)
+        length_t = math.sqrt(t_src[0] ** 2 + t_src[1] ** 2 + t_src[2] ** 2)
+
+        # The shoulder is the anchor; the rest of the chain follows retail.
+        targets[fore] = (
+            upper_pivot[0] + u_stock[0] * length_u,
+            upper_pivot[1] + u_stock[1] * length_u,
+            upper_pivot[2] + u_stock[2] * length_u,
+        )
+        targets[hand] = (
+            targets[fore][0] + f_stock[0] * length_f,
+            targets[fore][1] + f_stock[1] * length_f,
+            targets[fore][2] + f_stock[2] * length_f,
+        )
+        targets[finger] = (
+            targets[hand][0] + h_stock[0] * length_h,
+            targets[hand][1] + h_stock[1] * length_h,
+            targets[hand][2] + h_stock[2] * length_h,
+        )
+        targets[finger01] = (
+            targets[finger][0] + t_stock[0] * length_t,
+            targets[finger][1] + t_stock[1] * length_t,
+            targets[finger][2] + t_stock[2] * length_t,
+        )
+
+        # ``v -> (v - src[b]) @ R_b + dst[b]`` for every bone in the chain, so
+        # each joint resolves to its own target from either side of the seam.
+        deltas[upper] = (r_upper, upper_pivot, targets[upper])
+        deltas[fore] = (r_fore, fore_pivot, targets[fore])
+        deltas[hand] = (r_hand, hand_pivot, targets[hand])
+        deltas[finger] = (r_finger, finger_pivot, targets[finger])
+        deltas[finger01] = (r_finger, finger_tip, targets[finger01])
+        source_degrees.append(_arm_angle_below_horizontal(source, chain))
+        target_degrees.append(_arm_angle_below_horizontal(targets, chain))
+
+    if not deltas:
+        return None
+
+    def transformed(
+        index: int, position: Sequence[float]
+    ) -> tuple[float, float, float]:
+        """Smooth LBS of one vertex through its own normalised SA weights."""
+        x = y = z = 0.0
+        for bone, weight in zip(bone_indices[index], bone_weights[index]):
+            weight = float(weight)
+            if weight <= 0.0:
+                continue
+            delta = deltas.get(int(bone))
+            if delta is None:
+                # Clavicle, Spine1, wings, legs: the transform is the identity,
+                # so a shoulder vertex blended onto the clavicle stays put and
+                # the crease bends smoothly instead of tearing.
+                x += weight * position[0]
+                y += weight * position[1]
+                z += weight * position[2]
+                continue
+            rotation, src, dst = delta
+            offset = (
+                float(position[0]) - src[0],
+                float(position[1]) - src[1],
+                float(position[2]) - src[2],
+            )
+            moved = rotate3(offset, rotation)
+            x += weight * (moved[0] + dst[0])
+            y += weight * (moved[1] + dst[1])
+            z += weight * (moved[2] + dst[2])
+        return (x, y, z)
+
+    def rotated(index: int, normal: Sequence[float]) -> tuple[float, float, float]:
+        """Matching normal transform: the same weights, rotation only."""
+        x = y = z = 0.0
+        for bone, weight in zip(bone_indices[index], bone_weights[index]):
+            weight = float(weight)
+            if weight <= 0.0:
+                continue
+            delta = deltas.get(int(bone))
+            if delta is None:
+                x += weight * normal[0]
+                y += weight * normal[1]
+                z += weight * normal[2]
+                continue
+            unit = rotate3(normal, delta[0])
+            x += weight * unit[0]
+            y += weight * unit[1]
+            z += weight * unit[2]
+        unit = _unit3((x, y, z))
+        if unit is not None:
+            return unit
+        return (float(normal[0]), float(normal[1]), float(normal[2]))
+
+    moved_vertices: list[tuple[float, float, float]] = [
+        transformed(index, vertices[index]) for index in range(len(vertices))
+    ]
+    if len(normals) == len(vertices):
+        moved_normals: list[tuple[float, float, float]] = [
+            rotated(index, normals[index]) for index in range(len(normals))
+        ]
+    else:
+        moved_normals = [tuple(float(c) for c in n[:3]) for n in normals]
+
+    return ArmRetarget(
+        positions=targets,
+        vertices=moved_vertices,
+        normals=moved_normals,
+        source_degrees=tuple(source_degrees),
+        target_degrees=tuple(target_degrees),
+    )
 
 
 def _fit_mesh(mesh: MeshData):
@@ -1518,6 +1903,28 @@ def compute_ped_rig(mesh: MeshData) -> PedRig:
         used_set.add(BONE_PELVIS)
     max_weights = max(1, min(4, max_weights))
 
+    # An MMD / PMX ped is authored in an A-pose, so its arms hang about 37
+    # degrees below horizontal where retail ballas1.dff hangs them at 69.7. Left
+    # as authored, ped.ifp swings that flare inward and the forearms cross into an
+    # "O", so both chains are retargeted onto the retail rest angle here, after
+    # the weights are normalized and in retail Pelvis-bind space. Boneless meshes
+    # and meshes already at retail angles fall straight through.
+    arm_retarget = None
+    if fitted_positions is not None:
+        arm_retarget = retarget_arm_rest_pose(
+            skeleton.positions,
+            vertices,
+            normals,
+            bone_indices,
+            bone_weights,
+        )
+    if arm_retarget is not None:
+        vertices = list(arm_retarget.vertices)
+        if arm_retarget.normals:
+            normals = list(arm_retarget.normals)
+        skeleton = _build_skeleton(arm_retarget.positions)
+        fitted = True
+
     return PedRig(
         bone_indices=bone_indices,
         bone_weights=bone_weights,
@@ -1528,6 +1935,7 @@ def compute_ped_rig(mesh: MeshData) -> PedRig:
         fitted=fitted,
         skeleton=skeleton,
         faces=faces,
+        arm_retarget=arm_retarget,
     )
 
 

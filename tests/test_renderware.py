@@ -120,6 +120,7 @@ from janeconverter.renderware.ped_rig import (
     BONE_R_TOE,
     BONE_R_UPPERARM,
     BONE_SPINE1,
+    SA_ARM_CHAINS,
     SA_BONES,
     SA_BONE_COUNT,
     SA_GROUND_X,
@@ -132,6 +133,7 @@ from janeconverter.renderware.ped_rig import (
     map_pmx_bones_to_sa,
     matmul4,
 )
+from janeconverter.renderware import ped_rig as ped_rig_module
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MODEL_RS = os.path.join(REPO_ROOT, "desktop-ui", "src-tauri", "src", "model.rs")
@@ -3192,6 +3194,102 @@ def test_map_pmx_bones_to_sa_jp_and_en():
         assert map_pmx_bones_to_sa([name]) == [expected], name
 
 
+# The toe box must never be read as a thigh. 足先 / つま先 / 爪先 / 足指 all mean
+# "toe tip", and every one of them is prefixed with (or contains) 足, so the bare
+# 足 -> Thigh prefix used to win the match: 左足先EX was read as an upper-leg
+# bone and 29.46% of the 鞋 / 鞋+ shoe material on the Remielle-White ped was
+# welded to L/R Thigh, which stretched the feet into the knees the moment
+# ped.ifp bent the ankle. The toe words are now resolved before 足.
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("左足先EX", BONE_L_TOE),
+        ("右足先EX", BONE_R_TOE),
+        ("左足先", BONE_L_TOE),
+        ("右足先", BONE_R_TOE),
+        ("左爪先", BONE_L_TOE),
+        ("右足指", BONE_R_TOE),
+        ("左足指", BONE_L_TOE),
+        ("右爪先", BONE_R_TOE),
+        # The already-supported spellings keep working.
+        ("左つま先", BONE_L_TOE),
+        ("右つま先", BONE_R_TOE),
+        # Suffixed variants resolve through the same prefix.
+        ("左足先EX先", BONE_L_TOE),
+        ("右足先EX_02", BONE_R_TOE),
+    ],
+)
+def test_jp_toe_names_never_map_to_a_thigh(name, expected):
+    mapped = map_pmx_bones_to_sa([name])
+    assert mapped == [expected], name
+    assert BONE_L_THIGH not in mapped, name
+    assert BONE_R_THIGH not in mapped, name
+
+
+# 足首 / かかと / 踵 are the ankle and heel joint. On an MMD ped the boot heel
+# rides 左足首D and 左足首補助, so these must also beat the 足 -> Thigh prefix.
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("左かかと", BONE_L_FOOT),
+        ("右踵", BONE_R_FOOT),
+        ("左踵", BONE_L_FOOT),
+        ("右かかと", BONE_R_FOOT),
+        ("左足首", BONE_L_FOOT),
+        ("右足首", BONE_R_FOOT),
+        ("左足首D", BONE_L_FOOT),
+        ("右足首補助", BONE_R_FOOT),
+    ],
+)
+def test_jp_heel_and_ankle_names_never_map_to_a_thigh(name, expected):
+    mapped = map_pmx_bones_to_sa([name])
+    assert mapped == [expected], name
+    assert BONE_L_THIGH not in mapped, name
+    assert BONE_R_THIGH not in mapped, name
+    # And the ankle/heel is never mangled onto the toe either.
+    assert BONE_L_TOE not in mapped, name
+    assert BONE_R_TOE not in mapped, name
+
+
+def test_foottie_child_of_a_toe_bone_inherits_the_toe_slot():
+    """An unnamed skirt-style child rides its parent: toe, never thigh.
+
+    ``Skn_Ori_L_FootTie_02`` carries no bone word the ladder recognises, so it
+    falls through to the parent walk. With ``左足先EX`` now mapping to the toe
+    slot the shoe's tie bone follows it there instead of being dragged onto the
+    hip bone with it.
+    """
+    names = [
+        "センター",
+        "左足",
+        "左足首",
+        "左足先EX",
+        "Skn_Ori_L_FootTie_02",
+        "右足",
+        "右足首",
+        "右足先EX",
+        "Skn_Ori_R_FootTie_02",
+    ]
+    parents = [-1, 0, 1, 2, 3, 0, 5, 6, 7]
+    mapped = map_pmx_bones_to_sa(names, None, parents)
+    assert mapped == [
+        BONE_PELVIS,
+        BONE_L_THIGH,
+        BONE_L_FOOT,
+        BONE_L_TOE,
+        BONE_L_TOE,
+        BONE_R_THIGH,
+        BONE_R_FOOT,
+        BONE_R_TOE,
+        BONE_R_TOE,
+    ]
+    # The shoe tie bone is the regression: it used to land on the thigh.
+    assert mapped[4] == BONE_L_TOE
+    assert mapped[4] != BONE_L_THIGH
+    assert mapped[8] == BONE_R_TOE
+    assert mapped[8] != BONE_R_THIGH
+
+
 def test_map_pmx_bones_walks_unmapped_children_to_sa_ancestors():
     names = ["全ての親", "上半身", "謎の補助", "髪飾り", "スカート", "その他パーツ"]
     parents = [-1, 0, 1, 2, -1, -1]
@@ -3741,6 +3839,375 @@ def test_pmx_with_giant_back_wings_still_pins_the_pelvis_to_the_origin():
     # And the wing really is behind the body: source +Z (the MMD back direction)
     # becomes retail -Y, which is behind a ped because +Y is Forward.
     assert rig.vertices[3][1] < -5.0
+
+
+# --- 10b. arm rest-pose retargeting ---------------------------------------
+
+
+# Retail ballas1.dff hangs the upper arms this far below horizontal, read off
+# SA_BONE_POSITIONS: 69.725 on the left, 68.825 on the right. An MMD / PMX ped is
+# authored in an A-pose about 37 degrees, which is the flare that makes ped.ifp
+# cross the forearms into an "O" in SA-MP.
+RETAIL_ARM_DEGREES_L = 69.725
+RETAIL_ARM_DEGREES_R = 68.825
+
+
+def build_posed_ped_mesh(arm_degrees: float, name: str = "posed_ped") -> MeshData:
+    """A Y-up MMD ped rigged in an A-pose (or T-pose) at ``arm_degrees``.
+
+    The arms are straight chains of real bone pivots, so the retarget has genuine
+    limb lengths to preserve. Every bone segment is a closed outward-wound tube, so
+    the surface really does have a consistent outward side and the retarget can be
+    held to it. Torso, head, legs and a wing anchor prove the non-arm parts stay
+    untouched.
+    """
+    angle = math.radians(arm_degrees)
+
+    def arm_direction(sign: float) -> tuple[float, float, float]:
+        # MMD is Y-up with +X Left, so an arm hangs out and down from the shoulder.
+        return (sign * math.cos(angle), -math.sin(angle), 0.0)
+
+    def chain(sign: float, shoulder):
+        direction = arm_direction(sign)
+        points = [shoulder]
+        for length in (0.28, 0.26, 0.09, 0.06):
+            points.append(
+                tuple(points[-1][axis] + direction[axis] * length for axis in range(3))
+            )
+        return points
+
+    left = chain(1.0, (0.0, 1.42, 0.20))
+    right = chain(-1.0, (0.0, 1.42, -0.20))
+
+    bones = [
+        ("全ての親", (0.0, 0.90, 0.0), -1),
+        ("センター", (0.0, 0.90, 0.0), 0),
+        ("上半身", (0.0, 1.05, 0.0), 1),
+        ("上半身2", (0.0, 1.30, 0.0), 2),
+        ("首", (0.0, 1.50, 0.0), 3),
+        ("頭", (0.0, 1.60, 0.0), 4),
+        ("左肩", (0.0, 1.40, 0.12), 3),
+        ("左腕", left[0], 6),
+        ("左ひじ", left[1], 7),
+        ("左手首", left[2], 8),
+        ("左人指1", left[3], 9),
+        ("左人指2", left[4], 10),
+        ("右肩", (0.0, 1.40, -0.12), 3),
+        ("右腕", right[0], 12),
+        ("右ひじ", right[1], 13),
+        ("右手首", right[2], 14),
+        ("右人指1", right[3], 15),
+        ("右人指2", right[4], 16),
+        ("左足", (0.10, 0.90, 0.10), 1),
+        ("右足", (-0.10, 0.90, -0.10), 1),
+        ("左ひざ", (0.10, 0.50, 0.10), 18),
+        ("右ひざ", (-0.10, 0.50, -0.10), 19),
+        ("はばたき全親", (0.0, 1.20, 0.0), 3),
+    ]
+
+    vertices: list[tuple[float, float, float]] = []
+    normals: list[tuple[float, float, float]] = []
+    indices: list[tuple[int, int, int, int]] = []
+    weights: list[tuple[float, float, float, float]] = []
+    faces: list[tuple[int, int, int, int]] = []
+
+    def add(position, normal, bone: int) -> int:
+        vertices.append(position)
+        normals.append(normal)
+        indices.append((bone, 0, 0, 0))
+        weights.append((1.0, 0.0, 0.0, 0.0))
+        return len(vertices) - 1
+
+    def tube(start, end, radius: float, bone: int, segments: int = 8) -> None:
+        """One closed outward-wound cylinder from ``start`` to ``end``."""
+        axis = tuple(end[i] - start[i] for i in range(3))
+        length = math.sqrt(sum(component * component for component in axis))
+        unit = tuple(component / length for component in axis)
+        # Any perpendicular pair gives the ring its basis.
+        helper = (0.0, 1.0, 0.0) if abs(unit[1]) < 0.9 else (1.0, 0.0, 0.0)
+        u = (
+            unit[1] * helper[2] - unit[2] * helper[1],
+            unit[2] * helper[0] - unit[0] * helper[2],
+            unit[0] * helper[1] - unit[1] * helper[0],
+        )
+        norm_u = math.sqrt(sum(component * component for component in u))
+        u = tuple(component / norm_u for component in u)
+        v = (
+            unit[1] * u[2] - unit[2] * u[1],
+            unit[2] * u[0] - unit[0] * u[2],
+            unit[0] * u[1] - unit[1] * u[0],
+        )
+        rings = []
+        for centre in (start, end):
+            ring = []
+            for step in range(segments):
+                theta = 2.0 * math.pi * step / segments
+                cos_t, sin_t = math.cos(theta), math.sin(theta)
+                normal = tuple(u[i] * cos_t + v[i] * sin_t for i in range(3))
+                position = tuple(
+                    centre[i] + normal[i] * radius for i in range(3)
+                )
+                ring.append(add(position, normal, bone))
+            rings.append(ring)
+        low, high = rings
+        for step in range(segments):
+            nxt = (step + 1) % segments
+            # Outward winding: (low[step], high[nxt], high[step]) has its
+            # geometric normal pointing away from the tube axis.
+            faces.append((low[step], high[nxt], high[step], 0))
+            faces.append((low[step], low[nxt], high[nxt], 0))
+
+    def limb(points, radii, bone_start: int) -> None:
+        for offset in range(len(points) - 1):
+            tube(points[offset], points[offset + 1], radii[offset], bone_start + offset)
+
+    limb(left[1:], (0.030, 0.024, 0.018, 0.014), 7)
+    limb(right[1:], (0.030, 0.024, 0.018, 0.014), 13)
+    # Torso, head, calf and clavicle blocks, each rigid to its own bone.
+    tube((0.0, 0.90, 0.0), (0.0, 1.30, 0.0), 0.16, 2)
+    tube((0.0, 1.30, 0.0), (0.0, 1.50, 0.0), 0.10, 3)
+    tube((0.0, 1.50, 0.0), (0.0, 1.70, 0.0), 0.11, 5)
+    tube((0.10, 0.90, 0.10), (0.10, 0.50, 0.10), 0.07, 20)
+    tube((0.0, 1.40, 0.12), left[0], 0.055, 6)
+
+    return MeshData(
+        name=name,
+        vertices=vertices,
+        normals=normals,
+        uvs=[(0.0, 0.0)] * len(vertices),
+        faces=faces,
+        materials=[MeshMaterial(name="Mat")],
+        bone_names=[bone[0] for bone in bones],
+        bone_parents=[bone[2] for bone in bones],
+        bone_positions=[bone[1] for bone in bones],
+        bone_indices=indices,
+        bone_weights=weights,
+    )
+
+
+def _below_horizontal(positions, chain) -> float:
+    """Degrees one upper arm hangs below horizontal, as retail measures it."""
+    upper, fore = chain[0], chain[1]
+    delta = tuple(positions[fore][axis] - positions[upper][axis] for axis in range(3))
+    return math.degrees(math.atan2(-delta[0], math.hypot(delta[1], delta[2])))
+
+
+def _retail_rig(mesh: MeshData):
+    """Rig *mesh* with the arm retarget suppressed, for before/after comparisons."""
+    original = ped_rig_module.retarget_arm_rest_pose
+    ped_rig_module.retarget_arm_rest_pose = lambda *_a, **_k: None
+    try:
+        return compute_ped_rig(mesh)
+    finally:
+        ped_rig_module.retarget_arm_rest_pose = original
+
+
+@pytest.mark.parametrize("arm_degrees", [36.9, 0.0])
+def test_arm_rest_pose_is_retargeted_onto_the_retail_ballas_angle(arm_degrees):
+    """An A-pose (36.9) or T-pose (0) rig lands on retail's 69.7 / 68.8.
+
+    This is the "O" fix: the arms hang where ped.ifp expects them, so the idle
+    animation no longer curls the forearms inward.
+    """
+    mesh = build_posed_ped_mesh(arm_degrees)
+    rig = compute_ped_rig(mesh)
+
+    assert rig.arm_retarget is not None
+    assert rig.arm_retarget.source_degrees == pytest.approx((arm_degrees, arm_degrees), abs=1e-6)
+    assert rig.arm_retarget.target_degrees == pytest.approx(
+        (RETAIL_ARM_DEGREES_L, RETAIL_ARM_DEGREES_R), abs=1e-3
+    )
+
+    positions = rig.skeleton.positions
+    assert _below_horizontal(positions, SA_ARM_CHAINS[0]) == pytest.approx(
+        RETAIL_ARM_DEGREES_L, abs=1e-3
+    )
+    assert _below_horizontal(positions, SA_ARM_CHAINS[1]) == pytest.approx(
+        RETAIL_ARM_DEGREES_R, abs=1e-3
+    )
+
+    # The elbow-to-wrist segment must be just as straight as the shoulder-to-elbow
+    # one, which is what removes the "O" curve. Retail itself carries a 1e-3 degree
+    # difference between the two segments, so the tolerance follows that.
+    for chain in SA_ARM_CHAINS:
+        fore, hand = chain[1], chain[2]
+        delta = tuple(positions[hand][axis] - positions[fore][axis] for axis in range(3))
+        below = math.degrees(math.atan2(-delta[0], math.hypot(delta[1], delta[2])))
+        assert below == pytest.approx(_below_horizontal(positions, chain), abs=5e-3)
+
+
+@pytest.mark.parametrize("arm_degrees", [36.9, 0.0])
+def test_retargeted_arm_bones_carry_pure_plus_x_local_translations(arm_degrees):
+    """Forearm and hand local translations become [+length, ~0, ~0] like retail."""
+    rig = compute_ped_rig(build_posed_ped_mesh(arm_degrees))
+    assert rig.arm_retarget is not None
+
+    for chain in SA_ARM_CHAINS:
+        for bone in chain[1:]:
+            local = rig.skeleton.local_translations[bone]
+            assert local[0] > 0.0, bone
+            # Pure +X along the bone, as retail ballas1.dff stores it: the residual
+            # is the transpose3 round-off in the parent-space projection, not skew.
+            assert abs(local[1]) < 1e-6, bone
+            assert abs(local[2]) < 1e-6, bone
+
+
+def test_retargeted_arm_preserves_the_characters_own_limb_lengths():
+    """The shoulder is anchored and every bone keeps its authored length."""
+    mesh = build_posed_ped_mesh(36.9)
+    before = _retail_rig(mesh)
+    after = compute_ped_rig(mesh)
+    assert after.arm_retarget is not None
+
+    for chain in SA_ARM_CHAINS:
+        # Shoulder pivot is the anchor: it must not move at all.
+        upper = chain[0]
+        assert after.skeleton.positions[upper] == pytest.approx(
+            before.skeleton.positions[upper], abs=1e-12
+        )
+        for parent, child in zip(chain, chain[1:]):
+            p0 = before.skeleton.positions
+            p1 = after.skeleton.positions
+            length_before = math.sqrt(
+                sum((p0[child][axis] - p0[parent][axis]) ** 2 for axis in range(3))
+            )
+            length_after = math.sqrt(
+                sum((p1[child][axis] - p1[parent][axis]) ** 2 for axis in range(3))
+            )
+            assert length_after == pytest.approx(length_before, abs=1e-12)
+
+
+def test_retargeted_arm_keeps_exact_joint_continuity():
+    """At every joint, the parent's delta lands exactly on the child's target.
+
+    ``v -> (v - src) @ R + dst`` with ``R`` mapping the source bone vector onto
+    the retail one makes the parent's map of the child pivot identical to the
+    child's own target, so the skin cannot tear at the elbow, wrist or knuckle.
+    """
+    mesh = build_posed_ped_mesh(36.9)
+    before = _retail_rig(mesh)
+    after = compute_ped_rig(mesh)
+    source = before.skeleton.positions
+    target = after.skeleton.positions
+
+    for chain in SA_ARM_CHAINS:
+        for parent, child in zip(chain, chain[1:]):
+            bone = tuple(
+                source[child][axis] - source[parent][axis] for axis in range(3)
+            )
+            stock = tuple(
+                target[child][axis] - target[parent][axis] for axis in range(3)
+            )
+            rotation = ped_rig_module.rotation_between(bone, stock)
+            assert rotation is not None
+            moved = ped_rig_module.rotate3(bone, rotation)
+            landed = tuple(moved[axis] + target[parent][axis] for axis in range(3))
+            assert landed == pytest.approx(target[child], abs=1e-12), (parent, child)
+
+
+def test_retargeted_arm_leaves_every_non_arm_vertex_and_bone_untouched():
+    """Torso, head, legs, clavicles and wings must come through bit-identical."""
+    mesh = build_posed_ped_mesh(36.9)
+    before = _retail_rig(mesh)
+    after = compute_ped_rig(mesh)
+    assert after.arm_retarget is not None
+
+    arm_bones = {bone for chain in SA_ARM_CHAINS for bone in chain}
+    for index in range(SA_BONE_COUNT):
+        if index in arm_bones:
+            continue
+        assert after.skeleton.positions[index] == before.skeleton.positions[index], index
+
+    touched = 0
+    for index, (old, new) in enumerate(zip(before.vertices, after.vertices)):
+        bones = {
+            bone
+            for bone, weight in zip(after.bone_indices[index], after.bone_weights[index])
+            if weight > 0.0
+        }
+        if bones & arm_bones:
+            continue
+        assert new == old, index
+        touched += 1
+    assert touched > 0
+
+
+def test_retargeted_arm_keeps_the_surface_facing_outward():
+    """Smooth LBS must not turn the mesh inside out at the shoulder crease."""
+    mesh = build_posed_ped_mesh(36.9)
+    rig = compute_ped_rig(mesh)
+    assert rig.arm_retarget is not None
+    assert _outward_fraction(rig.vertices, rig.normals, rig.faces) > 0.99
+
+
+def test_already_retail_posed_skeleton_is_left_completely_untouched():
+    """A rig already at retail's arm angle must not be nudged by float noise."""
+    for degrees in (69.725, 68.825, 70.0):
+        mesh = build_posed_ped_mesh(degrees, name=f"retail_{degrees}")
+        rig = compute_ped_rig(mesh)
+        assert rig.arm_retarget is None, degrees
+        baseline = _retail_rig(mesh)
+        assert rig.vertices == baseline.vertices, degrees
+        assert rig.skeleton.positions == baseline.skeleton.positions, degrees
+
+
+def test_boneless_mesh_is_never_arm_retargeted():
+    """The guard needs bone positions, so a boneless mesh keeps the retail rig."""
+    mesh = make_grid_mesh("boneless", size=5)
+    assert mesh.bone_positions is None
+    rig = compute_ped_rig(mesh)
+    assert rig.arm_retarget is None
+    assert rig.skeleton is SA_SKELETON
+
+
+def test_rotation_between_maps_one_direction_onto_another():
+    """Rodrigues shortest arc is orthonormal, det +1, and actually rotates."""
+    cases = (
+        ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0)),
+        ((1.0, 0.0, 0.0), (-1.0, 0.0, 0.0)),
+        ((0.0, 1.0, 0.0), (0.0, 0.0, 1.0)),
+        ((0.3, -0.5, 0.81), (-0.7, 0.1, 0.7)),
+    )
+    for start, end in cases:
+        rotation = ped_rig_module.rotation_between(start, end)
+        assert rotation is not None
+        # ``rotation_between`` normalises internally, so map the unit start onto
+        # the unit end.
+        unit_start = ped_rig_module._unit3(start)
+        unit_end = ped_rig_module._unit3(end)
+        rotated = ped_rig_module.rotate3(unit_start, rotation)
+        assert rotated == pytest.approx(unit_end, abs=1e-12), (start, end)
+        # Orthonormal with a positive determinant: a rotation, never a reflection.
+        rows = [rotation[0:3], rotation[3:6], rotation[6:9]]
+        for row in rows:
+            assert math.sqrt(sum(value * value for value in row)) == pytest.approx(
+                1.0, abs=1e-12
+            )
+        determinant = (
+            rows[0][0] * (rows[1][1] * rows[2][2] - rows[1][2] * rows[2][1])
+            - rows[0][1] * (rows[1][0] * rows[2][2] - rows[1][2] * rows[2][0])
+            + rows[0][2] * (rows[1][0] * rows[2][1] - rows[1][1] * rows[2][0])
+        )
+        assert determinant == pytest.approx(1.0, abs=1e-12)
+
+
+def test_retargeted_ped_still_builds_a_verified_dff(tmp_path):
+    """The retargeted rig has to survive the real writer and inspector."""
+    mesh = build_posed_ped_mesh(36.9, name="apose_ped")
+    dff_path = str(tmp_path / "apose_ped.dff")
+    budget = 3 * 1024 * 1024
+    size, ratio, _vertices, _triangles, warnings = write_dff_with_budget(
+        mesh, dff_path, budget, rigged=True
+    )
+    assert ratio == pytest.approx(1.0)
+    assert warnings == []
+    assert size == os.path.getsize(dff_path)
+    info = inspect_rw_file(dff_path)
+    assert info.errors == []
+    assert info.is_gtasa_compatible is True
+    assert info.frame_count == 33
+    # The rigged writer must have carried the retargeted bind worlds through.
+    assert info.vertex_count == mesh.vertex_count
 
 
 def test_decimate_mesh_simple_preserves_bone_weights_and_metadata():
