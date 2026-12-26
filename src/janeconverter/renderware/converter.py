@@ -1045,9 +1045,9 @@ def _build_texture_set(
         if not resolved:
             # Only an unresolvable reference is a missing file: an image that
             # exists but will not decode is reported as a decode failure below.
-            for reference in (material.texture_path, material.texture_name):
-                if reference:
-                    _note_missing(reference)
+            missing_ref = material.texture_path or material.texture_name
+            if missing_ref:
+                _note_missing(missing_ref)
         name = name_by_swatch.get(color)
         if name is None:
             name = _alloc_texture_name(source_hint, used_names)
@@ -1353,7 +1353,7 @@ _PRIMARY_MODEL_PRIORITY = (
 _PRIMARY_MODEL_RANK = {
     extension: index for index, extension in enumerate(_PRIMARY_MODEL_PRIORITY)
 }
-_MODEL_SCAN_DEPTH = 3
+_MODEL_SCAN_DEPTH = 5
 # macOS archive metadata folders carry no model and only add noise.
 _SKIP_SCAN_DIRECTORIES = frozenset({"__macosx"})
 # ZIP headers without the UTF-8 flag hold the raw bytes the archiver wrote.
@@ -1577,11 +1577,12 @@ def _output_stem(model_path: str) -> str:
     resolved model, so ``Remielle-White.zip`` holding
     ``Remielle-White-NoHandChestCollision.pmx`` writes ``Remielle-White-NoHa``.
     """
-    return (
-        sanitize_rw_name(os.path.splitext(os.path.basename(model_path))[0] or "model")[:19]
-        .rstrip("._-")
-        or "model"
-    )
+    raw_stem = os.path.splitext(os.path.basename(model_path))[0]
+    if not any(
+        char.isascii() and (char.isalnum() or char in "._-") for char in raw_stem
+    ):
+        return "model"
+    return sanitize_rw_name(raw_stem)[:19].rstrip("._-") or "model"
 
 
 def convert_3d_to_renderware(
@@ -1817,7 +1818,7 @@ def convert_3d_to_renderware(
             warnings=warnings,
             error=error,
         )
-    except ValueError as exc:
+    except (ValueError, OverflowError) as exc:
         # The decimator cannot shrink coincident or degenerate geometry, so a
         # mesh above the 65,535 vertex geometry limit reaches the writer's
         # guard intact and raises there. The texture ladder rejects malformed

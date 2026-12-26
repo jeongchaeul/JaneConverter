@@ -101,6 +101,7 @@ from janeconverter.renderware.geometry_layout import (
 from janeconverter.renderware.ped_rig import (
     BONE_HEAD,
     BONE_L_CALF,
+    BONE_L_CLAVICLE,
     BONE_L_FINGER,
     BONE_L_FINGER01,
     BONE_L_FOOT,
@@ -109,6 +110,7 @@ from janeconverter.renderware.ped_rig import (
     BONE_L_THIGH,
     BONE_L_TOE,
     BONE_L_UPPERARM,
+    BONE_NECK,
     BONE_PELVIS,
     BONE_R_CALF,
     BONE_R_FINGER,
@@ -119,6 +121,7 @@ from janeconverter.renderware.ped_rig import (
     BONE_R_THIGH,
     BONE_R_TOE,
     BONE_R_UPPERARM,
+    BONE_SPINE,
     BONE_SPINE1,
     SA_ARM_CHAINS,
     SA_BONES,
@@ -6914,3 +6917,575 @@ def test_cli_rw_batch_flag_is_registered():
     finally:
         sys.argv = argv
     assert excinfo.value.code == 0
+
+# --- 17. stress-test edge-case regressions --------------------------------
+
+
+def test_non_finite_vertices_and_uvs_survive_decimation_and_writing(tmp_path):
+    mesh = make_grid_mesh("nonfinite", size=8)
+    mesh.vertices[0] = (math.nan, 0.0, 0.0)
+    mesh.vertices[5] = (math.inf, -math.inf, 0.0)
+    mesh.uvs[3] = (math.nan, 0.5)
+    mesh.uvs[7] = (0.5, math.inf)
+
+    compressed = decimate_mesh_simple(mesh, 0.5)
+    assert 3 <= compressed.vertex_count < mesh.vertex_count
+    assert all(
+        math.isfinite(component)
+        for vertex in compressed.vertices
+        for component in vertex
+    )
+    assert all(
+        math.isfinite(component)
+        for uv in compressed.uvs
+        for component in uv
+    )
+
+    dff_path = str(tmp_path / "nonfinite.dff")
+    size, _ratio, vertex_count, _triangles, _warnings = write_dff_with_budget(
+        mesh, dff_path, 3 * 1024 * 1024
+    )
+    assert size == os.path.getsize(dff_path)
+    assert vertex_count == mesh.vertex_count
+    info = inspect_rw_file(dff_path)
+    assert info.errors == []
+    assert info.vertex_count == vertex_count
+
+
+def test_non_finite_mesh_above_vertex_limit_is_decimated_and_written(tmp_path):
+    columns, rows = 300, 220
+    vertices = [
+        (float(index % columns), 0.0, float(index // columns))
+        for index in range(columns * rows)
+    ]
+    vertices[0] = (math.nan, math.inf, -math.inf)
+    vertices[500] = (0.0, 0.0, math.nan)
+    uvs = [
+        (
+            math.nan if index % 1000 == 0 else (index % columns) / columns,
+            (index // columns) / rows,
+        )
+        for index in range(columns * rows)
+    ]
+    faces: list[tuple[int, int, int, int]] = []
+    for row in range(rows - 1):
+        for column in range(columns - 1):
+            a = row * columns + column
+            b = a + 1
+            c = a + columns
+            d = c + 1
+            faces.append((a, c, b, 0))
+            faces.append((b, c, d, 0))
+    mesh = MeshData(
+        name="nonfinite_big",
+        vertices=vertices,
+        normals=[(0.0, 1.0, 0.0)] * len(vertices),
+        uvs=uvs,
+        faces=faces,
+        materials=[MeshMaterial(name="Mat")],
+    )
+
+    dff_path = str(tmp_path / "nonfinite_big.dff")
+    size, _ratio, achieved, _triangles, warnings = write_dff_with_budget(
+        mesh, dff_path, 3 * 1024 * 1024
+    )
+    assert size == os.path.getsize(dff_path)
+    assert achieved <= 65535
+    assert any("decimated" in note for note in warnings)
+    info = inspect_rw_file(dff_path)
+    assert info.errors == []
+    assert info.vertex_count <= 65535
+
+
+@pytest.mark.usefixtures("no_blender")
+def test_non_finite_obj_above_vertex_limit_converts_cleanly(tmp_path):
+    columns, rows = 260, 256
+    obj_path = str(tmp_path / "nonfinite_big.obj")
+    with open(obj_path, "w", encoding="utf-8") as handle:
+        for row in range(rows):
+            for column in range(columns):
+                if row == 0 and column == 0:
+                    handle.write("v nan 0.0 0.0\n")
+                elif row == 0 and column == 1:
+                    handle.write("v inf 0.0 -inf\n")
+                else:
+                    handle.write(
+                        f"v {column * 0.01:.4f} 0.0 {row * 0.01:.4f}\n"
+                    )
+        for row in range(rows):
+            for column in range(columns):
+                if row == 0 and column == 0:
+                    handle.write("vt nan 0.5\n")
+                else:
+                    handle.write(
+                        f"vt {column / (columns - 1):.4f} "
+                        f"{row / (rows - 1):.4f}\n"
+                    )
+        handle.write("usemtl Mat\n")
+        for row in range(rows - 1):
+            for column in range(columns - 1):
+                a = row * columns + column + 1
+                b = a + 1
+                c = a + columns
+                d = c + 1
+                handle.write(f"f {a}/{a} {c}/{c} {b}/{b}\n")
+                handle.write(f"f {b}/{b} {c}/{c} {d}/{d}\n")
+
+    result = convert_3d_to_renderware(obj_path, output_dir=str(tmp_path / "out"))
+    assert result.success is True, result.error
+    assert result.vertex_count <= 65535
+    info = inspect_rw_file(result.dff_path)
+    assert info.errors == []
+    assert info.vertex_count <= 65535
+
+
+def test_climb_back_bisection_recovers_vertices_after_an_undershoot(
+    tmp_path, monkeypatch
+):
+    from janeconverter.renderware import dff_writer
+
+    mesh = make_grid_mesh("climb", size=80)
+    full_size = estimate_dff_size_bytes(mesh)
+    cap = int(full_size * 0.7)
+    original = dff_writer.decimate_mesh_simple
+    counts: list[int] = []
+    first_call = True
+
+    def _undershoot_once(candidate, ratio):
+        nonlocal first_call
+        # The first pass lands far under the budget, the way a step in the
+        # decimator's size curve does; the climb-back must then add vertices.
+        effective = ratio * 0.5 if first_call else ratio
+        first_call = False
+        result = original(candidate, max(0.01, effective))
+        counts.append(result.vertex_count)
+        return result
+
+    monkeypatch.setattr(dff_writer, "decimate_mesh_simple", _undershoot_once)
+    dff_path = str(tmp_path / "climb.dff")
+    size, _ratio, vertex_count, _triangles, warnings = write_dff_with_budget(
+        mesh, dff_path, cap
+    )
+
+    assert warnings == []
+    assert size <= cap
+    assert size >= cap * 0.9
+    assert len(counts) >= 2
+    assert counts[0] < vertex_count
+    info = inspect_rw_file(dff_path)
+    assert info.errors == []
+    assert info.vertex_count == vertex_count
+
+
+def build_rigged_pmd_bytes() -> bytes:
+    """PMD 1.0 with a real bone table and per-vertex bone weights."""
+    out = bytearray()
+    out += b"Pmd"
+    out += struct.pack("<f", 1.0)
+    out += b"pmd_rigged".ljust(20, b"\x00")
+    out += b"comment".ljust(256, b"\x00")
+
+    # (position, uv, bone0, bone1, weight percent)
+    vertices = [
+        ((0.0, 0.0, 0.0), (0.0, 0.0), 0, 1, 100),
+        ((0.2, 0.0, 0.0), (1.0, 0.0), 1, 2, 40),
+        ((-0.2, 0.0, 0.0), (0.0, 1.0), 4, 0, 100),
+        ((0.0, 1.7, 0.0), (1.0, 1.0), 4, 99, 100),
+    ]
+    out += struct.pack("<I", len(vertices))
+    for position, uv, bone0, bone1, weight in vertices:
+        out += struct.pack("<3f", *position)
+        out += struct.pack("<3f", 0.0, 1.0, 0.0)
+        out += struct.pack("<2f", *uv)
+        out += struct.pack("<HHB", bone0, bone1, weight)
+        out += b"\x00"  # edge flag
+
+    indices = [0, 1, 2, 0, 2, 3]
+    out += struct.pack("<I", len(indices))
+    for value in indices:
+        out += struct.pack("<H", value)
+
+    out += struct.pack("<I", 1)
+    out += struct.pack("<4f", 0.9, 0.3, 0.1, 1.0)
+    out += struct.pack("<3f", 0.0, 0.0, 0.0)
+    out += struct.pack("<f", 5.0)
+    out += struct.pack("<3f", 0.5, 0.5, 0.5)
+    out += b"\x00"  # toon index
+    out += b"\x00"  # edge flag
+    out += struct.pack("<I", len(indices))
+    out += b"pmdtex.png".ljust(20, b"\x00")
+
+    bones = [
+        ("センター", -1, (0.0, 0.9, 0.0)),
+        ("上半身", 0, (0.0, 1.05, 0.0)),
+        ("上半身2", 1, (0.0, 1.3, 0.0)),
+        ("首", 2, (0.0, 1.5, 0.0)),
+        ("頭", 3, (0.0, 1.6, 0.0)),
+    ]
+    out += struct.pack("<H", len(bones))
+    for name, parent, position in bones:
+        raw = name.encode("cp932")
+        out += raw.ljust(20, b"\x00")
+        out += struct.pack("<h", parent)
+        out += struct.pack("<HBH", 0, 0, 0xFFFF)  # tail, type, ik parent
+        out += struct.pack("<3f", *position)
+    return bytes(out)
+
+
+def test_parse_pmd_bones_and_vertex_weights(tmp_path):
+    pmd_path = str(tmp_path / "rigged.pmd")
+    with open(pmd_path, "wb") as handle:
+        handle.write(build_rigged_pmd_bytes())
+
+    mesh = parse_pmd_file(pmd_path)
+    assert mesh.bone_names == ["センター", "上半身", "上半身2", "首", "頭"]
+    assert mesh.bone_parents == [-1, 0, 1, 2, 3]
+    assert mesh.bone_positions[4] == pytest.approx((0.0, 1.6, 0.0))
+    assert mesh.bone_indices[0] == (0, 1, 0, 0)
+    assert mesh.bone_weights[0] == pytest.approx((1.0, 0.0, 0.0, 0.0))
+    assert mesh.bone_indices[1] == (1, 2, 0, 0)
+    assert mesh.bone_weights[1] == pytest.approx((0.4, 0.6, 0.0, 0.0))
+    assert mesh.bone_indices[2] == (4, 0, 0, 0)
+    assert mesh.bone_weights[2] == pytest.approx((1.0, 0.0, 0.0, 0.0))
+    # An out-of-range second bone index is clamped to a zero-weight slot.
+    assert mesh.bone_indices[3] == (4, 0, 0, 0)
+    assert mesh.bone_weights[3] == pytest.approx((1.0, 0.0, 0.0, 0.0))
+
+    minimal_path = str(tmp_path / "minimal.pmd")
+    with open(minimal_path, "wb") as handle:
+        handle.write(build_pmd_bytes())
+    minimal = parse_pmd_file(minimal_path)
+    assert minimal.bone_names is None
+    assert minimal.bone_indices is None
+    assert minimal.bone_weights is None
+
+
+@pytest.mark.usefixtures("no_blender")
+def test_pmd_real_bones_drive_a_samp_skin_conversion(tmp_path):
+    pmd_path = str(tmp_path / "rigged.pmd")
+    with open(pmd_path, "wb") as handle:
+        handle.write(build_rigged_pmd_bytes())
+    write_png(str(tmp_path / "pmdtex.png"), 16, 16, (120, 80, 40), mode="RGB")
+
+    result = convert_3d_to_renderware(
+        pmd_path, output_dir=str(tmp_path / "out"), preset="samp_skin"
+    )
+    assert result.success is True, result.error
+    info = inspect_rw_file(result.dff_path)
+    assert info.frame_count == 33
+    assert info.errors == []
+
+    mesh = parse_pmd_file(pmd_path)
+    rig = compute_ped_rig(mesh)
+    assert BONE_HEAD in rig.used_bone_indices
+
+
+def test_thumb_first_mmd_finger_rig_never_anchors_a_finger_slot_on_the_thumb():
+    names = [
+        "センター",
+        "上半身",
+        "上半身2",
+        "首",
+        "頭",
+        "左肩",
+        "左腕",
+        "左ひじ",
+        "左手首",
+        "左親指0",
+        "左親指1",
+        "左中指1",
+        "左中指2",
+    ]
+    positions = [
+        (0.0, 0.9, 0.0),
+        (0.0, 1.0, 0.0),
+        (0.0, 1.2, 0.0),
+        (0.0, 1.5, 0.0),
+        (0.0, 1.7, 0.0),
+        (0.0, 1.4, 0.1),
+        (0.1, 1.4, 0.0),
+        (0.4, 1.4, 0.0),
+        (0.6, 1.4, 0.0),
+        (0.62, 1.45, 0.0),
+        (0.63, 1.5, 0.0),
+        (0.7, 1.4, 0.0),
+        (0.8, 1.4, 0.0),
+    ]
+    mesh = MeshData(
+        name="thumb_first",
+        vertices=[(0.0, 0.0, 0.0), (0.2, 0.0, 0.0), (0.0, 1.7, 0.0)],
+        normals=[(0.0, 0.0, 1.0)] * 3,
+        uvs=[(0.0, 0.0)] * 3,
+        faces=[(0, 1, 2, 0)],
+        materials=[MeshMaterial(name="Mat")],
+        bone_names=names,
+        bone_parents=[-1, 0, 1, 2, 3, 2, 5, 6, 7, 8, 9, 8, 11],
+        bone_positions=positions,
+    )
+
+    primary = ped_rig_module._primary_bone_index(mesh)
+    assert primary[BONE_L_FINGER] == names.index("左中指1")
+    assert primary[BONE_L_FINGER01] == names.index("左中指2")
+    assert primary[BONE_L_FINGER] not in (
+        names.index("左親指0"),
+        names.index("左親指1"),
+    )
+
+    # Index finger wins when the middle finger is absent.
+    index_only = copy.deepcopy(mesh)
+    index_only.bone_names = [
+        "左人指1" if name == "左中指1" else "左人指2" if name == "左中指2" else name
+        for name in names
+    ]
+    index_primary = ped_rig_module._primary_bone_index(index_only)
+    assert index_primary[BONE_L_FINGER] == index_only.bone_names.index("左人指1")
+    assert index_primary[BONE_L_FINGER01] == index_only.bone_names.index("左人指2")
+
+    # A thumb-only skeleton must leave the finger slots unanchored.
+    thumb_only = copy.deepcopy(mesh)
+    thumb_only.bone_names = ["センター", "左親指0", "左親指1"]
+    thumb_only.bone_positions = positions[:1] + positions[9:11]
+    thumb_only.bone_parents = [-1, 0, 1]
+    thumb_primary = ped_rig_module._primary_bone_index(thumb_only)
+    assert BONE_L_FINGER not in thumb_primary
+    assert BONE_L_FINGER01 not in thumb_primary
+
+    # The middle finger lies along the hand, where a thumb anchor would twist
+    # the wrist roughly 99 degrees.
+    fit = ped_rig_module._plan_ped_fit(mesh, mesh.vertices)
+    fitted = ped_rig_module._fitted_bone_positions(mesh, fit)
+    assert fitted is not None
+    fore = fitted[BONE_L_FOREARM]
+    hand = fitted[BONE_L_HAND]
+    finger = fitted[BONE_L_FINGER]
+    hand_axis = tuple(hand[axis] - fore[axis] for axis in range(3))
+    finger_axis = tuple(finger[axis] - hand[axis] for axis in range(3))
+    dot = sum(hand_axis[axis] * finger_axis[axis] for axis in range(3))
+    norms = math.sqrt(sum(c * c for c in hand_axis)) * math.sqrt(
+        sum(c * c for c in finger_axis)
+    )
+    assert dot / norms > 0.99
+
+
+def test_primary_bones_and_rig_resolve_chinese_local_names_via_alt_names():
+    translations = {
+        "全ての親": ("根骨", "Root"),
+        "センター": ("中心骨", "Center"),
+        "上半身": ("上身", "Spine"),
+        "上半身2": ("上身二", "Spine1"),
+        "首": ("颈部", "Neck"),
+        "頭": ("头部", "Head"),
+        "左肩": ("左肩部", "LeftShoulder"),
+        "左腕": ("左上臂", "LeftUpperArm"),
+        "左ひじ": ("左前臂", "LeftForearm"),
+        "左手首": ("左手部", "LeftHand"),
+        "左人指1": ("左食指根", "LeftIndex1"),
+        "左人指2": ("左食指尖", "LeftIndex2"),
+        "右肩": ("右肩部", "RightShoulder"),
+        "右腕": ("右上臂", "RightUpperArm"),
+        "右ひじ": ("右前臂", "RightForearm"),
+        "右手首": ("右手部", "RightHand"),
+        "右人指1": ("右食指根", "RightIndex1"),
+        "右人指2": ("右食指尖", "RightIndex2"),
+        "左足": ("左大腿", "LeftUpperLeg"),
+        "右足": ("右大腿", "RightUpperLeg"),
+        "左ひざ": ("左小腿", "LeftLowerLeg"),
+        "右ひざ": ("右小腿", "RightLowerLeg"),
+        "はばたき全親": ("翼根", "WingRoot"),
+    }
+    expected = compute_ped_rig(build_posed_ped_mesh(36.9))
+    translated = build_posed_ped_mesh(36.9, name="translated")
+    original_names = list(translated.bone_names or ())
+    translated.bone_names = [translations[name][0] for name in original_names]
+    translated.bone_alt_names = [translations[name][1] for name in original_names]
+
+    primary = ped_rig_module._primary_bone_index(translated)
+    assert primary[BONE_HEAD] == translated.bone_names.index("头部")
+    assert primary[BONE_PELVIS] == translated.bone_names.index("中心骨")
+    assert primary[BONE_L_FINGER] == translated.bone_names.index("左食指根")
+    assert primary[BONE_L_FINGER01] == translated.bone_names.index("左食指尖")
+
+    rig = compute_ped_rig(translated)
+    assert rig.arm_retarget is not None
+    assert rig.arm_retarget.source_degrees == pytest.approx(
+        expected.arm_retarget.source_degrees, abs=1e-6
+    )
+    for got, want in zip(rig.skeleton.positions, expected.skeleton.positions):
+        assert got == pytest.approx(want, abs=1e-9)
+
+    # Fallback ladder also resolves through the English alt name, and an empty
+    # local name still fits the skeleton when bone_alt_names is populated.
+    scratch = copy.deepcopy(translated)
+    scratch.bone_names = ["脚趾骨"]
+    scratch.bone_alt_names = ["LeftBall"]
+    scratch.bone_positions = [(0.0, 0.0, 0.0)]
+    scratch.bone_parents = [-1]
+    fallback_primary = ped_rig_module._primary_bone_index(scratch)
+    assert fallback_primary.get(BONE_L_TOE) == 0
+
+    empty_local = copy.deepcopy(translated)
+    empty_local.bone_names = [""] * len(original_names)
+    empty_rig = compute_ped_rig(empty_local)
+    assert empty_rig.arm_retarget is not None
+    for got, want in zip(empty_rig.skeleton.positions, expected.skeleton.positions):
+        assert got == pytest.approx(want, abs=1e-9)
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("mixamorig:Hips", BONE_PELVIS),
+        ("mixamorig:Spine", BONE_SPINE),
+        ("mixamorig:Spine1", BONE_SPINE1),
+        ("mixamorig:Spine2", BONE_SPINE1),
+        ("mixamorig:Neck", BONE_NECK),
+        ("mixamorig:Head", BONE_HEAD),
+        ("mixamorig:LeftShoulder", BONE_L_CLAVICLE),
+        ("mixamorig:LeftArm", BONE_L_UPPERARM),
+        ("mixamorig:LeftForeArm", BONE_L_FOREARM),
+        ("mixamorig:LeftHand", BONE_L_HAND),
+        ("mixamorig:LeftUpLeg", BONE_L_THIGH),
+        ("mixamorig:LeftLeg", BONE_L_CALF),
+        ("mixamorig:LeftFoot", BONE_L_FOOT),
+        ("mixamorig:LeftToeBase", BONE_L_TOE),
+        ("mixamorig:RightUpLeg", BONE_R_THIGH),
+        ("mixamorig:RightLeg", BONE_R_CALF),
+        ("mixamorig:RightFoot", BONE_R_FOOT),
+        ("mixamorig:RightToeBase", BONE_R_TOE),
+        ("J_Bip_C_Hips", BONE_PELVIS),
+        ("J_Bip_C_Spine", BONE_SPINE),
+        ("J_Bip_C_Chest", BONE_SPINE1),
+        ("J_Bip_C_UpperChest", BONE_SPINE1),
+        ("J_Bip_C_Neck", BONE_NECK),
+        ("J_Bip_C_Head", BONE_HEAD),
+        ("J_Bip_L_UpperArm", BONE_L_UPPERARM),
+        ("J_Bip_L_LowerArm", BONE_L_FOREARM),
+        ("J_Bip_L_Hand", BONE_L_HAND),
+        ("J_Bip_L_UpperLeg", BONE_L_THIGH),
+        ("J_Bip_L_LowerLeg", BONE_L_CALF),
+        ("J_Bip_L_Foot", BONE_L_FOOT),
+        ("J_Bip_L_ToeBase", BONE_L_TOE),
+        ("J_Bip_R_Hand", BONE_R_HAND),
+        ("J_Bip_R_Foot", BONE_R_FOOT),
+        ("spine_01", BONE_SPINE),
+        ("spine_02", BONE_SPINE1),
+        ("spine_03", BONE_SPINE1),
+        ("ball_l", BONE_L_TOE),
+        ("ball_r", BONE_R_TOE),
+        ("upperarm_l", BONE_L_UPPERARM),
+        ("ValveBiped.Bip01_Pelvis", BONE_PELVIS),
+        ("ValveBiped.Bip01_L_UpperArm", BONE_L_UPPERARM),
+        ("ValveBiped.Bip01_R_Forearm", BONE_R_FOREARM),
+        ("ValveBiped.Bip01_L_Thigh", BONE_L_THIGH),
+        ("ValveBiped.Bip01_L_Calf", BONE_L_CALF),
+        ("ValveBiped.Bip01_L_Foot", BONE_L_FOOT),
+        ("ValveBiped.Bip01_Head", BONE_HEAD),
+    ],
+)
+def test_mixamo_vrm_unreal_and_valvebiped_bone_names_map_cleanly(name, expected):
+    assert map_pmx_bones_to_sa([name]) == [expected], name
+
+
+def test_mixamo_leg_pair_and_mmd_english_leg_pair_keep_thigh_and_calf():
+    mixamo = map_pmx_bones_to_sa(
+        [
+            "mixamorig:LeftUpLeg",
+            "mixamorig:LeftLeg",
+            "mixamorig:RightUpLeg",
+            "mixamorig:RightLeg",
+        ],
+        parents=[-1, 0, -1, 2],
+    )
+    assert mixamo == [BONE_L_THIGH, BONE_L_CALF, BONE_R_THIGH, BONE_R_CALF]
+
+    mmd_english = map_pmx_bones_to_sa(
+        ["leg_L", "knee_L", "leg_R", "knee_R"],
+        parents=[-1, 0, -1, 2],
+    )
+    assert mmd_english == [BONE_L_THIGH, BONE_L_CALF, BONE_R_THIGH, BONE_R_CALF]
+
+
+def test_z_up_blender_model_maps_to_retail_frame_without_mirroring():
+    axes = ped_rig_module._AXIS_MAPS[2]
+    assert ped_rig_module._det3(axes) == pytest.approx(1.0)
+    mesh = MeshData(
+        name="z_up",
+        vertices=[
+            (0.0, 0.0, 0.0),
+            (0.0, 0.0, 0.9),
+            (0.0, -0.3, 0.9),
+            (0.3, 0.0, 0.9),
+        ],
+        normals=[(0.0, 0.0, 1.0)] * 4,
+        uvs=[(0.0, 0.0)] * 4,
+        faces=[(0, 1, 2, 0), (0, 2, 3, 0)],
+        materials=[MeshMaterial(name="Mat")],
+        bone_names=["センター", "頭"],
+        bone_parents=[-1, 0],
+        bone_positions=[(0.0, 0.0, 0.9), (0.0, 0.0, 1.8)],
+    )
+
+    fit = ped_rig_module._plan_ped_fit(mesh, mesh.vertices)
+    assert fit.axes == axes
+    assert fit.flips_winding is False
+    # +Z Up -> +X Up, -Y Forward -> +Y Forward, +X Left -> +Z Left.
+    assert fit.rotate((0.0, 0.0, 1.0)) == pytest.approx((1.0, 0.0, 0.0))
+    assert fit.rotate((0.0, -1.0, 0.0)) == pytest.approx((0.0, 1.0, 0.0))
+    assert fit.rotate((1.0, 0.0, 0.0)) == pytest.approx((0.0, 0.0, 1.0))
+
+    rig = compute_ped_rig(mesh)
+    assert rig.fitted is True
+    assert rig.faces == mesh.faces
+
+
+@pytest.mark.usefixtures("no_blender")
+def test_non_ascii_only_model_filename_falls_back_to_model_stem(tmp_path):
+    assert converter_module._output_stem(str(tmp_path / "モデル.pmx")) == "model"
+    source = tmp_path / "モデル.pmx"
+    source.write_bytes(build_pmx_bytes("missing.png"))
+
+    result = convert_3d_to_renderware(str(source), output_dir=str(tmp_path / "out"))
+
+    assert result.success is True, result.error
+    assert os.path.basename(result.dff_path) == "model.dff"
+    assert os.path.basename(result.txd_path) == "model.txd"
+
+
+def test_missing_texture_with_path_and_name_is_counted_once(tmp_path):
+    mesh = _triangle_mesh(
+        [
+            MeshMaterial(
+                name="face",
+                texture_name="Face",
+                texture_path="tex/Face.png",
+                color=(200, 10, 10, 255),
+            )
+        ]
+    )
+
+    _textures, warnings = converter_module._build_texture_set(mesh, str(tmp_path))
+
+    assert warnings[0].startswith("Missing texture folder(s): 'tex/'")
+    assert "1 referenced texture file(s) not found" in warnings[0]
+    assert "2 referenced texture file(s)" not in warnings[0]
+    assert "'tex/Face.png'" in warnings[0]
+
+
+@pytest.mark.usefixtures("no_blender")
+def test_convert_zip_model_nested_four_folder_levels_deep(tmp_path):
+    texture_path = write_png(str(tmp_path / "Face.png"), 16, 16, (90, 160, 60), mode="RGB")
+    with open(texture_path, "rb") as handle:
+        texture_bytes = handle.read()
+    archive = _write_zip(
+        str(tmp_path / "Deep-Pack.zip"),
+        [
+            (b"pack/sub/level4/model/Deep.pmx", build_pmx_bytes("Face.png")),
+            (b"pack/sub/level4/model/Face.png", texture_bytes),
+        ],
+    )
+
+    result = convert_3d_to_renderware(archive)
+
+    _assert_conversion(result)
+    assert os.path.basename(result.dff_path) == "Deep.dff"
+    assert os.path.basename(result.txd_path) == "Deep.txd"

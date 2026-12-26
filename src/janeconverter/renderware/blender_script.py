@@ -66,6 +66,7 @@ MMD_ADDON_MODULES = (
 )
 
 DFF_ADDON_MODULES = (
+    "DragonFF",
     "io_scene_dragonff",
     "bl_ext.blender_org.io_scene_dragonff",
     "bl_ext.user_default.io_scene_dragonff",

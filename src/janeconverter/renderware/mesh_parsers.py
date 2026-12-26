@@ -1068,6 +1068,41 @@ def _parse_pmd_texture_field(raw: str) -> str:
     return ""
 
 
+def _parse_pmd_bones(
+    cursor: _Cursor,
+) -> tuple[list[str], list[int], list[tuple[float, float, float]]] | None:
+    """Read the PMD 1.0 bone table defensively.
+
+    Returns ``(names, parents, positions)`` or ``None`` when the section is
+    absent or truncated (minimal fixtures end after materials).
+    """
+    if cursor.remaining() < 2:
+        return None
+    try:
+        bone_count = cursor.u16()
+    except MeshParseError:
+        return None
+    if bone_count == 0 or bone_count * 39 > cursor.remaining():
+        return None
+    names: list[str] = []
+    parents: list[int] = []
+    positions: list[tuple[float, float, float]] = []
+    try:
+        for _ in range(bone_count):
+            name = _decode_pmd_field(cursor.read(20))
+            parent = struct.unpack("<h", cursor.read(2))[0]
+            cursor.skip(5)  # tail index, bone type, IK parent
+            position = cursor.f32s(3)
+            names.append(name)
+            parents.append(-1 if parent < 0 else int(parent))
+            positions.append(
+                (float(position[0]), float(position[1]), float(position[2]))
+            )
+    except (MeshParseError, struct.error, IndexError, ValueError):
+        return None
+    return names, parents, positions
+
+
 def parse_pmd_file(path: str) -> MeshData:
     """Parse MMD PMD 1.0 into a triangulated mesh."""
     try:
@@ -1089,14 +1124,22 @@ def parse_pmd_file(path: str) -> MeshData:
     vertices: list[tuple[float, float, float]] = []
     normals: list[tuple[float, float, float]] = []
     uvs: list[tuple[float, float]] = []
+    vertex_bone_indices: list[tuple[int, int, int, int]] = []
+    vertex_bone_weights: list[tuple[float, float, float, float]] = []
     for _ in range(vertex_count):
         position = cursor.f32s(3)
         normal = cursor.f32s(3)
         uv = cursor.f32s(2)
-        cursor.skip(2 + 2 + 1 + 1)  # bone indices, weight, edge flag
+        bone0 = cursor.u16()
+        bone1 = cursor.u16()
+        weight_byte = cursor.u8()
+        cursor.skip(1)  # edge flag
         vertices.append((position[0], position[1], position[2]))
         normals.append((normal[0], normal[1], normal[2]))
         uvs.append((uv[0], 1.0 - uv[1]))
+        weight0 = min(max(int(weight_byte), 0), 100) / 100.0
+        vertex_bone_indices.append((bone0, bone1, 0, 0))
+        vertex_bone_weights.append((weight0, 1.0 - weight0, 0.0, 0.0))
 
     face_index_count = cursor.u32()
     indices = [cursor.u16() for _ in range(face_index_count)]
@@ -1132,6 +1175,8 @@ def parse_pmd_file(path: str) -> MeshData:
             )
         )
         material_face_counts.append(face_count)
+
+    bones = _parse_pmd_bones(cursor)
 
     if not vertices or not indices:
         raise MeshParseError("PMD contains no usable geometry")
@@ -1169,6 +1214,33 @@ def parse_pmd_file(path: str) -> MeshData:
     if not materials:
         materials = [MeshMaterial(name="material_0")]
 
+    bone_names = bone_parents = bone_positions = None
+    bone_indices = bone_weights = None
+    if bones is not None:
+        bone_names, bone_parents, bone_positions = bones
+        bone_count = len(bone_names)
+        for vertex_index in range(len(vertex_bone_indices)):
+            indices_row = list(vertex_bone_indices[vertex_index])
+            weights_row = list(vertex_bone_weights[vertex_index])
+            for slot in range(4):
+                if indices_row[slot] >= bone_count:
+                    indices_row[slot] = 0
+                    weights_row[slot] = 0.0
+            vertex_bone_indices[vertex_index] = (
+                indices_row[0],
+                indices_row[1],
+                indices_row[2],
+                indices_row[3],
+            )
+            vertex_bone_weights[vertex_index] = (
+                weights_row[0],
+                weights_row[1],
+                weights_row[2],
+                weights_row[3],
+            )
+        bone_indices = vertex_bone_indices
+        bone_weights = vertex_bone_weights
+
     return MeshData(
         name=_split_object_stem(path),
         vertices=vertices,
@@ -1176,6 +1248,11 @@ def parse_pmd_file(path: str) -> MeshData:
         uvs=uvs,
         faces=faces,
         materials=materials,
+        bone_names=bone_names,
+        bone_parents=bone_parents,
+        bone_positions=bone_positions,
+        bone_indices=bone_indices,
+        bone_weights=bone_weights,
     )
 
 

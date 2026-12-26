@@ -1010,8 +1010,28 @@ def decimate_mesh_simple(mesh: MeshData, ratio: float) -> MeshData:
 
     target = max(3, int(len(mesh.vertices) * ratio))
     floor = math.floor
+    isfinite = math.isfinite
     verts = mesh.vertices
+    if not all(
+        isfinite(vertex[0]) and isfinite(vertex[1]) and isfinite(vertex[2])
+        for vertex in verts
+    ):
+        verts = [
+            (
+                vertex[0] if isfinite(vertex[0]) else 0.0,
+                vertex[1] if isfinite(vertex[1]) else 0.0,
+                vertex[2] if isfinite(vertex[2]) else 0.0,
+            )
+            for vertex in verts
+        ]
     source_uvs = mesh.uvs if mesh.uvs and len(mesh.uvs) == len(verts) else None
+    if source_uvs is not None and not all(
+        isfinite(uv[0]) and isfinite(uv[1]) for uv in source_uvs
+    ):
+        source_uvs = [
+            (uv[0] if isfinite(uv[0]) else 0.0, uv[1] if isfinite(uv[1]) else 0.0)
+            for uv in source_uvs
+        ]
     vert_iter = iter(verts)
     first = next(vert_iter)
     min_x = max_x = first[0]
@@ -1118,7 +1138,6 @@ def decimate_mesh_simple(mesh: MeshData, ratio: float) -> MeshData:
     new_uvs: list[tuple[float, float]] = [(0.0, 0.0)] * new_count
     filled = [False] * new_count
     source_normals = mesh.normals if len(mesh.normals) == len(verts) else None
-    source_uvs = mesh.uvs if len(mesh.uvs) == len(verts) else None
     source_colors = (
         mesh.vertex_colors
         if mesh.vertex_colors and len(mesh.vertex_colors) == len(verts)
@@ -1251,7 +1270,18 @@ def write_dff_with_budget(
 
     if len(current.vertices) > MAX_VERTICES_PER_GEOMETRY:
         ratio = (MAX_VERTICES_PER_GEOMETRY * 0.98) / len(current.vertices)
-        current = decimate_mesh_simple(mesh, ratio)
+        previous_count = len(current.vertices)
+        for _attempt in range(6):
+            current = decimate_mesh_simple(mesh, ratio)
+            if len(current.vertices) <= MAX_VERTICES_PER_GEOMETRY:
+                break
+            if len(current.vertices) >= previous_count:
+                break
+            previous_count = len(current.vertices)
+            # The decimator saturated above the cap; request a smaller ratio.
+            ratio *= max(
+                0.1, min(0.95, (MAX_VERTICES_PER_GEOMETRY * 0.98) / previous_count)
+            )
         warnings.append(
             f"mesh decimated to {len(current.vertices)} vertices to fit the "
             f"{MAX_VERTICES_PER_GEOMETRY} vertex geometry limit"
@@ -1302,7 +1332,7 @@ def write_dff_with_budget(
                 break
             middle = (ratio + over_ratio) * 0.5
             candidate = decimate_mesh_simple(mesh, middle)
-            if len(candidate.vertices) >= len(current.vertices):
+            if len(candidate.vertices) <= len(current.vertices):
                 break
             candidate_estimate = _estimate(candidate)
             if candidate_estimate <= max_size_bytes:

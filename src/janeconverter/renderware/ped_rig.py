@@ -646,6 +646,7 @@ _EN_BONE_WORDS = (
     "foot",
     "ankle",
     "toe",
+    "ball",
     "hair",
     "skirt",
     "cloth",
@@ -761,8 +762,15 @@ def _side_bone(side: str | None, left: int, right: int) -> int | None:
     return None
 
 
-def _map_bone_name(name: str) -> int | None:
-    """Map one PMX / MMD bone name (JP or EN) to a canonical SA bone index."""
+def _map_bone_name(
+    name: str, bare_leg_sides: frozenset[str] = frozenset()
+) -> int | None:
+    """Map one PMX / MMD bone name (JP or EN) to a canonical SA bone index.
+
+    ``bare_leg_sides`` names the sides whose skeleton carries an explicit
+    thigh / upper-leg bone, so a bare ``Leg`` on that side is the calf
+    (Mixamo ``LeftUpLeg`` + ``LeftLeg``) instead of the thigh.
+    """
     if not name or not isinstance(name, str):
         return None
 
@@ -808,6 +816,7 @@ def _map_bone_name(name: str) -> int | None:
         "bip0",
         "bip",
         "mixamorig",
+        "valvebiped",
         "jnt",
         "bone",
         "def",
@@ -818,6 +827,11 @@ def _map_bone_name(name: str) -> int | None:
         "left",
         "right",
     }
+    # VRM names every bone ``J_Bip_C_*`` / ``J_Bip_L_*`` / ``J_Bip_R_*``; the
+    # J and C tokens carry no anatomy once the ``bip`` marker is present.
+    if "bip" in tokens:
+        ignored.add("j")
+        ignored.add("c")
     filtered = [token for token in tokens if token not in ignored]
     compact = "".join(filtered)
     if not compact:
@@ -837,9 +851,19 @@ def _map_bone_name(name: str) -> int | None:
         or _keyword_hit(compact, "hip")
     ):
         return BONE_PELVIS
-    if compact in ("spine", "upperbody", "spine0", "torso"):
+    if compact in ("spine", "upperbody", "spine0", "spine01", "torso"):
         return BONE_SPINE
-    if compact in ("spine1", "spine2", "chest", "upperbody2", "ribcage", "torso2"):
+    if compact in (
+        "spine1",
+        "spine2",
+        "spine02",
+        "spine03",
+        "chest",
+        "upperchest",
+        "upperbody2",
+        "ribcage",
+        "torso2",
+    ):
         return BONE_SPINE1
     if _keyword_hit(compact, "neck"):
         return BONE_NECK
@@ -888,6 +912,12 @@ def _map_bone_name(name: str) -> int | None:
         or "knee" in compact
     ):
         return _side_bone(side, BONE_L_CALF, BONE_R_CALF)
+    if compact == "leg" and ("mixamorig" in tokens or side in bare_leg_sides):
+        # Mixamo's ``LeftLeg`` is the calf, not the thigh: ``LeftUpLeg`` owns
+        # the thigh. A skeleton with an explicit upper-leg bone follows the
+        # same convention, while MMD English ``leg_L`` + ``knee_L`` has no
+        # upper-leg bone and keeps ``leg_L`` on the thigh.
+        return _side_bone(side, BONE_L_CALF, BONE_R_CALF)
     if (
         "thigh" in compact
         or "upperleg" in compact
@@ -897,7 +927,7 @@ def _map_bone_name(name: str) -> int | None:
         return _side_bone(side, BONE_L_THIGH, BONE_R_THIGH)
     if _keyword_hit(compact, "foot") or _keyword_hit(compact, "ankle"):
         return _side_bone(side, BONE_L_FOOT, BONE_R_FOOT)
-    if _keyword_hit(compact, "toe"):
+    if _keyword_hit(compact, "toe") or _keyword_hit(compact, "ball"):
         return _side_bone(side, BONE_L_TOE, BONE_R_TOE)
     return None
 
@@ -909,6 +939,34 @@ def _fallback_bone(local_name: str, alt_name: str = "") -> int:
     if any(keyword in text for keyword in _HIP_KEYWORDS):
         return BONE_PELVIS
     return BONE_SPINE1
+
+
+def _explicit_thigh_sides(
+    names: Sequence[str], alt_names: Sequence[str] | None = None
+) -> frozenset[str]:
+    """Sides whose skeleton names a thigh / upper-leg bone explicitly.
+
+    Only ``upleg`` / ``upperleg`` / ``thigh`` count: a bare ``Leg`` is what
+    Mixamo calls the calf and what MMD English calls the thigh, so it cannot
+    prove the convention on its own.
+    """
+    sides: set[str] = set()
+    alt = list(alt_names or ())
+    for source in (list(names or ()), alt):
+        for raw in source:
+            if not raw:
+                continue
+            normalized = _norm_bone_name(raw)
+            if not (
+                "thigh" in normalized
+                or "upleg" in normalized
+                or "upperleg" in normalized
+            ):
+                continue
+            side = _side_of(raw)
+            if side is not None:
+                sides.add(side)
+    return frozenset(sides)
 
 
 def map_pmx_bones_to_sa(
@@ -925,13 +983,14 @@ def map_pmx_bones_to_sa(
     names = list(local_names or ())
     count = len(names)
     alt = list(alt_names or ())
+    bare_leg_sides = _explicit_thigh_sides(names, alt)
     mapped: list[int | None] = [None] * count
     for index in range(count):
         local = names[index] if index < len(names) else ""
         alternative = alt[index] if index < len(alt) else ""
-        result = _map_bone_name(local)
+        result = _map_bone_name(local, bare_leg_sides)
         if result is None and alternative:
-            result = _map_bone_name(alternative)
+            result = _map_bone_name(alternative, bare_leg_sides)
         mapped[index] = result
 
     parent_list = list(parents or ())
@@ -987,12 +1046,21 @@ class PedRig:
         return self.skeleton.inverse_bind_matrices
 
 
+def _finite_coord(value: float) -> float:
+    """Coordinate with NaN / infinity folded to 0.0 so bounds stay finite."""
+    number = float(value)
+    return number if math.isfinite(number) else 0.0
+
+
 def _bounds(vertices: Sequence[tuple[float, float, float]]):
     first = vertices[0]
-    min_x = max_x = first[0]
-    min_y = max_y = first[1]
-    min_z = max_z = first[2]
-    for x, y, z in vertices:
+    min_x = max_x = _finite_coord(first[0])
+    min_y = max_y = _finite_coord(first[1])
+    min_z = max_z = _finite_coord(first[2])
+    for vertex in vertices:
+        x = _finite_coord(vertex[0])
+        y = _finite_coord(vertex[1])
+        z = _finite_coord(vertex[2])
         if x < min_x:
             min_x = x
         elif x > max_x:
@@ -1016,8 +1084,9 @@ _AXIS_MAPS: tuple[tuple[tuple[float, float, float], ...], ...] = (
     ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)),
     # Up = +Y, X = Left, Z = Back: MMD / PMX, glTF, three.js.
     ((0.0, 1.0, 0.0), (0.0, 0.0, -1.0), (1.0, 0.0, 0.0)),
-    # Up = +Z, X = Left, Y = Forward: Blender, OBJ, STL.
-    ((0.0, 0.0, 1.0), (0.0, 1.0, 0.0), (1.0, 0.0, 0.0)),
+    # Up = +Z, -Y Forward, +X Left: Blender, OBJ, STL. A proper rotation
+    # (det +1): +Z -> +X Up, -Y -> +Y Forward, +X -> +Z Left, so winding holds.
+    ((0.0, 0.0, 1.0), (0.0, -1.0, 0.0), (1.0, 0.0, 0.0)),
 )
 
 
@@ -1087,7 +1156,10 @@ def _detect_up_axis(mesh: MeshData, bounds) -> int:
     bounding box nor a raw bone span is safe on an anime ped. Meshes without
     identifiable bones fall back to the bone span, then to the bounding box.
     """
-    raw = mesh.bone_positions or ()
+    raw = [
+        (_finite_coord(p[0]), _finite_coord(p[1]), _finite_coord(p[2]))
+        for p in (mesh.bone_positions or ())
+    ]
     primary = _primary_bone_index(mesh)
     head = primary.get(BONE_HEAD)
     pelvis = primary.get(BONE_PELVIS)
@@ -1124,6 +1196,10 @@ def _plan_ped_fit(mesh: MeshData, vertices) -> PedFit:
     it. A source with no pelvis bone is scaled to ``SA_TARGET_HEIGHT`` instead and
     seated on the same sole plane.
     """
+    vertices = [
+        (_finite_coord(v[0]), _finite_coord(v[1]), _finite_coord(v[2]))
+        for v in vertices
+    ]
     axis = _detect_up_axis(mesh, _bounds(vertices))
     axes = _AXIS_MAPS[axis]
     mapped = [
@@ -1157,16 +1233,13 @@ def _plan_ped_fit(mesh: MeshData, vertices) -> PedFit:
     pelvis_index = _primary_bone_index(mesh).get(BONE_PELVIS)
     if pelvis_index is not None and 0 <= pelvis_index < len(raw_positions):
         pivot = raw_positions[pelvis_index]
+        px = _finite_coord(pivot[0])
+        py = _finite_coord(pivot[1])
+        pz = _finite_coord(pivot[2])
         anchor = (
-            float(pivot[0]) * axes[0][0]
-            + float(pivot[1]) * axes[0][1]
-            + float(pivot[2]) * axes[0][2],
-            float(pivot[0]) * axes[1][0]
-            + float(pivot[1]) * axes[1][1]
-            + float(pivot[2]) * axes[1][2],
-            float(pivot[0]) * axes[2][0]
-            + float(pivot[1]) * axes[2][1]
-            + float(pivot[2]) * axes[2][2],
+            px * axes[0][0] + py * axes[0][1] + pz * axes[0][2],
+            px * axes[1][0] + py * axes[1][1] + pz * axes[1][2],
+            px * axes[2][0] + py * axes[2][1] + pz * axes[2][2],
         )
 
     if anchor is not None:
@@ -1210,6 +1283,127 @@ _PRIMARY_BONE_NAMES: dict[int, tuple[str, ...]] = {
     BONE_R_FOREARM: ("右ひじ", "rightforearm", "rforearm", "rightlowerarm"),
     BONE_L_HAND: ("左手首", "lefthand", "lhand", "leftwrist"),
     BONE_R_HAND: ("右手首", "righthand", "rhand", "rightwrist"),
+    # Fingers prefer the middle finger, then the index finger. A thumb bone is
+    # never listed: the SA finger slot points along the hand, and anchoring it
+    # on the thumb twists the wrist about 99 degrees.
+    BONE_L_FINGER: (
+        "左中指１",
+        "左中指1",
+        "左人指１",
+        "左人指1",
+        "左人差し指１",
+        "左人差し指1",
+        "leftmiddle1",
+        "lmiddle1",
+        "leftindex1",
+        "lindex1",
+        "leftfinger",
+        "lfinger",
+        "lfinger1",
+    ),
+    BONE_R_FINGER: (
+        "右中指１",
+        "右中指1",
+        "右人指１",
+        "右人指1",
+        "右人差し指１",
+        "右人差し指1",
+        "rightmiddle1",
+        "rmiddle1",
+        "rightindex1",
+        "rindex1",
+        "rightfinger",
+        "rfinger",
+        "rfinger1",
+    ),
+    BONE_L_FINGER01: (
+        "左中指２",
+        "左中指2",
+        "左中指３",
+        "左中指3",
+        "左中指01",
+        "左中指02",
+        "左人指２",
+        "左人指2",
+        "左人指３",
+        "左人指3",
+        "左人指01",
+        "左人指02",
+        "左人差し指２",
+        "左人差し指2",
+        "左人差し指３",
+        "左人差し指3",
+        "左人差し指01",
+        "左人差し指02",
+        "leftmiddle2",
+        "leftmiddle3",
+        "leftmiddle01",
+        "leftmiddle02",
+        "lmiddle2",
+        "lmiddle3",
+        "lmiddle01",
+        "lmiddle02",
+        "leftindex2",
+        "leftindex3",
+        "leftindex01",
+        "leftindex02",
+        "lindex2",
+        "lindex3",
+        "lindex01",
+        "lindex02",
+        "leftfinger2",
+        "leftfinger3",
+        "leftfinger01",
+        "leftfinger02",
+        "lfinger2",
+        "lfinger3",
+        "lfinger01",
+        "lfinger02",
+    ),
+    BONE_R_FINGER01: (
+        "右中指２",
+        "右中指2",
+        "右中指３",
+        "右中指3",
+        "右中指01",
+        "右中指02",
+        "右人指２",
+        "右人指2",
+        "右人指３",
+        "右人指3",
+        "右人指01",
+        "右人指02",
+        "右人差し指２",
+        "右人差し指2",
+        "右人差し指３",
+        "右人差し指3",
+        "右人差し指01",
+        "右人差し指02",
+        "rightmiddle2",
+        "rightmiddle3",
+        "rightmiddle01",
+        "rightmiddle02",
+        "rmiddle2",
+        "rmiddle3",
+        "rmiddle01",
+        "rmiddle02",
+        "rightindex2",
+        "rightindex3",
+        "rightindex01",
+        "rightindex02",
+        "rindex2",
+        "rindex3",
+        "rindex01",
+        "rindex02",
+        "rightfinger2",
+        "rightfinger3",
+        "rightfinger01",
+        "rightfinger02",
+        "rfinger2",
+        "rfinger3",
+        "rfinger01",
+        "rfinger02",
+    ),
     BONE_L_THIGH: ("左足", "leftupleg", "lthigh", "leftthigh", "leftupperleg"),
     BONE_R_THIGH: ("右足", "rightupleg", "rthigh", "rightthigh", "rightupperleg"),
     BONE_L_CALF: ("左ひざ", "leftleg", "lcalf", "leftcalf", "leftlowerleg"),
@@ -1252,11 +1446,24 @@ def _norm_bone_name(name: str) -> str:
 
 def _is_accessory_name(name: str) -> bool:
     """True when a bone is hair, cloth, a wing, a ribbon or a breast."""
+    if not name:
+        return False
     lowered = name.lower()
     compact = _compact_jp(name).lower()
     return any(
         keyword in lowered or keyword in compact for keyword in _ACCESSORY_KEYWORDS
     )
+
+
+def _is_thumb_name(name: str) -> bool:
+    """True for a thumb bone, which must never anchor a finger slot."""
+    text = str(name or "")
+    return "親指" in text or "thumb" in text.lower()
+
+
+_FINGER_SLOTS = frozenset(
+    {BONE_L_FINGER, BONE_R_FINGER, BONE_L_FINGER01, BONE_R_FINGER01}
+)
 
 
 def _primary_bone_index(mesh: MeshData) -> dict[int, int]:
@@ -1265,16 +1472,24 @@ def _primary_bone_index(mesh: MeshData) -> dict[int, int]:
     The exact anatomical table wins, so ``下半身`` anchors the Pelvis even when a
     715-bone MMD rig also maps a dozen wing and skirt bones onto the same slot.
     Anything the table misses falls back to the generic name ladder, skipping
-    accessories.
+    accessories and thumb bones, and tries the English ``bone_alt_names`` when
+    the local name is Chinese or custom.
     """
-    names = mesh.bone_names or ()
-    if not names:
+    names = list(mesh.bone_names or ())
+    alts = list(mesh.bone_alt_names or ())
+    count = max(len(names), len(alts))
+    if not count:
         return {}
+
+    def _name_at(source: list[str], index: int) -> str:
+        return source[index] if index < len(source) else ""
+
     first: dict[str, int] = {}
-    for index, raw in enumerate(names):
-        key = _norm_bone_name(raw)
-        if key and key not in first:
-            first[key] = index
+    for index in range(count):
+        for raw in (_name_at(names, index), _name_at(alts, index)):
+            key = _norm_bone_name(raw)
+            if key and key not in first:
+                first[key] = index
     found: dict[int, int] = {}
     for slot, candidates in _PRIMARY_BONE_NAMES.items():
         for candidate in candidates:
@@ -1282,11 +1497,18 @@ def _primary_bone_index(mesh: MeshData) -> dict[int, int]:
             if index is not None:
                 found[slot] = index
                 break
-    for index, raw in enumerate(names):
-        if _is_accessory_name(raw):
+    bare_leg_sides = _explicit_thigh_sides(names, alts)
+    for index in range(count):
+        raw = _name_at(names, index)
+        alt = _name_at(alts, index)
+        if _is_accessory_name(raw) or _is_accessory_name(alt):
             continue
-        slot = _map_bone_name(raw)
+        slot = _map_bone_name(raw, bare_leg_sides)
+        if slot is None and alt:
+            slot = _map_bone_name(alt, bare_leg_sides)
         if slot is None or slot in found:
+            continue
+        if slot in _FINGER_SLOTS and (_is_thumb_name(raw) or _is_thumb_name(alt)):
             continue
         found[slot] = index
     return found
@@ -1303,13 +1525,20 @@ def _fitted_bone_positions(
     the body instead of being averaged out of wing or hair bones.
     """
     raw_positions = mesh.bone_positions or ()
-    if not raw_positions or not mesh.bone_names:
+    if not raw_positions or not (mesh.bone_names or mesh.bone_alt_names):
         return None
     primary = _primary_bone_index(mesh)
     positions: list[tuple[float, float, float] | None] = [None] * SA_BONE_COUNT
     for slot, index in primary.items():
         if 0 <= slot < SA_BONE_COUNT and 0 <= index < len(raw_positions):
-            positions[slot] = fit.point(raw_positions[index])
+            pivot = raw_positions[index]
+            positions[slot] = fit.point(
+                (
+                    _finite_coord(pivot[0]),
+                    _finite_coord(pivot[1]),
+                    _finite_coord(pivot[2]),
+                )
+            )
     if all(position is None for position in positions):
         return None
     positions[BONE_PELVIS] = (0.0, 0.0, 0.0)
@@ -1696,7 +1925,10 @@ def _fit_mesh(mesh: MeshData):
     corners are exchanged so the surface still faces outward.
     """
     identity_fit = PedFit(axes=_AXIS_MAPS[0], offset=(0.0, 0.0, 0.0), scale=1.0)
-    vertices = [(float(v[0]), float(v[1]), float(v[2])) for v in mesh.vertices]
+    vertices = [
+        (_finite_coord(v[0]), _finite_coord(v[1]), _finite_coord(v[2]))
+        for v in mesh.vertices
+    ]
     if not vertices:
         return identity_fit, [], [], []
     fit = _plan_ped_fit(mesh, vertices)
@@ -1842,7 +2074,7 @@ def compute_ped_rig(mesh: MeshData) -> PedRig:
     )
 
     mapping: list[int] | None = None
-    if has_weights and mesh.bone_names:
+    if has_weights and (mesh.bone_names or mesh.bone_alt_names):
         mapping = map_pmx_bones_to_sa(
             mesh.bone_names, mesh.bone_alt_names, mesh.bone_parents
         )
