@@ -96,4 +96,29 @@ describe("Sidebar layout", () => {
     await act(async () => { root.unmount(); });
     container.remove();
   });
+
+  it("invokes onOpenBugReport when the bug button is clicked", async () => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const onOpenBugReport = vi.fn();
+
+    await act(async () => {
+      root.render(
+        <Sidebar
+          activeView="converter"
+          onChange={vi.fn()}
+          onOpenBugReport={onOpenBugReport}
+        />
+      );
+    });
+
+    const bugBtn = container.querySelector<HTMLButtonElement>('button[aria-label="Report a bug"]');
+    expect(bugBtn).not.toBeNull();
+    await act(async () => { bugBtn?.click(); });
+    expect(onOpenBugReport).toHaveBeenCalledTimes(1);
+
+    await act(async () => { root.unmount(); });
+    container.remove();
+  });
 });

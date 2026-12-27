@@ -1,4 +1,5 @@
 pub mod access;
+pub mod bug_report;
 pub mod conversion;
 pub mod daw;
 pub mod dialogs;
@@ -8,6 +9,7 @@ pub mod social;
 pub mod system;
 
 pub use access::*;
+pub use bug_report::*;
 pub use conversion::*;
 pub use daw::*;
 pub use dialogs::*;

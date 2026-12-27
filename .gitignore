@@ -16,6 +16,7 @@ dist/
 .vscode/
 .idea/
 desktop-ui/node_modules/
+services/bug-report-worker/node_modules/
 desktop-ui/dist/
 desktop-ui/src-tauri/target/
 

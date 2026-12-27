@@ -452,7 +452,7 @@ export function SettingsSystemTab({
           <ShieldCheck className="size-4 text-emerald-400" /> Legal &amp; Privacy Safeguards
         </div>
         <p className="text-xs leading-relaxed text-zinc-400">
-          JaneConverter is free, open-source software by <span className="text-zinc-200 font-medium">project//aspyr</span>. All conversions, audio resampling, and project patchings run 100% locally on your hardware with zero telemetry. The software complies with DMCA § 1201 and does not decrypt or circumvent DRM.
+          JaneConverter is free, open-source software by <span className="text-zinc-200 font-medium">project//aspyr</span>. All conversions, audio resampling, and project patchings run 100% locally on your hardware with zero background telemetry; bug reports are strictly opt-in and only sent when you submit them. The software complies with DMCA § 1201 and does not decrypt or circumvent DRM.
         </p>
         <div className="flex flex-wrap items-center gap-2 pt-1">
           <button

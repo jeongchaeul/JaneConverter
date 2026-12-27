@@ -11,6 +11,7 @@ const SettingsView = lazy(() => import("./components/SettingsView").then((m) => 
 const FetchedMediaView = lazy(() => import("./components/FetchedMediaView").then((m) => ({ default: m.FetchedMediaView })));
 import { UpdatePromptHeader, hasAnyUpdateAvailable } from "./components/UpdatePromptHeader";
 import { UpdateChangesModal } from "./components/UpdateChangesModal";
+import { BugReportModal, type BugReportDraft } from "./components/BugReportModal";
 import { detectCategoryFromPath, findPresetName, formatBytes, formatElapsedMs } from "./options";
 import { appendOrCollapseProgressEvent, extractYouTubeUrlFromThumbnail } from "./components/inprogress/parser";
 import { clearAppearanceStorage, dataUrlToObjectUrl, hexToRgba, isColorLight, loadAppearanceFromStorage, renderBlurredWallpaperUrl, saveAppearanceToStorage } from "./utils/appearanceStorage";
@@ -333,6 +334,8 @@ export default function App() {
   const [isCheckingUpdates, setIsCheckingUpdates] = useState(false);
   const [updateDismissed, setUpdateDismissed] = useState(false);
   const [showUpdateModal, setShowUpdateModal] = useState(false);
+  const [bugReportOpen, setBugReportOpen] = useState(false);
+  const [bugReportDraft, setBugReportDraft] = useState<BugReportDraft | null>(null);
   const [installingUpdate, setInstallingUpdate] = useState(false);
   const [updatingEngine, setUpdatingEngine] = useState(false);
   const [deletedInProgressKeys, setDeletedInProgressKeys] = useState<Set<string>>(new Set());
@@ -1274,6 +1277,10 @@ export default function App() {
         <Sidebar
           activeView={activeView}
           onChange={setActiveView}
+          onOpenBugReport={() => {
+            setBugReportDraft(null);
+            setBugReportOpen(true);
+          }}
           sidebarColor={sidebarColor}
           sidebarOpacity={sidebarOpacity}
         />
@@ -1495,7 +1502,31 @@ export default function App() {
                 ? <>Try selecting an explicit audio format (such as <strong className="text-white">Studio Master WAV</strong>, <strong className="text-white">Universal Music MP3</strong>, or <strong className="text-white">FLAC</strong>) in Converter, then run the conversion again.</>
                 : "Review the message above and try again. If the conversion format is the problem, choose another compatible preset."}
             </div>
-            <div className="mt-5 flex justify-end gap-2">
+            <div className="mt-5 flex flex-wrap items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  const ctx = lastJobContextRef.current;
+                  const errorContext = [
+                    `Failure: ${failure.title}`,
+                    `Message: ${failure.message}`,
+                    ctx ? `Preset: ${ctx.presetName} (${ctx.effectiveSettings.category} / ${ctx.effectiveSettings.format})` : "",
+                    ctx && ctx.logs.length > 0 ? `Recent job logs:\n${ctx.logs.slice(-30).join("\n")}` : "",
+                  ].filter(Boolean).join("\n");
+                  setBugReportDraft({
+                    category: failure.action === "settings" ? "other" : "converter",
+                    title: failure.title,
+                    description: `Encountered an error:\n${failure.message}\n`,
+                    errorContext,
+                  });
+                  setFailure(null);
+                  setBugReportOpen(true);
+                }}
+                className="subtle-button px-3 py-2 text-xs text-zinc-300 hover:text-white"
+              >
+                Report this bug
+              </button>
+              <div className="flex items-center gap-2">
               <button type="button" onClick={() => setFailure(null)} className="subtle-button px-3 py-2 text-xs">Close</button>
               <button
                 type="button"
@@ -1513,6 +1544,7 @@ export default function App() {
               >
                 {failure.action === "settings" ? "Open Settings" : "Open Converter"}
               </button>
+              </div>
             </div>
           </section>
         </div>
@@ -1526,6 +1558,14 @@ export default function App() {
         updatingEngine={updatingEngine}
         onUpdateEngine={() => void handleUpdateEngine()}
         theme={theme}
+      />
+      <BugReportModal
+        open={bugReportOpen}
+        onClose={() => setBugReportOpen(false)}
+        draft={bugReportDraft}
+        recentLogs={rawEventsRef.current.slice(-60).map((e) => e.message)}
+        theme={effectiveTheme}
+        onStatus={statusMessage}
       />
     </div>
   );

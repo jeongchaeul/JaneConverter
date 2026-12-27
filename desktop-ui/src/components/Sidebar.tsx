@@ -1,4 +1,4 @@
-import { Activity, Cpu, FileAudio, FolderOpen, Inbox, PanelLeftClose, PanelLeftOpen, Settings2, TerminalSquare } from "lucide-react";
+import { Activity, Bug, Cpu, FileAudio, FolderOpen, Inbox, PanelLeftClose, PanelLeftOpen, Settings2, TerminalSquare } from "lucide-react";
 import { motion } from "framer-motion";
 import { useState } from "react";
 import { hexToRgba } from "../utils/appearanceStorage";
@@ -26,11 +26,13 @@ function readCollapsedPreference() {
 export function Sidebar({
   activeView,
   onChange,
+  onOpenBugReport,
   sidebarColor = "#05040d",
   sidebarOpacity = 45,
 }: {
   activeView: ViewKey;
   onChange: (view: ViewKey) => void;
+  onOpenBugReport?: () => void;
   sidebarColor?: string;
   sidebarOpacity?: number;
 }) {
@@ -179,6 +181,22 @@ export function Sidebar({
             strokeWidth={1.8}
           />
         </button>
+
+        {/* Report a Bug Button */}
+        {onOpenBugReport && (
+          <button
+            type="button"
+            aria-label="Report a bug"
+            title="Report a bug"
+            onClick={onOpenBugReport}
+            className={[
+              "group relative flex items-center justify-center rounded-xl transition-all border border-white/[0.08] bg-white/[0.025] text-zinc-400 hover:border-white/20 hover:bg-white/[0.06] hover:text-zinc-200 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3b82f6]",
+              collapsed ? "size-10" : "h-11 flex-1",
+            ].join(" ")}
+          >
+            <Bug className="size-4 text-zinc-400 group-hover:text-zinc-200" strokeWidth={1.8} />
+          </button>
+        )}
 
         {/* Collapse / Expand Sidebar Button */}
         <button

@@ -327,6 +327,38 @@ export interface ConversionHistoryItem {
   errorMessage?: string | null;
 }
 
+export type BugReportCategory = "converter" | "capturer" | "daw" | "renderware" | "ui" | "other";
+
+export interface BugReportAttachmentInfo {
+  path: string;
+  name: string;
+  sizeBytes: number;
+}
+
+export interface BugReportDiagnostics {
+  appVersion: string;
+  buildCommit: string;
+  platform: string;
+  packaged: boolean;
+  selfCheckReport: string;
+  nativeLogTail: string;
+}
+
+export interface BugReportSubmission {
+  title: string;
+  category: BugReportCategory;
+  description: string;
+  reporter?: string;
+  diagnostics?: string;
+  attachmentPaths: string[];
+}
+
+export interface BugReportReceipt {
+  reportId: string;
+  issueNumber: number;
+  issueUrl: string;
+}
+
 export interface JaneBridge {
   conversionHistory(legacy?: ConversionHistoryItem[], entry?: ConversionHistoryItem, remove?: string, clear?: boolean): Promise<{ history: ConversionHistoryItem[]; warning?: string | null }>;
   runtimeInfo(): Promise<RuntimeInfo>;
@@ -335,6 +367,9 @@ export interface JaneBridge {
   settingsSave(settings: ConverterSettings): Promise<void>;
   nativeLogPath(): Promise<string>;
   runtimeSelfCheck(): Promise<{ healthy: boolean; logPath: string; report: string }>;
+  chooseBugReportAttachments(): Promise<BugReportAttachmentInfo[]>;
+  collectBugReportDiagnostics(): Promise<BugReportDiagnostics>;
+  submitBugReport(request: BugReportSubmission): Promise<BugReportReceipt>;
   setDataRoot(path: string): Promise<string>;
   chooseFile(): Promise<string | null>;
   chooseFiles(): Promise<string[]>;
@@ -444,6 +479,24 @@ const demoBridge: JaneBridge = {
   async nativeLogPath() { return "Unavailable in browser preview"; },
   async runtimeSelfCheck() {
     return { healthy: false, logPath: "Unavailable in browser preview", report: "Preview mode" };
+  },
+  async chooseBugReportAttachments() { return []; },
+  async collectBugReportDiagnostics() {
+    return {
+      appVersion: "2.3.7",
+      buildCommit: "preview",
+      platform: "browser-preview",
+      packaged: false,
+      selfCheckReport: "Preview mode diagnostics",
+      nativeLogTail: "",
+    };
+  },
+  async submitBugReport() {
+    return {
+      reportId: "JC-PREVIEW-0001",
+      issueNumber: 0,
+      issueUrl: "https://github.com/jeongchaeul/JaneConverter/issues",
+    };
   },
   async setDataRoot(path) { return path; },
   async chooseFile() { return null; },
@@ -661,6 +714,9 @@ const tauriBridge: JaneBridge = {
   settingsSave: (settings) => invoke<void>("settings_save", { settings }),
   nativeLogPath: () => invoke<string>("native_log_path"),
   runtimeSelfCheck: () => invoke<{ healthy: boolean; logPath: string; report: string }>("runtime_self_check"),
+  chooseBugReportAttachments: () => invoke<BugReportAttachmentInfo[]>("choose_bug_report_attachments"),
+  collectBugReportDiagnostics: () => invoke<BugReportDiagnostics>("collect_bug_report_diagnostics"),
+  submitBugReport: (request) => invoke<BugReportReceipt>("submit_bug_report", { request }),
   setDataRoot: (path) => invoke<string>("set_data_root_path", { path }),
   chooseFile: () => invoke<string | null>("choose_file"),
   chooseFiles: () => invoke<string[]>("choose_files"),

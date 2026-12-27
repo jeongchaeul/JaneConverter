@@ -1,0 +1,7 @@
+name = "janeconverter-bug-reports"
+main = "src/index.js"
+compatibility_date = "2026-01-01"
+
+[vars]
+GITHUB_REPO = "jeongchaeul/JaneConverter"
+ATTACHMENTS_BRANCH = "bug-report-attachments"
