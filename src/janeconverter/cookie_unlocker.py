@@ -549,13 +549,21 @@ def robust_open_database_copy(database_path: str, tmpdir: str) -> sqlite3.Cursor
                     locked_pairs.append((sidecar_src, sidecar_dst))
 
     if locked_pairs and os.name == "nt":
-        snap_results = _snapshot_files_via_handle_duplication(locked_pairs)
-        for src, dst in locked_pairs:
-            ok = snap_results.get(src, False)
+        if len(locked_pairs) == 1:
+            src, dst = locked_pairs[0]
+            ok = snapshot_file_via_handle_duplication(src, dst)
             if not ok:
                 ok = _win32_shared_copy(src, dst)
             if src == database_path:
                 copied = ok
+        else:
+            snap_results = _snapshot_files_via_handle_duplication(locked_pairs)
+            for src, dst in locked_pairs:
+                ok = snap_results.get(src, False)
+                if not ok:
+                    ok = _win32_shared_copy(src, dst)
+                if src == database_path:
+                    copied = ok
 
     if not copied:
         if last_err is not None:
