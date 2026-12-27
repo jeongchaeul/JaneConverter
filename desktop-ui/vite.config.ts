@@ -8,12 +8,11 @@ export default defineConfig({
   server: { port: 1420, strictPort: true },
   envPrefix: ["VITE_", "TAURI_"],
   build: {
+    target: "es2022",
     rollupOptions: {
       output: {
         manualChunks: {
           vendor: ["react", "react-dom"],
-          motion: ["framer-motion"],
-          icons: ["lucide-react"],
         },
       },
     },

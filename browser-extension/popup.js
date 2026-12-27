@@ -12,12 +12,22 @@ const STORY_QUIET_MS = 8 * 1000;
 const MAX_RENDERED_CAPTURE_BYTES = 64 * 1024 * 1024;
 const MEDIA_FETCH_TIMEOUT_MS = 8 * 1000;
 const STORY_MEMORY_KEY = "janeStoryAdaptation";
+let cachedStoryMemory = null;
+let storyMemoryLoaded = false;
+
+async function readStoryMemory() {
+  if (storyMemoryLoaded) return cachedStoryMemory;
+  const stored = await chrome.storage.local.get({ [STORY_MEMORY_KEY]: null });
+  cachedStoryMemory = stored[STORY_MEMORY_KEY];
+  storyMemoryLoaded = true;
+  return cachedStoryMemory;
+}
 
 async function storyMemoryPreference(key) {
   if (!key || !globalThis.JaneStoryAdaptation) return null;
   try {
-    const stored = await chrome.storage.local.get({ [STORY_MEMORY_KEY]: null });
-    return globalThis.JaneStoryAdaptation.preferredStrategy(stored[STORY_MEMORY_KEY], key, Date.now());
+    const memory = await readStoryMemory();
+    return globalThis.JaneStoryAdaptation.preferredStrategy(memory, key, Date.now());
   } catch (_) {
     return null;
   }
@@ -26,10 +36,12 @@ async function storyMemoryPreference(key) {
 async function noteStoryStrategy(key, strategy, succeeded) {
   if (!key || !globalThis.JaneStoryAdaptation) return;
   try {
-    const stored = await chrome.storage.local.get({ [STORY_MEMORY_KEY]: null });
+    const memory = await readStoryMemory();
     const updated = globalThis.JaneStoryAdaptation.recordOutcome(
-      stored[STORY_MEMORY_KEY], key, strategy, succeeded, Date.now()
+      memory, key, strategy, succeeded, Date.now()
     );
+    cachedStoryMemory = updated;
+    storyMemoryLoaded = true;
     await chrome.storage.local.set({ [STORY_MEMORY_KEY]: updated });
   } catch (_) {
     // Learning must not prevent capture or fallback.
@@ -279,9 +291,8 @@ function probePage() {
   const seenElements = new Set();
   const visit = function (root) {
     if (!root || typeof root.querySelectorAll !== "function") return;
-    for (const element of root.querySelectorAll("*")) {
-      const tag = element.tagName.toLowerCase();
-      if ((tag === "video" || tag === "audio" || tag === "img" || tag === "canvas" || tag === "image") && !seenElements.has(element)) {
+    for (const element of root.querySelectorAll("video, audio, img, canvas, image")) {
+      if (!seenElements.has(element)) {
         seenElements.add(element);
         elements.push(element);
       }
@@ -292,16 +303,18 @@ function probePage() {
   const dom = elements.map(function (element, index) {
     const tag = element.tagName.toLowerCase();
     const rect = element.getBoundingClientRect();
-    const style = getComputedStyle(element);
     const area = Math.max(0, rect.width) * Math.max(0, rect.height);
+    if (area <= 4
+      || rect.bottom <= 0
+      || rect.right <= 0
+      || rect.top >= innerHeight
+      || rect.left >= innerWidth) {
+      return null;
+    }
+    const style = getComputedStyle(element);
     const visible = style.display !== "none"
       && style.visibility !== "hidden"
-      && style.opacity !== "0"
-      && rect.bottom > 0
-      && rect.right > 0
-      && rect.top < innerHeight
-      && rect.left < innerWidth
-      && area > 4;
+      && style.opacity !== "0";
     const source = element.querySelector && element.querySelector("source[src]");
     const hasSrcObject = Boolean(element.srcObject);
     const isSvgImg = tag === "image";
@@ -377,9 +390,8 @@ function inspectPageMedia(sequence) {
     const seen = new Set();
     const visit = function (root) {
       if (!root || typeof root.querySelectorAll !== "function") return;
-      for (const element of root.querySelectorAll("*")) {
-        const tag = element.tagName.toLowerCase();
-        if ((tag === "video" || tag === "audio" || tag === "img" || tag === "canvas") && !seen.has(element)) {
+      for (const element of root.querySelectorAll("video, audio, img, canvas")) {
+        if (!seen.has(element)) {
           seen.add(element);
           elements.push(element);
         }
@@ -398,12 +410,8 @@ function inspectPageMedia(sequence) {
   };
   const score = function (element) {
     const rect = element.getBoundingClientRect();
-    const style = getComputedStyle(element);
-    if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") return -1;
     const area = Math.max(0, rect.width) * Math.max(0, rect.height);
-    const inViewport = rect.bottom > 0 && rect.right > 0 && rect.top < innerHeight && rect.left < innerWidth;
     const tag = element.tagName.toLowerCase();
-    const playing = tag === "video" && !element.paused && element.readyState >= 2;
     const intrinsic = tag === "video"
       ? Math.max(0, element.videoWidth) * Math.max(0, element.videoHeight)
       : tag === "img"
@@ -412,6 +420,10 @@ function inspectPageMedia(sequence) {
           ? Math.max(0, element.width) * Math.max(0, element.height)
         : 0;
     if (!readable(element) || (area <= 4 && intrinsic <= 0)) return -1;
+    const style = getComputedStyle(element);
+    if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") return -1;
+    const inViewport = rect.bottom > 0 && rect.right > 0 && rect.top < innerHeight && rect.left < innerWidth;
+    const playing = tag === "video" && !element.paused && element.readyState >= 2;
     return (playing ? 100000000 : 0) + (inViewport ? 10000000 : 0) + Math.min(area, 1000000) + Math.min(intrinsic, 1000000);
   };
   const mediaKind = function (element) {
@@ -492,6 +504,7 @@ function inspectPageMedia(sequence) {
     const found = new Map();
     let finished = false;
     let quietTimer;
+    let debounceTimer;
     let interval;
     let timeout;
     let observer;
@@ -501,6 +514,7 @@ function inspectPageMedia(sequence) {
       clearInterval(interval);
       clearTimeout(timeout);
       clearTimeout(quietTimer);
+      clearTimeout(debounceTimer);
       if (observer) observer.disconnect();
       resolve(Array.from(found.values()));
     };
@@ -516,7 +530,11 @@ function inspectPageMedia(sequence) {
       }
       if (found.size >= MAX_SEQUENCE_ITEMS) finish();
     };
-    observer = new MutationObserver(remember);
+    const scheduleRemember = function () {
+      clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(remember, 200);
+    };
+    observer = new MutationObserver(scheduleRemember);
     observer.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ["src", "poster"] });
     interval = setInterval(remember, 1000);
     timeout = setTimeout(finish, MAX_SEQUENCE_MS);
@@ -531,9 +549,8 @@ async function capturePageMedia(item, maxBytes, deadline = Date.now() + 180000) 
     const seen = new Set();
     const visit = function (root) {
       if (!root || typeof root.querySelectorAll !== "function") return;
-      for (const element of root.querySelectorAll("*")) {
-        const tag = element.tagName.toLowerCase();
-        if ((tag === "video" || tag === "audio" || tag === "img" || tag === "canvas") && !seen.has(element)) {
+      for (const element of root.querySelectorAll("video, audio, img, canvas")) {
+        if (!seen.has(element)) {
           seen.add(element);
           elements.push(element);
         }
@@ -1064,15 +1081,19 @@ async function sendCapture(sourceTab, accessTab, challenge, item, mode, index, d
     };
     if (mediaResponse) {
       const reader = mediaResponse.body.getReader();
-      while (true) {
-        const read = await reader.read();
-        if (read.done) break;
-        let partOffset = 0;
-        while (partOffset < read.value.byteLength) {
-          const nextOffset = Math.min(partOffset + MAX_CHUNK_BYTES, read.value.byteLength);
-          await sendChunk(read.value.subarray(partOffset, nextOffset));
-          partOffset = nextOffset;
+      try {
+        while (true) {
+          const read = await reader.read();
+          if (read.done) break;
+          let partOffset = 0;
+          while (partOffset < read.value.byteLength) {
+            const nextOffset = Math.min(partOffset + MAX_CHUNK_BYTES, read.value.byteLength);
+            await sendChunk(read.value.subarray(partOffset, nextOffset));
+            partOffset = nextOffset;
+          }
         }
+      } finally {
+        void reader.cancel().catch(function () {});
       }
     } else {
       const sourceBytes = pageFetched || pageCapture;
@@ -1442,8 +1463,24 @@ async function toggleNetworkMode() {
 
 collectButton && collectButton.addEventListener("click", function () { void toggleCollectMode(); });
 networkButton && networkButton.addEventListener("click", function () { void toggleNetworkMode(); });
+async function refreshButtonStates() {
+  if ((!collectButton && !networkButton) || !chrome.storage || !chrome.storage.local) return;
+  try {
+    const session = await resolveConfirmedSession();
+    const tabKey = String(session.sourceTab.id);
+    const stored = await chrome.storage.local.get({ janeCollectTabs: {}, janeNetworkTabs: {} });
+    setCollectButtonState(Boolean(stored.janeCollectTabs && stored.janeCollectTabs[tabKey]));
+    setNetworkButtonState(Boolean(stored.janeNetworkTabs && stored.janeNetworkTabs[tabKey]));
+  } catch (_) {
+    setCollectButtonState(false);
+    setNetworkButtonState(false);
+  }
+}
+
 resetLearningButton && resetLearningButton.addEventListener("click", async function () {
   try {
+    cachedStoryMemory = null;
+    storyMemoryLoaded = false;
     await chrome.storage.local.remove(STORY_MEMORY_KEY);
     setStatus("Story capture learning has been reset.");
   } catch (_) {
@@ -1451,5 +1488,4 @@ resetLearningButton && resetLearningButton.addEventListener("click", async funct
   }
 });
 sequenceButton.addEventListener("click", function () { void capture("sequence"); });
-void updateCollectButton();
-void updateNetworkButton();
+void refreshButtonStates();

@@ -199,12 +199,34 @@ if [[ -n "$ENGINE_CACHE_DIR" && -x "$ENGINE_CACHE_DIR/JaneConverterEngine" ]]; t
   cp -a -- "$ENGINE_CACHE_DIR/." "$RUNTIME_ENGINE/"
 else
   echo "Building the frozen engine (onedir)..."
+  PYINSTALLER_EXCLUDES=(
+    --exclude-module=tkinter
+    --exclude-module=_tkinter
+    --exclude-module=PIL.ImageTk
+    --exclude-module=PIL.ImageQt
+    --exclude-module=PIL.ImageShow
+    --exclude-module=idlelib
+    --exclude-module=turtle
+    --exclude-module=turtledemo
+    --exclude-module=lib2to3
+    --exclude-module=pydoc
+    --exclude-module=doctest
+    --exclude-module=test
+    --exclude-module=pytest
+    --exclude-module=pyflakes
+    --exclude-module=ensurepip
+    --exclude-module=venv
+    --exclude-module=pip
+    --exclude-module=setuptools
+    --exclude-module=pkg_resources
+  )
   uv run --locked pyinstaller --noconfirm --clean --onedir --contents-directory _internal \
     --collect-all yt_dlp_ejs \
     --collect-submodules janeconverter.flp \
     --collect-submodules janeconverter.als \
     --collect-submodules janeconverter.renderware \
     --hidden-import urllib.request \
+    "${PYINSTALLER_EXCLUDES[@]}" \
     --name JaneConverterEngine \
     --paths "$REPO_ROOT/src" \
     --distpath "$PYINSTALLER_ROOT/dist" \

@@ -16,7 +16,6 @@ import {
   RefreshCw,
   Zap,
 } from "lucide-react";
-import { motion, AnimatePresence } from "framer-motion";
 import type { FlpDowngradeResult, FlpProjectInfo, InstalledFlStudio } from "../bridge";
 import { bridge } from "../bridge";
 
@@ -124,6 +123,7 @@ export function FlpConverterView({ onStatus, initialFilePath }: FlpConverterView
   const [convertError, setConvertError] = useState<string | null>(null);
   const [convertResult, setConvertResult] = useState<FlpDowngradeResult | null>(null);
   const [copiedPath, setCopiedPath] = useState<boolean>(false);
+  const copiedTimerRef = useRef<number | null>(null);
   const [isDragOver, setIsDragOver] = useState<boolean>(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -132,6 +132,9 @@ export function FlpConverterView({ onStatus, initialFilePath }: FlpConverterView
     isMountedRef.current = true;
     return () => {
       isMountedRef.current = false;
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+      }
     };
   }, []);
 
@@ -344,7 +347,13 @@ export function FlpConverterView({ onStatus, initialFilePath }: FlpConverterView
   function handleCopyPath(path: string) {
     void navigator.clipboard.writeText(path);
     setCopiedPath(true);
-    setTimeout(() => setCopiedPath(false), 2000);
+    if (copiedTimerRef.current !== null) {
+      window.clearTimeout(copiedTimerRef.current);
+    }
+    copiedTimerRef.current = window.setTimeout(() => {
+      setCopiedPath(false);
+      copiedTimerRef.current = null;
+    }, 2000);
     onStatus("Copied project path to clipboard.");
   }
 
@@ -706,14 +715,10 @@ export function FlpConverterView({ onStatus, initialFilePath }: FlpConverterView
       )}
 
       {/* Project Inspector Card */}
-      <AnimatePresence>
-        {projectInfo && (
-          <motion.div
-            initial={{ opacity: 0, y: 10 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: -10 }}
-            className="panel p-5 space-y-5"
-          >
+      {projectInfo && (
+        <div
+          className="animate-fade-in panel p-5 space-y-5"
+        >
             {/* Header info */}
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.06] pb-4">
               <div>
@@ -931,19 +936,14 @@ export function FlpConverterView({ onStatus, initialFilePath }: FlpConverterView
                 )}
               </button>
             </div>
-          </motion.div>
-        )}
-      </AnimatePresence>
+        </div>
+      )}
 
       {/* Downgrade Outcome Card */}
-      <AnimatePresence>
-        {convertResult && (
-          <motion.div
-            initial={{ opacity: 0, scale: 0.98 }}
-            animate={{ opacity: 1, scale: 1 }}
-            exit={{ opacity: 0, scale: 0.98 }}
-            className="panel border-emerald-500/25 bg-emerald-500/[0.04] p-5"
-          >
+      {convertResult && (
+        <div
+          className="animate-fade-in panel border-emerald-500/25 bg-emerald-500/[0.04] p-5"
+        >
             <div className="flex flex-wrap items-center justify-between gap-4">
               <div className="flex items-center gap-3">
                 <div className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-400">
@@ -999,9 +999,8 @@ export function FlpConverterView({ onStatus, initialFilePath }: FlpConverterView
             <div className="mt-3 rounded-lg border border-white/[0.06] bg-black/30 p-2.5 font-mono text-[11px] text-zinc-400 break-all">
               {convertResult.outputPath}
             </div>
-          </motion.div>
-        )}
-      </AnimatePresence>
+        </div>
+      )}
         </>
       )}
     </div>

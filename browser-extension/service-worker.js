@@ -27,11 +27,16 @@ async function readJson(response) {
 }
 
 const ACCESS_URL_KEY = "janeLastAccessUrl";
+const ACCESS_CACHE_TTL_MS = 15 * 1000;
+let lastSavedAccessUrl = "";
+let cachedAccess = null;
 
 async function saveConfirmedAccessUrl(url) {
   if (!url || typeof chrome === "undefined" || !chrome.storage || !chrome.storage.local) return;
   try {
     const clean = url.replace(/\/ready\/?$/, "");
+    if (clean === lastSavedAccessUrl) return;
+    lastSavedAccessUrl = clean;
     await chrome.storage.local.set({ [ACCESS_URL_KEY]: clean });
   } catch (_) {}
 }
@@ -49,6 +54,8 @@ async function getStoredAccessTab() {
 }
 
 async function clearStoredAccessUrl() {
+  lastSavedAccessUrl = "";
+  cachedAccess = null;
   if (typeof chrome === "undefined" || !chrome.storage || !chrome.storage.local) return;
   try {
     await chrome.storage.local.remove(ACCESS_URL_KEY);
@@ -56,6 +63,9 @@ async function clearStoredAccessUrl() {
 }
 
 async function findConfirmedAccess() {
+  if (cachedAccess && Date.now() - cachedAccess.verifiedAt < ACCESS_CACHE_TTL_MS) {
+    return { tab: cachedAccess.tab, challenge: cachedAccess.challenge };
+  }
   const tabs = await chrome.tabs.query({});
   let candidates = tabs.filter(function (tab) {
     if (!tab.url) return false;
@@ -85,21 +95,26 @@ async function findConfirmedAccess() {
       if (response.ok && value.bridgeToken) {
         globalThis.JaneMediaUtils.requireCompatibleBridge(value);
         void saveConfirmedAccessUrl(tab.url);
+        cachedAccess = { tab: tab, challenge: value, verifiedAt: Date.now() };
         return { tab: tab, challenge: value };
       }
+      cachedAccess = null;
       lastError = new Error(value.error || "JaneConverter has not confirmed browser access.");
     } catch (error) {
+      cachedAccess = null;
       if (tab.id === -1) {
         void clearStoredAccessUrl();
       }
       lastError = error;
     }
   }
+  cachedAccess = null;
   throw lastError || new Error("Open and confirm the JaneConverter access link first.");
 }
 
 if (typeof chrome !== "undefined" && chrome.tabs && chrome.tabs.onUpdated) {
-  chrome.tabs.onUpdated.addListener(function (_tabId, _changeInfo, tab) {
+  chrome.tabs.onUpdated.addListener(function (_tabId, changeInfo, tab) {
+    if (!changeInfo.url && changeInfo.status !== "complete") return;
     if (tab && tab.url) {
       try {
         const url = new URL(tab.url);
@@ -163,7 +178,7 @@ async function uploadCollectedMedia(payload, senderTab) {
           "X-JaneConverter-Capture-Id": started.captureId,
           "X-JaneConverter-Capture-Offset": String(offset)
         },
-        body: bytes.slice(offset, next)
+        body: bytes.subarray(offset, next)
       }, deadline);
       const result = await readJson(chunk);
       if (!chunk.ok) throw new Error(result.error || "JaneConverter rejected a collected-media chunk.");
@@ -437,10 +452,16 @@ chrome.tabs.onUpdated.addListener(function (tabId, changeInfo) {
 
 let removeCollectQueue = Promise.resolve();
 chrome.tabs.onRemoved.addListener(function (tabId) {
+  if (cachedAccess && cachedAccess.tab && cachedAccess.tab.id === tabId) {
+    cachedAccess = null;
+  }
   removeCollectQueue = removeCollectQueue.then(function () {
     return chrome.storage.local.get({ janeCollectTabs: {} }).then(function (stored) {
-      const next = Object.assign({}, stored.janeCollectTabs || {});
-      delete next[String(tabId)];
+      const existing = stored.janeCollectTabs || {};
+      const key = String(tabId);
+      if (!(key in existing)) return;
+      const next = Object.assign({}, existing);
+      delete next[key];
       return chrome.storage.local.set({ janeCollectTabs: next });
     });
   }).catch(function () {});

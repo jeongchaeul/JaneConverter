@@ -128,7 +128,9 @@ def _build_texture_native(
     if compress:
         d3d_format = b"DXT5" if has_alpha else b"DXT1"
         depth = 16
-        for index, level in enumerate(levels):
+        for index in range(level_count):
+            level = levels[index]
+            levels[index] = b""
             level_w = max(width >> index, 1)
             level_h = max(height >> index, 1)
             if has_alpha:
@@ -153,7 +155,9 @@ def _build_texture_native(
             )
     else:
         depth = 32
-        for level in levels:
+        for index in range(level_count):
+            level = levels[index]
+            levels[index] = b""
             payloads.append(_rgba_to_bgra(level))
         raster_format = RASTER_8888
         format_field = struct.pack("<I", D3DFMT_A8R8G8B8)

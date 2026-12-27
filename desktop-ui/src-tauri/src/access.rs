@@ -71,6 +71,7 @@ fn capture_extension(mime: &str) -> Result<&'static str, String> {
 
 pub struct AccessServer {
     pub link: String,
+    port: u16,
     source: Arc<Mutex<Option<String>>>,
     browser: Arc<Mutex<Option<String>>>,
     capture_state: Arc<Mutex<CaptureState>>,
@@ -185,7 +186,16 @@ fn media_descriptor(path: &Path) -> Option<(&'static str, &'static str)> {
     }
 }
 
+#[cfg(test)]
 pub fn scan_fetched_media(root: &Path) -> Vec<FetchedMedia> {
+    let saved = crate::catalog::captures(&root.join("capture-catalog.json")).ok();
+    scan_fetched_media_with_catalog(root, saved)
+}
+
+pub(crate) fn scan_fetched_media_with_catalog(
+    root: &Path,
+    saved: Option<Vec<FetchedMedia>>,
+) -> Vec<FetchedMedia> {
     let Ok(entries) = fs::read_dir(root) else {
         return Vec::new();
     };
@@ -219,7 +229,7 @@ pub fn scan_fetched_media(root: &Path) -> Vec<FetchedMedia> {
             .to_ascii_lowercase()
             .cmp(&right.name.to_ascii_lowercase())
     });
-    if let Ok(mut saved) = crate::catalog::captures(&root.join("capture-catalog.json")) {
+    if let Some(mut saved) = saved {
         let before_count = saved.len();
         saved.retain(|record| {
             Path::new(&record.path).is_file()
@@ -246,6 +256,8 @@ pub fn scan_fetched_media(root: &Path) -> Vec<FetchedMedia> {
 impl Drop for AccessServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], self.port));
+        let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(100));
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
@@ -287,8 +299,8 @@ impl AccessServer {
         }
     }
 
-    pub fn fetched_media(&self) -> Vec<FetchedMedia> {
-        let mut items = scan_fetched_media(&self.capture_root);
+    pub fn fetched_media_with_catalog(&self, saved: Vec<FetchedMedia>) -> Vec<FetchedMedia> {
+        let mut items = scan_fetched_media_with_catalog(&self.capture_root, Some(saved));
         if let Ok(state) = self.capture_state.lock() {
             for captured in &state.fetched {
                 if let Some(item) = items.iter_mut().find(|item| item.path == captured.path) {
@@ -462,19 +474,12 @@ fn read_request_with_deadlines(
     request_timeout: Duration,
 ) -> Result<HttpRequest, String> {
     let started = Instant::now();
-    let mut bytes = Vec::new();
-    let mut header_end = None;
-    let mut content_length = 0usize;
-    loop {
+    let mut header_buf = Vec::new();
+    let (headers, method, path, content_length, mut body) = loop {
         if stop.load(Ordering::Relaxed) {
             return Err("The browser bridge request was stopped.".into());
         }
-        let deadline = started
-            + if header_end.is_some() {
-                request_timeout
-            } else {
-                header_timeout
-            };
+        let deadline = started + header_timeout;
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err("The browser bridge request timed out.".into());
@@ -504,72 +509,111 @@ fn read_request_with_deadlines(
             Err(error) => return Err(error.to_string()),
         };
         if read == 0 {
-            break;
+            return Err("The browser bridge request was incomplete.".into());
         }
-        bytes.extend_from_slice(&chunk[..read]);
-        if header_end.is_none() && bytes.len() > MAX_HEADER_BYTES {
+        header_buf.extend_from_slice(&chunk[..read]);
+        if let Some(position) = header_buf
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+        {
+            if position + 4 > MAX_HEADER_BYTES {
+                return Err("The browser bridge request headers are too large.".into());
+            }
+            let end = position + 4;
+            let headers = String::from_utf8_lossy(&header_buf[..position]).into_owned();
+            let lengths = headers
+                .lines()
+                .filter_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.trim()
+                        .eq_ignore_ascii_case("content-length")
+                        .then_some(value.trim())
+                })
+                .collect::<Vec<_>>();
+            if lengths.len() > 1 {
+                return Err("The browser bridge request has ambiguous content length.".into());
+            }
+            let content_length = lengths
+                .first()
+                .map(|value| value.parse::<usize>())
+                .transpose()
+                .map_err(|_| "The browser bridge request has an invalid content length.")?
+                .unwrap_or(0);
+            if headers.lines().any(|line| {
+                line.split_once(':').is_some_and(|(name, value)| {
+                    name.trim().eq_ignore_ascii_case("transfer-encoding")
+                        && !value.trim().eq_ignore_ascii_case("identity")
+                })
+            }) {
+                return Err(
+                    "The browser bridge request uses an unsupported transfer encoding.".into(),
+                );
+            }
+            if content_length > MAX_CHUNK_BYTES {
+                return Err("The browser bridge request is too large.".into());
+            }
+            let request_line = headers.lines().next().unwrap_or_default();
+            let mut fields = request_line.split_whitespace();
+            let method = fields.next().unwrap_or_default().to_owned();
+            let path = fields.next().unwrap_or_default().to_owned();
+            let mut body = Vec::with_capacity(content_length.min(MAX_CHUNK_BYTES));
+            let tail = &header_buf[end..];
+            let copy_len = tail.len().min(content_length);
+            body.extend_from_slice(&tail[..copy_len]);
+            drop(header_buf);
+            break (headers, method, path, content_length, body);
+        }
+        if header_buf.len() > MAX_HEADER_BYTES {
             return Err("The browser bridge request headers are too large.".into());
         }
-        if bytes.len() > MAX_CHUNK_BYTES + MAX_METADATA_BYTES + 16 * 1024 {
-            return Err("The browser bridge request is too large.".into());
+    };
+
+    while body.len() < content_length {
+        if stop.load(Ordering::Relaxed) {
+            return Err("The browser bridge request was stopped.".into());
         }
-        if header_end.is_none() {
-            if let Some(position) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
-                let end = position + 4;
-                let headers = String::from_utf8_lossy(&bytes[..position]);
-                let lengths = headers
-                    .lines()
-                    .filter_map(|line| {
-                        let (name, value) = line.split_once(':')?;
-                        name.trim()
-                            .eq_ignore_ascii_case("content-length")
-                            .then_some(value.trim())
-                    })
-                    .collect::<Vec<_>>();
-                if lengths.len() > 1 {
-                    return Err("The browser bridge request has ambiguous content length.".into());
-                }
-                content_length = lengths
-                    .first()
-                    .map(|value| value.parse::<usize>())
-                    .transpose()
-                    .map_err(|_| "The browser bridge request has an invalid content length.")?
-                    .unwrap_or(0);
-                if headers.lines().any(|line| {
-                    line.split_once(':').is_some_and(|(name, value)| {
-                        name.trim().eq_ignore_ascii_case("transfer-encoding")
-                            && !value.trim().eq_ignore_ascii_case("identity")
-                    })
-                }) {
-                    return Err(
-                        "The browser bridge request uses an unsupported transfer encoding.".into(),
-                    );
-                }
-                if content_length > MAX_CHUNK_BYTES {
-                    return Err("The browser bridge request is too large.".into());
-                }
-                header_end = Some(end);
+        let deadline = started + request_timeout;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("The browser bridge request timed out.".into());
+        }
+        stream
+            .set_read_timeout(Some(remaining.min(Duration::from_millis(100))))
+            .map_err(|error| error.to_string())?;
+        let mut chunk = [0u8; 8192];
+        let to_read = (content_length - body.len()).min(chunk.len());
+        let read = match stream.read(&mut chunk[..to_read]) {
+            Ok(read) => read,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) && Instant::now() < deadline =>
+            {
+                continue;
             }
-        }
-        if let Some(end) = header_end {
-            if bytes.len() >= end + content_length {
-                let headers = String::from_utf8_lossy(&bytes[..end - 4]).into_owned();
-                let request_line = headers.lines().next().unwrap_or_default();
-                let mut fields = request_line.split_whitespace();
-                let method = fields.next().unwrap_or_default().to_owned();
-                let path = fields.next().unwrap_or_default().to_owned();
-                bytes.drain(..end);
-                bytes.truncate(content_length);
-                return Ok(HttpRequest {
-                    method,
-                    path,
-                    headers,
-                    body: bytes,
-                });
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Err("The browser bridge request timed out.".into());
             }
+            Err(error) => return Err(error.to_string()),
+        };
+        if read == 0 {
+            return Err("The browser bridge request was incomplete.".into());
         }
+        body.extend_from_slice(&chunk[..read]);
     }
-    Err("The browser bridge request was incomplete.".into())
+
+    Ok(HttpRequest {
+        method,
+        path,
+        headers,
+        body,
+    })
 }
 
 fn send_html(stream: &mut std::net::TcpStream, status: u16, reason: &str, body: &str) {
@@ -1452,11 +1496,18 @@ fn handle_connection(mut stream: TcpStream, token: &str, state: &ServeState) {
 fn serve(listener: TcpListener, token: String, state: ServeState) {
     const MAX_CONCURRENT_CLIENTS: usize = 16;
     let active_connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let _ = listener.set_nonblocking(true);
     let stop = Arc::clone(&state.stop);
     let capture_state = Arc::clone(&state.capture_state);
 
     while !stop.load(Ordering::Relaxed) {
+        let (mut stream, _) = match listener.accept() {
+            Ok(accepted) => accepted,
+            Err(_) if stop.load(Ordering::Relaxed) => break,
+            Err(_) => break,
+        };
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
         if let Ok(mut captures) = capture_state.lock() {
             if captures
                 .pending
@@ -1469,33 +1520,25 @@ fn serve(listener: TcpListener, token: String, state: ServeState) {
                 }
             }
         }
-        match listener.accept() {
-            Ok((mut stream, _)) => {
-                if active_connections.load(Ordering::Relaxed) >= MAX_CONCURRENT_CLIENTS {
-                    send_json(
-                        &mut stream,
-                        503,
-                        "Service Unavailable",
-                        &json!({"error": "JaneConverter access server is busy."}).to_string(),
-                    );
-                    continue;
-                }
-                active_connections.fetch_add(1, Ordering::Relaxed);
-                let conn_guard = ConnectionGuard(Arc::clone(&active_connections));
-                let conn_token = token.clone();
-                let conn_state = state.clone();
-                let _ = std::thread::Builder::new()
-                    .name("jane-access-conn".into())
-                    .spawn(move || {
-                        let _guard = conn_guard;
-                        handle_connection(stream, &conn_token, &conn_state);
-                    });
-            }
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(25));
-            }
-            Err(_) => break,
+        if active_connections.load(Ordering::Relaxed) >= MAX_CONCURRENT_CLIENTS {
+            send_json(
+                &mut stream,
+                503,
+                "Service Unavailable",
+                &json!({"error": "JaneConverter access server is busy."}).to_string(),
+            );
+            continue;
         }
+        active_connections.fetch_add(1, Ordering::Relaxed);
+        let conn_guard = ConnectionGuard(Arc::clone(&active_connections));
+        let conn_token = token.clone();
+        let conn_state = state.clone();
+        let _ = std::thread::Builder::new()
+            .name("jane-access-conn".into())
+            .spawn(move || {
+                let _guard = conn_guard;
+                handle_connection(stream, &conn_token, &conn_state);
+            });
     }
 }
 
@@ -1568,6 +1611,7 @@ pub fn create_with_root(source: &str, capture_root: PathBuf) -> Result<AccessSer
     });
     Ok(AccessServer {
         link: format!("http://127.0.0.1:{port}/access/{token}"),
+        port,
         source,
         browser,
         capture_state,

@@ -10,8 +10,13 @@ const HardwarePipelineView = lazy(() => import("./components/HardwarePipelineVie
 const SettingsView = lazy(() => import("./components/SettingsView").then((m) => ({ default: m.SettingsView })));
 const FetchedMediaView = lazy(() => import("./components/FetchedMediaView").then((m) => ({ default: m.FetchedMediaView })));
 import { UpdatePromptHeader, hasAnyUpdateAvailable } from "./components/UpdatePromptHeader";
-import { UpdateChangesModal } from "./components/UpdateChangesModal";
-import { BugReportModal, type BugReportDraft } from "./components/BugReportModal";
+import type { BugReportDraft } from "./components/BugReportModal";
+const UpdateChangesModal = lazy(() =>
+  import("./components/UpdateChangesModal").then((m) => ({ default: m.UpdateChangesModal })),
+);
+const BugReportModal = lazy(() =>
+  import("./components/BugReportModal").then((m) => ({ default: m.BugReportModal })),
+);
 import { detectCategoryFromPath, findPresetName, formatBytes, formatElapsedMs } from "./options";
 import { appendOrCollapseProgressEvent, extractYouTubeUrlFromThumbnail } from "./components/inprogress/parser";
 import { clearAppearanceStorage, dataUrlToObjectUrl, hexToRgba, isColorLight, loadAppearanceFromStorage, renderBlurredWallpaperUrl, saveAppearanceToStorage } from "./utils/appearanceStorage";
@@ -48,6 +53,20 @@ const LEGACY_HISTORY_STORAGE_KEY = "janecoverter.conversionHistory";
 const TIMINGS_STORAGE_KEY = "janeconverter.conversionTimings";
 const LEGACY_TIMINGS_STORAGE_KEY = "janecoverter.conversionTimings";
 const MAX_LOG_EVENTS = 2000;
+const MAX_TIMING_ENTRIES = 500;
+const MAX_ACCESS_DIAGNOSTIC_IDS = 2000;
+const PROGRESS_BATCH_MS = 80;
+
+function isSameAccessStatus(a: AccessStatus, b: AccessStatus): boolean {
+  return (
+    a.active === b.active &&
+    a.link === b.link &&
+    a.browser === b.browser &&
+    a.source === b.source &&
+    a.bridgeConnected === b.bridgeConnected &&
+    a.captureCount === b.captureCount
+  );
+}
 
 function extensionFromPath(rawPath: string): string {
   const name = baseName(rawPath);
@@ -259,8 +278,21 @@ export default function App() {
   useLayoutEffect(() => {
     if (activeView === "console") {
       setRawEvents([...rawEventsRef.current]);
+    } else {
+      setRawEvents((prev) => (prev.length === 0 ? prev : []));
     }
   }, [activeView]);
+
+  useEffect(() => {
+    const syncVisibility = () => {
+      document.documentElement.dataset.windowHidden = document.hidden ? "true" : "false";
+    };
+    syncVisibility();
+    document.addEventListener("visibilitychange", syncVisibility);
+    return () => {
+      document.removeEventListener("visibilitychange", syncVisibility);
+    };
+  }, []);
 
   useEffect(() => {
     let mounted = true;
@@ -394,10 +426,13 @@ export default function App() {
           : "dark"
         : theme;
 
+  const appearanceSaveTimerRef = useRef<number | null>(null);
+
   useEffect(() => {
     const root = document.documentElement;
     root.setAttribute("data-theme", effectiveTheme);
     root.setAttribute("data-transparent", bgMode === "transparent" ? "true" : "false");
+    root.setAttribute("data-bg-mode", bgMode);
     root.setAttribute("data-reduced-blur", reducedBlur ? "true" : "false");
     const clean = accentColor.replace("#", "");
     const full = clean.length === 3 ? clean.split("").map((c) => c + c).join("") : clean;
@@ -416,21 +451,33 @@ export default function App() {
     root.style.setProperty("--bg-color", bgColor);
 
     if (!appearanceHydratedRef.current) return;
-    void saveAppearanceToStorage({
-      theme,
-      accentColor,
-      bgColor,
-      bgMode,
-      wallpaper,
-      wallpaperBlur,
-      wallpaperMaskColor,
-      wallpaperMaskOpacity,
-      sidebarColor,
-      sidebarOpacity,
-      transparentColor,
-      transparentOpacity,
-      reducedBlur,
-    });
+    if (appearanceSaveTimerRef.current !== null) {
+      window.clearTimeout(appearanceSaveTimerRef.current);
+    }
+    appearanceSaveTimerRef.current = window.setTimeout(() => {
+      appearanceSaveTimerRef.current = null;
+      void saveAppearanceToStorage({
+        theme,
+        accentColor,
+        bgColor,
+        bgMode,
+        wallpaper,
+        wallpaperBlur,
+        wallpaperMaskColor,
+        wallpaperMaskOpacity,
+        sidebarColor,
+        sidebarOpacity,
+        transparentColor,
+        transparentOpacity,
+        reducedBlur,
+      });
+    }, 300);
+    return () => {
+      if (appearanceSaveTimerRef.current !== null) {
+        window.clearTimeout(appearanceSaveTimerRef.current);
+        appearanceSaveTimerRef.current = null;
+      }
+    };
   }, [theme, accentColor, bgColor, bgMode, wallpaper, wallpaperBlur, wallpaperMaskColor, wallpaperMaskOpacity, sidebarColor, sidebarOpacity, transparentColor, transparentOpacity, reducedBlur, effectiveTheme]);
 
   const activeWallpaperBaked =
@@ -494,7 +541,12 @@ export default function App() {
     const key = pathKey(rawPath);
     if (!key) return;
     setConversionTimings((current) => {
-      const next = { ...current, [key]: elapsedMs };
+      const entries = Object.entries(current).filter(([k]) => k !== key);
+      entries.push([key, elapsedMs]);
+      const capped = entries.length > MAX_TIMING_ENTRIES
+        ? entries.slice(-MAX_TIMING_ENTRIES)
+        : entries;
+      const next = Object.fromEntries(capped);
       try {
         window.localStorage.setItem(TIMINGS_STORAGE_KEY, JSON.stringify(next));
       } catch {}
@@ -557,6 +609,10 @@ export default function App() {
   }
 
   function handleSaveAppearance() {
+    if (appearanceSaveTimerRef.current !== null) {
+      window.clearTimeout(appearanceSaveTimerRef.current);
+      appearanceSaveTimerRef.current = null;
+    }
     void saveAppearanceToStorage({
       theme,
       accentColor,
@@ -602,10 +658,10 @@ export default function App() {
       if (mounted) errorMessage(error instanceof Error ? error.message : String(error));
     });
     let cleanup: (() => void) | undefined;
-    void bridge.subscribe((event) => {
-      if (!mounted) return;
-      setEvents((current) => appendOrCollapseProgressEvent(current, event, MAX_LOG_EVENTS));
-      appendRawEvents([event]);
+    let pendingProgressEvents: ConverterEvent[] = [];
+    let progressFlushTimer: number | null = null;
+
+    const applySingleEvent = (event: ConverterEvent) => {
       if (event.kind === "started" && !activeJobRef.current) {
         activeJobRef.current = event.jobId;
         setJobId(event.jobId);
@@ -740,6 +796,69 @@ export default function App() {
           setPaused(false);
         }
       }
+    };
+
+    const flushPendingProgress = () => {
+      if (progressFlushTimer !== null) {
+        window.clearTimeout(progressFlushTimer);
+        progressFlushTimer = null;
+      }
+      if (!pendingProgressEvents.length || !mounted) return;
+      const batch = pendingProgressEvents;
+      pendingProgressEvents = [];
+      setEvents((current) => {
+        let next = current;
+        for (const evt of batch) {
+          next = appendOrCollapseProgressEvent(next, evt, MAX_LOG_EVENTS);
+        }
+        return next;
+      });
+      appendRawEvents(batch);
+      const lastEvt = batch[batch.length - 1];
+      let latestCaptureEvt: ConverterEvent | null = null;
+      let latestActiveEvt: ConverterEvent | null = null;
+      for (const evt of batch) {
+        if (evt.jobId === "capture" && captureBusyRef.current) latestCaptureEvt = evt;
+        if (evt.jobId && evt.jobId === activeJobRef.current) {
+          latestActiveEvt = evt;
+          const ctx = activeJobContextRef.current;
+          if (ctx && evt.message) {
+            if (ctx.logs.length >= 500) ctx.logs.shift();
+            ctx.logs.push(evt.message);
+          }
+          if (ctx) {
+            const parsedPath = (evt.output && cleanPath(evt.output)) || extractExportedPathFromMessage(evt.message);
+            if (parsedPath) ctx.exportedPath = parsedPath;
+          }
+        }
+      }
+      if (latestCaptureEvt) {
+        if (latestCaptureEvt.progress !== undefined) setProgress(latestCaptureEvt.progress);
+        if (latestCaptureEvt.message) setStatus(latestCaptureEvt.message);
+      }
+      if (latestActiveEvt) {
+        if (latestActiveEvt.progress !== undefined) setProgress(latestActiveEvt.progress);
+        if (latestActiveEvt.message) setStatus(latestActiveEvt.message);
+      } else if (lastEvt.kind !== "progress") {
+        applySingleEvent(lastEvt);
+      }
+    };
+
+    void bridge.subscribe((event) => {
+      if (!mounted) return;
+      if (event.kind === "progress") {
+        pendingProgressEvents.push(event);
+        if (progressFlushTimer === null) {
+          progressFlushTimer = window.setTimeout(flushPendingProgress, PROGRESS_BATCH_MS);
+        }
+        return;
+      }
+      if (pendingProgressEvents.length > 0) {
+        flushPendingProgress();
+      }
+      setEvents((current) => appendOrCollapseProgressEvent(current, event, MAX_LOG_EVENTS));
+      appendRawEvents([event]);
+      applySingleEvent(event);
     }).then((unlisten) => {
       if (!mounted) {
         unlisten();
@@ -747,21 +866,36 @@ export default function App() {
         cleanup = unlisten;
       }
     });
-    return () => { mounted = false; cleanup?.(); };
+    return () => {
+      mounted = false;
+      if (progressFlushTimer !== null) {
+        window.clearTimeout(progressFlushTimer);
+        progressFlushTimer = null;
+      }
+      pendingProgressEvents = [];
+      cleanup?.();
+    };
   }, [appendRawEvents]);
 
   useEffect(() => {
     if (!access.active) return;
     let refreshInFlight = false;
     const refreshAccess = async () => {
-      if (refreshInFlight) return;
+      if (document.hidden || refreshInFlight) return;
       refreshInFlight = true;
       try {
         const [nextAccess, diagnostics] = await Promise.all([bridge.accessStatus(), bridge.accessDiagnostics()]);
-        setAccess(nextAccess);
+        setAccess((current) => (isSameAccessStatus(current, nextAccess) ? current : nextAccess));
         const unseen = diagnostics.filter((entry) => !accessDiagnosticIds.current.has(entry.id));
         if (!unseen.length) return;
-        for (const entry of unseen) accessDiagnosticIds.current.add(entry.id);
+        for (const entry of unseen) {
+          accessDiagnosticIds.current.add(entry.id);
+        }
+        while (accessDiagnosticIds.current.size > MAX_ACCESS_DIAGNOSTIC_IDS) {
+          const oldest = accessDiagnosticIds.current.values().next().value;
+          if (oldest === undefined) break;
+          accessDiagnosticIds.current.delete(oldest);
+        }
         const unseenEvents: ConverterEvent[] = unseen.map((entry) => ({
           jobId: "browser-session",
           kind: "status" as const,
@@ -775,9 +909,18 @@ export default function App() {
         refreshInFlight = false;
       }
     };
+    const onVisibilityChange = () => {
+      if (!document.hidden) void refreshAccess();
+    };
     void refreshAccess();
-    const timer = window.setInterval(() => { void refreshAccess(); }, 1500);
-    return () => window.clearInterval(timer);
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void refreshAccess();
+    }, 1500);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
   }, [access.active, appendRawEvents]);
 
   useEffect(() => {
@@ -1076,6 +1219,31 @@ export default function App() {
     }
   }
 
+  const handleOpenBugReport = useCallback(() => {
+    setBugReportDraft(null);
+    setBugReportOpen(true);
+  }, []);
+
+  const handleOpenUpdateModal = useCallback(() => {
+    setShowUpdateModal(true);
+  }, []);
+
+  const handleDismissUpdate = useCallback(() => {
+    setUpdateDismissed(true);
+  }, []);
+
+  const handleInstallUpdateRef = useRef(handleInstallUpdate);
+  handleInstallUpdateRef.current = handleInstallUpdate;
+  const handleInstallUpdateStable = useCallback(() => {
+    void handleInstallUpdateRef.current();
+  }, []);
+
+  const handleUpdateEngineRef = useRef(handleUpdateEngine);
+  handleUpdateEngineRef.current = handleUpdateEngine;
+  const handleUpdateEngineStable = useCallback(() => {
+    void handleUpdateEngineRef.current();
+  }, []);
+
   const secondaryContent = activeView === "fetched"
     ? <FetchedMediaView access={access} settings={settings} onSettings={updateSettings} onCreateAccess={() => createAccess("", false)} onClearAccess={clearAccess} onSelect={(item) => { setSelectedCapture(item); setActiveView("converter"); statusMessage(item.name + " selected and ready to convert."); }} onDiscard={(item) => { if (selectedCapture?.path === item.path) setSelectedCapture(null); }} onStatus={statusMessage} />
     : activeView === "library"
@@ -1277,10 +1445,7 @@ export default function App() {
         <Sidebar
           activeView={activeView}
           onChange={setActiveView}
-          onOpenBugReport={() => {
-            setBugReportDraft(null);
-            setBugReportOpen(true);
-          }}
+          onOpenBugReport={handleOpenBugReport}
           sidebarColor={sidebarColor}
           sidebarOpacity={sidebarOpacity}
         />
@@ -1288,12 +1453,12 @@ export default function App() {
         <UpdatePromptHeader
           updateResult={updateResult}
           dismissed={updateDismissed}
-          onOpenChanges={() => setShowUpdateModal(true)}
-          onDismiss={() => setUpdateDismissed(true)}
+          onOpenChanges={handleOpenUpdateModal}
+          onDismiss={handleDismissUpdate}
           installing={installingUpdate}
-          onInstall={() => void handleInstallUpdate()}
+          onInstall={handleInstallUpdateStable}
           updatingEngine={updatingEngine}
-          onUpdateEngine={() => void handleUpdateEngine()}
+          onUpdateEngine={handleUpdateEngineStable}
         />
         <main className={`min-h-0 flex-1 px-8 py-6 ${activeView === "console" ? "flex flex-col overflow-hidden" : "overflow-y-auto"}`}>
           <div className={activeView === "converter" ? "block" : "hidden"}>
@@ -1549,24 +1714,32 @@ export default function App() {
           </section>
         </div>
       )}
-      <UpdateChangesModal
-        open={showUpdateModal}
-        onClose={() => setShowUpdateModal(false)}
-        updateResult={updateResult}
-        installing={installingUpdate}
-        onInstall={() => void handleInstallUpdate()}
-        updatingEngine={updatingEngine}
-        onUpdateEngine={() => void handleUpdateEngine()}
-        theme={theme}
-      />
-      <BugReportModal
-        open={bugReportOpen}
-        onClose={() => setBugReportOpen(false)}
-        draft={bugReportDraft}
-        recentLogs={rawEventsRef.current.slice(-60).map((e) => e.message)}
-        theme={effectiveTheme}
-        onStatus={statusMessage}
-      />
+      {showUpdateModal && (
+        <Suspense fallback={null}>
+          <UpdateChangesModal
+            open={showUpdateModal}
+            onClose={() => setShowUpdateModal(false)}
+            updateResult={updateResult}
+            installing={installingUpdate}
+            onInstall={() => void handleInstallUpdate()}
+            updatingEngine={updatingEngine}
+            onUpdateEngine={() => void handleUpdateEngine()}
+            theme={theme}
+          />
+        </Suspense>
+      )}
+      {bugReportOpen && (
+        <Suspense fallback={null}>
+          <BugReportModal
+            open={bugReportOpen}
+            onClose={() => setBugReportOpen(false)}
+            draft={bugReportDraft}
+            recentLogs={rawEventsRef.current.slice(-60).map((e) => e.message)}
+            theme={effectiveTheme}
+            onStatus={statusMessage}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

@@ -216,12 +216,46 @@ export function appendOrCollapseProgressEvent(
   return [...current.slice(-(maxLen - 1)), next];
 }
 
+function jobEventsHaveRenderableItem(jobEvents: ConverterEvent[]): boolean {
+  for (const event of jobEvents) {
+    if (event.kind === "failed" || event.kind === "finished" || (event.kind as string) === "partial") {
+      return true;
+    }
+    const rawMsg = event.message.trim();
+    if (!rawMsg) continue;
+    if (
+      TRACK_MANIFEST_RE.test(rawMsg) ||
+      PHOTO_SOURCE_RE.test(rawMsg) ||
+      PHOTO_SAVED_RE.test(rawMsg) ||
+      PHOTO_PROGRESS_RE.test(rawMsg) ||
+      PHOTO_COMPLETED_RE.test(rawMsg) ||
+      CONVERTED_RE.test(rawMsg) ||
+      ERROR_RE.test(rawMsg) ||
+      ADAPTIVE_FAILED_RE.test(rawMsg) ||
+      ADAPTIVE_RETRY_RE.test(rawMsg) ||
+      SINGLE_READY_RE.test(rawMsg) ||
+      parsePlaylistProgressLine(rawMsg) !== null ||
+      rawMsg.includes("[download]") ||
+      rawMsg.includes("Downloading stream:") ||
+      rawMsg.includes("Transcoding ") ||
+      rawMsg.startsWith("[!] Error")
+    ) {
+      return true;
+    }
+    const readyMatch = READY_RE.exec(rawMsg);
+    if (readyMatch && !readyMatch[1]) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function extractDistinctJobIds(
   events: ConverterEvent[],
   jobId?: string | null,
   running?: boolean,
-  category?: Category,
-  format?: string,
+  _category?: Category,
+  _format?: string,
 ): string[] {
   const rawIds: string[] = [];
   const grouped = new Map<string, ConverterEvent[]>();
@@ -243,8 +277,7 @@ export function extractDistinctJobIds(
     if (running && jobId && id === jobId) return true;
     const jobEvents = grouped.get(id);
     if (!jobEvents?.length) return false;
-    const parsed = parseConversionEvents(jobEvents, category, format, undefined, id, false);
-    return parsed.items.length > 0;
+    return jobEventsHaveRenderableItem(jobEvents);
   });
 }
 

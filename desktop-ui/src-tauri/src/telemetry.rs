@@ -7,7 +7,6 @@
 //! reads the same numbers straight from the OS instead.
 
 use crate::model::HardwareSnapshot;
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
@@ -78,11 +77,19 @@ fn with_sampler<T>(action: impl FnOnce(&mut Sampler) -> T) -> Result<T, String> 
     Ok(action(sampler))
 }
 
+/// Drops the resident process sampler when the app is idle or minimized.
+pub fn drop_sampler() {
+    if let Ok(mut guard) = sampler().lock() {
+        *guard = None;
+    }
+}
+
 /// Prime the CPU/memory/process baselines once at startup.
 ///
 /// `refresh_cpu_usage` can only diff against a previous reading, so the very
 /// first sample after a cold start is meaningless. Calling this from the app
 /// setup hook means the first real poll already has a baseline.
+#[cfg(test)]
 pub fn warm_up() {
     let _ = with_sampler(|sampler| sampler.refresh());
 }
@@ -107,12 +114,6 @@ fn cpu_name(system: &System) -> String {
 /// Every process that is either us or a descendant of us, with its CPU and
 /// resident memory. Conversion workers are children, so this covers them.
 fn app_tree(system: &System, root: Pid) -> (Vec<Pid>, f32, u64) {
-    let parents: HashMap<Pid, Option<Pid>> = system
-        .processes()
-        .iter()
-        .map(|(pid, process)| (*pid, process.parent()))
-        .collect();
-
     let mut pids = Vec::new();
     let mut cpu = 0.0f32;
     let mut memory = 0u64;
@@ -130,7 +131,7 @@ fn app_tree(system: &System, root: Pid) -> (Vec<Pid>, f32, u64) {
                 break;
             }
             depth += 1;
-            cursor = parents.get(&current).copied().flatten();
+            cursor = system.process(current).and_then(|p| p.parent());
         }
         if belongs_to_app {
             pids.push(*pid);
@@ -141,31 +142,36 @@ fn app_tree(system: &System, root: Pid) -> (Vec<Pid>, f32, u64) {
     (pids, cpu, memory)
 }
 
-fn resolve_nvidia_smi() -> Option<PathBuf> {
-    if let Some(path) = crate::paths::find_executable_in_path("nvidia-smi") {
-        return Some(path);
-    }
-    #[cfg(target_os = "windows")]
-    {
-        if let Some(system_root) = std::env::var_os("SystemRoot") {
-            let candidate = PathBuf::from(system_root)
-                .join("System32")
-                .join("nvidia-smi.exe");
-            if candidate.is_file() {
-                return Some(candidate);
+fn resolve_nvidia_smi() -> Option<&'static PathBuf> {
+    static NVIDIA_SMI_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+    NVIDIA_SMI_PATH
+        .get_or_init(|| {
+            if let Some(path) = crate::paths::find_executable_in_path("nvidia-smi") {
+                return Some(path);
             }
-        }
-        if let Some(program_files) = std::env::var_os("ProgramFiles") {
-            let candidate = PathBuf::from(program_files)
-                .join("NVIDIA Corporation")
-                .join("NVSMI")
-                .join("nvidia-smi.exe");
-            if candidate.is_file() {
-                return Some(candidate);
+            #[cfg(target_os = "windows")]
+            {
+                if let Some(system_root) = std::env::var_os("SystemRoot") {
+                    let candidate = PathBuf::from(system_root)
+                        .join("System32")
+                        .join("nvidia-smi.exe");
+                    if candidate.is_file() {
+                        return Some(candidate);
+                    }
+                }
+                if let Some(program_files) = std::env::var_os("ProgramFiles") {
+                    let candidate = PathBuf::from(program_files)
+                        .join("NVIDIA Corporation")
+                        .join("NVSMI")
+                        .join("nvidia-smi.exe");
+                    if candidate.is_file() {
+                        return Some(candidate);
+                    }
+                }
             }
-        }
-    }
-    None
+            None
+        })
+        .as_ref()
 }
 
 fn parse_rounded_u64(raw: &str) -> Option<u64> {
@@ -270,7 +276,7 @@ fn nvidia_app_vram(app_pids: &[Pid]) -> u64 {
 }
 
 pub(crate) fn sample_hardware_snapshot() -> Result<HardwareSnapshot, String> {
-    let (snapshot, app_pids) = with_sampler(|sampler| {
+    let (mut snapshot, app_pids) = with_sampler(|sampler| {
         sampler.refresh();
         let system = &sampler.system;
         let cpus = system.cpus();
@@ -296,25 +302,6 @@ pub(crate) fn sample_hardware_snapshot() -> Result<HardwareSnapshot, String> {
             used_memory as f64 / total_memory as f64 * 100.0
         };
 
-        let (
-            gpu_name,
-            gpu_system_pct,
-            gpu_vram_used_mb,
-            gpu_vram_total_mb,
-            gpu_temp_c,
-            telemetry_source,
-        ) = match nvidia_telemetry() {
-            Some((name, utilization, used, total, temperature)) => (
-                name,
-                utilization,
-                used,
-                total,
-                temperature,
-                "nvidia-smi".to_owned(),
-            ),
-            None => (String::new(), 0.0, 0, 0, None, "sysinfo".to_owned()),
-        };
-
         let snapshot = HardwareSnapshot {
             cpu_name: cpu_name(system),
             logical_cores,
@@ -324,24 +311,29 @@ pub(crate) fn sample_hardware_snapshot() -> Result<HardwareSnapshot, String> {
             ram_used_gb,
             ram_total_gb,
             ram_app_mb,
-            gpu_system_pct,
-            gpu_vram_used_mb,
-            gpu_vram_total_mb,
+            gpu_system_pct: 0.0,
+            gpu_vram_used_mb: 0,
+            gpu_vram_total_mb: 0,
             gpu_app_vram_mb: 0,
-            gpu_temp_c,
-            gpu_name,
-            telemetry_source,
+            gpu_temp_c: None,
+            gpu_name: String::new(),
+            telemetry_source: "sysinfo".to_owned(),
         };
         (snapshot, app.0)
     })?;
 
-    if snapshot.telemetry_source != "nvidia-smi" {
-        return Ok(snapshot);
+    if let Some((name, utilization, used, total, temperature)) = nvidia_telemetry() {
+        snapshot.gpu_name = name;
+        snapshot.gpu_system_pct = utilization;
+        snapshot.gpu_vram_used_mb = used;
+        snapshot.gpu_vram_total_mb = total;
+        snapshot.gpu_temp_c = temperature;
+        snapshot.telemetry_source = "nvidia-smi".to_owned();
+        if used > 0 {
+            snapshot.gpu_app_vram_mb = nvidia_app_vram(&app_pids);
+        }
     }
-    Ok(HardwareSnapshot {
-        gpu_app_vram_mb: nvidia_app_vram(&app_pids),
-        ..snapshot
-    })
+    Ok(snapshot)
 }
 
 fn hardware_snapshot_guarded(enabled_at_startup: bool) -> Result<HardwareSnapshot, String> {

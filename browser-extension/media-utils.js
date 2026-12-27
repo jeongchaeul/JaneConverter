@@ -9,6 +9,20 @@
   const DIRECT_EXTENSIONS = /\.(mp3|m4a|aac|ogg|oga|opus|wav|flac|weba|mp4|m4v|webm|mov|mkv|avi|flv|3gp|jpe?g|png|gif|webp|avif|heic)(?:[?#]|$)/i;
   const STREAM_EXTENSIONS = /\.(m3u8|mpd)(?:[?#]|$)/i;
   const MODEL_EXTENSIONS = /\.(glb|gltf|obj|splat|ply|fbx)(?:[?#]|$)/i;
+  const EXTENSION_REGEX = /\.([a-z0-9]{2,5})(?:[?#]|$)/i;
+  const IMAGE_EXT_NAME_REGEX = /^(jpe?g|png|gif|webp|avif|heic)$/i;
+  const AUDIO_EXT_NAME_REGEX = /^(mp3|m4a|aac|ogg|oga|opus|wav|flac|weba)$/i;
+  const SHA256_HEX_REGEX = /^[0-9a-f]{64}$/;
+  const SEGMENT_EXT_REGEX = /\.(ts|m4s)(?:[?#]|$)/i;
+  const VIDEOPLAYBACK_REGEX = /\/videoplayback\b|googlevideo\.com\//i;
+  const SEGMENT_NAME_REGEX = /[/_-](seg|segment|chunk|frag)[-_/.]?\d/i;
+  const SEGMENT_TYPE_REGEX = /segment/i;
+  const SOCIAL_IMAGE_EXT_REGEX = /\.(jpe?g|png|gif|webp|svg|ico|bmp|avif|heic)(?:[?#]|$)/i;
+  const FBCDN_HOST_REGEX = /fbcdn\.net\//i;
+  const FBCDN_SIZE_PATH_REGEX = /\/[ps]\d{2,4}x\d{2,4}\//i;
+  const FILENAME_BAD_CHARS_REGEX = /[^a-z0-9._-]+/gi;
+  const FILENAME_EDGE_DASHES_REGEX = /^-+|-+$/g;
+  const FILENAME_EXT_REGEX = /\.[a-z0-9]{2,5}$/i;
   const RANGE_PARAMS = ["bytestart", "byteend", "range", "rn", "rbuf"];
   // Explicit site and CDN registry for privileged browser-session fetches.
   // Page-provided URLs are never treated as unrestricted fetch targets.
@@ -159,11 +173,10 @@
     if (type.startsWith("video/")) return "video";
     if (type.startsWith("audio/")) return "audio";
     if (type.startsWith("image/")) return "image";
-    const extension = /\.([a-z0-9]{2,5})(?:[?#]|$)/i.exec(value);
-    if (extension && MODEL_EXTENSIONS.test(value)) return "model";
+    const extension = EXTENSION_REGEX.exec(value);
     if (!extension || !DIRECT_EXTENSIONS.test(value)) return null;
-    if (/^(jpe?g|png|gif|webp|avif|heic)$/i.test(extension[1])) return "image";
-    if (/^(mp3|m4a|aac|ogg|oga|opus|wav|flac|weba)$/i.test(extension[1])) return "audio";
+    if (IMAGE_EXT_NAME_REGEX.test(extension[1])) return "image";
+    if (AUDIO_EXT_NAME_REGEX.test(extension[1])) return "audio";
     return "video";
   }
 
@@ -217,7 +230,7 @@
     if (left.sequenceIndex != null && right.sequenceIndex != null
       && left.sequenceIndex !== right.sequenceIndex) return false;
     // Similar pixels and mutable CDN URLs are hints, never deletion evidence.
-    return Boolean(left.contentHash && /^[0-9a-f]{64}$/.test(left.contentHash)
+    return Boolean(left.contentHash && SHA256_HEX_REGEX.test(left.contentHash)
       && left.contentHash === right.contentHash);
   }
 
@@ -279,25 +292,25 @@
   function isStreamSegment(url, contentType) {
     const value = String(url || "");
     const type = String(contentType || "").toLowerCase();
-    return /\.(ts|m4s)(?:[?#]|$)/i.test(value)
-      || /\/videoplayback\b|googlevideo\.com\//i.test(value)
-      || /[/_-](seg|segment|chunk|frag)[-_/.]?\d/i.test(value)
-      || /segment/i.test(type);
+    return SEGMENT_EXT_REGEX.test(value)
+      || VIDEOPLAYBACK_REGEX.test(value)
+      || SEGMENT_NAME_REGEX.test(value)
+      || SEGMENT_TYPE_REGEX.test(type);
   }
 
   function isSocialMediaImage(url) {
     const value = String(url || "");
-    return /\.(jpe?g|png|gif|webp|svg|ico|bmp|avif|heic)(?:[?#]|$)/i.test(value)
-      || (/fbcdn\.net\//i.test(value) && /\/[ps]\d{2,4}x\d{2,4}\//i.test(value));
+    return SOCIAL_IMAGE_EXT_REGEX.test(value)
+      || (FBCDN_HOST_REGEX.test(value) && FBCDN_SIZE_PATH_REGEX.test(value));
   }
 
   function filenameFromUrl(url, kind, index) {
     try {
       const path = new URL(url).pathname.split("/").pop() || "";
       const clean = decodeURIComponent(path)
-        .replace(/[^a-z0-9._-]+/gi, "-")
-        .replace(/^-+|-+$/g, "");
-      if (clean && /\.[a-z0-9]{2,5}$/i.test(clean)) return clean.slice(-180);
+        .replace(FILENAME_BAD_CHARS_REGEX, "-")
+        .replace(FILENAME_EDGE_DASHES_REGEX, "");
+      if (clean && FILENAME_EXT_REGEX.test(clean)) return clean.slice(-180);
     } catch (_) {}
     const extension = kind === "image" ? "jpg" : kind === "audio" ? "mp3" : "webm";
     return "browser-capture-" + (Number(index) + 1) + "." + extension;

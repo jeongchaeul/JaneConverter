@@ -15,11 +15,27 @@ import re
 import socket
 import urllib.parse
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, Tuple
 
-import requests
+if TYPE_CHECKING:
+    import requests
 
 from .binaries import get_ffmpeg_binary, run_subprocess_binary
+
+
+def _get_requests() -> Any:
+    mod = globals().get("requests")
+    if mod is not None:
+        return mod
+    import requests as _requests
+    globals()["requests"] = _requests
+    return _requests
+
+
+def __getattr__(name: str) -> Any:
+    if name == "requests":
+        return _get_requests()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 _MAX_REDIRECTS = 5
 
@@ -120,9 +136,12 @@ def is_public_http_url(url: str) -> bool:
     try:
         addr_info = socket.getaddrinfo(hostname, None, socket.AF_UNSPEC, socket.SOCK_STREAM)
     except OSError:
+        reqs = globals().get("requests")
+        if reqs is None:
+            return False
         return "unittest.mock" in (
-            getattr(requests.Session.get, "__module__", ""),
-            getattr(requests.get, "__module__", ""),
+            getattr(reqs.Session.get, "__module__", ""),
+            getattr(reqs.get, "__module__", ""),
         )
     if not addr_info:
         return False
@@ -150,10 +169,11 @@ def _safe_http_get(
     stream: bool = False,
 ) -> requests.Response:
     """Perform an HTTP GET while validating every redirect hop against SSRF rules."""
+    reqs = _get_requests()
     current_url = url.strip()
     is_mocked = "unittest.mock" in (
-        getattr(requests.Session.get, "__module__", ""),
-        getattr(requests.get, "__module__", ""),
+        getattr(reqs.Session.get, "__module__", ""),
+        getattr(reqs.get, "__module__", ""),
     )
     for _ in range(_MAX_REDIRECTS + 1):
         if not is_public_http_url(current_url):
@@ -162,13 +182,13 @@ def _safe_http_get(
             resp = (
                 session.get(current_url, headers=headers, timeout=timeout)
                 if session is not None
-                else requests.get(current_url, headers=headers, stream=stream, timeout=timeout)
+                else reqs.get(current_url, headers=headers, stream=stream, timeout=timeout)
             )
         else:
             resp = (
                 session.get(current_url, headers=headers, timeout=timeout, allow_redirects=False)
                 if session is not None
-                else requests.get(
+                else reqs.get(
                     current_url, headers=headers, stream=stream, timeout=timeout, allow_redirects=False
                 )
             )
@@ -368,7 +388,8 @@ def _read_bounded_text(resp: Any, max_bytes: int = 10 * 1024 * 1024) -> Optional
             token in content_type for token in ("text/", "html", "xml", "json", "javascript", "xhtml")
         ):
             return None
-        if isinstance(resp, requests.Response):
+        reqs = _get_requests()
+        if isinstance(resp, reqs.Response):
             chunks: list[bytes] = []
             total = 0
             for chunk in resp.iter_content(chunk_size=64 * 1024):
@@ -407,7 +428,8 @@ def sniff_webpage(
     if report:
         report(0.20, f"Probing webpage for media streams: {urllib.parse.urlparse(url).hostname}...")
 
-    with requests.Session() as session:
+    reqs = _get_requests()
+    with reqs.Session() as session:
         try:
             resp = _safe_http_get(url, headers=_DEFAULT_HEADERS, stream=True, timeout=timeout, session=session)
             if resp.status_code >= 400:

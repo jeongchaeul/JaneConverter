@@ -13,11 +13,13 @@ import threading
 import subprocess
 import re
 import tempfile
+from collections import deque
 from dataclasses import replace
 from typing import Optional, Dict, Any, Callable
 
 from .paths import ensure_extended_length_path, sanitize_filename
 from .recovery import (
+    Attempt,
     FailureCategory,
     FailureEvidence,
     OutputIntent,
@@ -1131,15 +1133,17 @@ def _convert_media_impl(
             "JPEG": "jpg", "MPO": "jpg", "PNG": "png", "WEBP": "webp", "GIF": "gif",
             "AVIF": "avif", "TIFF": "tif", "BMP": "bmp",
         }
-        try:
-            from PIL import Image
-            with Image.open(input_path) as image:
-                decoded_format = image.format
-                image.verify()
-            if decoded_format in image_extensions:
-                actual_ext = image_extensions[decoded_format]
-        except (OSError, ValueError):
-            pass
+        non_gif_av_exts = (SUPPORTED_AUDIO_FORMATS | SUPPORTED_VIDEO_FORMATS) - {"gif"}
+        if actual_ext not in non_gif_av_exts:
+            try:
+                from PIL import Image
+                with Image.open(input_path) as image:
+                    decoded_format = image.format
+                    image.verify()
+                if decoded_format in image_extensions:
+                    actual_ext = image_extensions[decoded_format]
+            except (OSError, ValueError):
+                pass
 
         # Probe input to understand stream topology and preserve audio streams natively
         probe = probe_media_streams(input_path) or {}
@@ -1450,11 +1454,27 @@ def _convert_media_impl(
                 creationflags=no_window
             )
 
-            stderr_chunks = []
+            stderr_chunks: deque[bytes] = deque()
+            stderr_total = 0
+            stderr_max_bytes = 256 * 1024
 
             def read_stderr():
+                nonlocal stderr_total
                 try:
-                    stderr_chunks.append(proc.stderr.read())
+                    while True:
+                        try:
+                            chunk = proc.stderr.read(16384)
+                        except TypeError:
+                            chunk = proc.stderr.read()
+                            if chunk:
+                                stderr_chunks.append(chunk[-stderr_max_bytes:])
+                            break
+                        if not chunk:
+                            break
+                        stderr_chunks.append(chunk)
+                        stderr_total += len(chunk)
+                        while stderr_total > stderr_max_bytes and len(stderr_chunks) > 1:
+                            stderr_total -= len(stderr_chunks.popleft())
                 except (OSError, ValueError):
                     pass
 
@@ -1566,7 +1586,13 @@ def _convert_media_impl(
                         except OSError:
                             pass
                     raise RuntimeError("Conversion recovery stopped at its time limit.")
-                time.sleep(0.05)
+                try:
+                    proc.wait(timeout=0.2)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+                except TypeError:
+                    time.sleep(0.05)
 
             proc.wait()
             reader_thread.join(timeout=2.0)
@@ -1577,7 +1603,7 @@ def _convert_media_impl(
                         pipe.close()
                     except OSError:
                         pass
-            stderr = stderr_chunks[0] if stderr_chunks else b""
+            stderr = b"".join(stderr_chunks)[-stderr_max_bytes:] if stderr_chunks else b""
 
             if proc.returncode == 0:
                 if normalize_audio:
@@ -1732,6 +1758,7 @@ def _convert_media_impl(
                         gpu_allowed=False,
                         allow_png_fallback=False,
                     ),
+                    attempts=[Attempt("audio-transcode")],
                     evidence_path=_recovery.evidence_path,
                 )
                 return convert_media(
@@ -2000,6 +2027,8 @@ def convert_media(
     should_clean = False
     with _STAGING_CLEANUP_LOCK:
         if now_mono - _LAST_STAGING_CLEANUP.get(abs_out_dir, -9999.0) >= 600.0:
+            if len(_LAST_STAGING_CLEANUP) >= 64 and abs_out_dir not in _LAST_STAGING_CLEANUP:
+                _LAST_STAGING_CLEANUP.pop(next(iter(_LAST_STAGING_CLEANUP)))
             _LAST_STAGING_CLEANUP[abs_out_dir] = now_mono
             should_clean = True
     if should_clean:
@@ -2120,13 +2149,15 @@ def convert_media(
             try:
                 final_path = _publish_staged_file(staged_path, output_dir, os.path.basename(staged_path))
                 try:
-                    from .media_probe import _PROBE_CACHE, _PROBE_CACHE_LOCK
+                    from .media_probe import _MAX_PROBE_CACHE_ENTRIES, _PROBE_CACHE, _PROBE_CACHE_LOCK
                     st_final = os.stat(final_path)
                     with _PROBE_CACHE_LOCK:
                         staged_key = (os.path.abspath(staged_path), st_final.st_mtime_ns, st_final.st_size)
-                        cached = _PROBE_CACHE.get(staged_key)
+                        cached = _PROBE_CACHE.pop(staged_key, None)
                         if cached:
                             final_key = (os.path.abspath(final_path), st_final.st_mtime_ns, st_final.st_size)
+                            if len(_PROBE_CACHE) >= _MAX_PROBE_CACHE_ENTRIES and final_key not in _PROBE_CACHE:
+                                _PROBE_CACHE.pop(next(iter(_PROBE_CACHE)))
                             _PROBE_CACHE[final_key] = cached
                 except OSError:
                     pass

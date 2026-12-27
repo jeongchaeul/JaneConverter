@@ -28,6 +28,8 @@ pub const BUILD_COMMIT: &str = match option_env!("JANECONVERTER_BUILD_COMMIT") {
     None => "unknown",
 };
 
+pub(crate) const LEAN_WEBVIEW_ARGS: &str = "--disable-background-networking --disable-component-update --disable-sync --disable-default-apps --disable-extensions --renderer-process-limit=1 --js-flags=--optimize-for-size --disk-cache-size=1048576 --media-cache-size=1048576 --disable-domain-reliability --disable-client-side-phishing-detection --no-pings --disable-speech-api --no-first-run --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate,BackForwardCache,OptimizationHints,OptimizationGuideModelDownloading,MediaRouter,AutofillServerCommunication,InterestFeedContentSuggestions,Spellcheck";
+
 #[derive(Default)]
 pub struct PendingUpdate(pub(crate) Mutex<Option<tauri_plugin_updater::Update>>);
 
@@ -327,8 +329,43 @@ fn trim_linux_heap() {
 #[cfg(all(target_os = "linux", not(target_env = "gnu")))]
 fn trim_linux_heap() {}
 
+fn is_app_state_idle(state: &AppState) -> bool {
+    let no_job = state
+        .active_job
+        .lock()
+        .map(|g| g.is_none())
+        .unwrap_or(false);
+    let no_access = state.access.lock().map(|g| g.is_none()).unwrap_or(false);
+    let no_fb = state
+        .facebook_captures
+        .lock()
+        .map(|g| g.is_empty())
+        .unwrap_or(false);
+    let no_social = state
+        .social_captures
+        .lock()
+        .map(|g| g.is_empty())
+        .unwrap_or(false);
+    no_job && no_access && no_fb && no_social
+}
+
+#[cfg(target_os = "windows")]
+fn trim_windows_working_set() {
+    extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn SetProcessWorkingSetSize(
+            h_process: isize,
+            dw_minimum_working_set_size: usize,
+            dw_maximum_working_set_size: usize,
+        ) -> i32;
+    }
+    unsafe {
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
 #[cfg(target_os = "linux")]
-fn configure_linux_webview_memory_management(window: &WebviewWindow) {
+fn configure_linux_webview_memory_management(window: &WebviewWindow, state: AppState) {
     use webkit2gtk::{CacheModel, WebContextExt, WebViewExt};
 
     let _ = window.with_webview(move |webview| {
@@ -338,50 +375,123 @@ fn configure_linux_webview_memory_management(window: &WebviewWindow) {
     });
 
     let webview_window = window.clone();
-    window.on_window_event(move |event| {
-        if let tauri::WindowEvent::Focused(false) = event {
+    let was_minimized = Arc::new(AtomicBool::new(false));
+    window.on_window_event(move |event| match event {
+        tauri::WindowEvent::Focused(false) => {
             let _ = webview_window.with_webview(|webview| {
                 if let Some(context) = webview.inner().context() {
                     context.clear_cache();
                 }
             });
+            catalog::clear_cache();
+            library::clear_timings_cache();
             trim_linux_heap();
+        }
+        tauri::WindowEvent::Resized(_) => {
+            let minimized = webview_window.is_minimized().unwrap_or(false);
+            if minimized && !was_minimized.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                catalog::clear_cache();
+                library::clear_timings_cache();
+                if is_app_state_idle(&state) {
+                    telemetry::drop_sampler();
+                }
+                trim_linux_heap();
+            } else if !minimized {
+                was_minimized.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        _ => {}
+    });
+}
+
+#[cfg(target_os = "windows")]
+fn set_webview_memory_state(
+    window: &WebviewWindow,
+    low_memory: bool,
+    action: WebviewSuspendAction,
+) {
+    let _ = window.with_webview(move |webview| {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            ICoreWebView2_19, ICoreWebView2_3, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+        };
+        use windows_core::Interface;
+
+        unsafe {
+            if let Ok(core) = webview.controller().CoreWebView2() {
+                if let Ok(core19) = core.cast::<ICoreWebView2_19>() {
+                    let level = if low_memory {
+                        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+                    } else {
+                        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+                    };
+                    let _ = core19.SetMemoryUsageTargetLevel(level);
+                }
+                if let Ok(core3) = core.cast::<ICoreWebView2_3>() {
+                    match action {
+                        WebviewSuspendAction::None => {}
+                        WebviewSuspendAction::Resume => {
+                            let _ = core3.Resume();
+                        }
+                        WebviewSuspendAction::TrySuspend => {
+                            let handler = webview2_com::TrySuspendCompletedHandler::create(
+                                Box::new(|_result, _succeeded| Ok(())),
+                            );
+                            let _ = core3.TrySuspend(&handler);
+                        }
+                    }
+                }
+            }
         }
     });
 }
 
 #[cfg(target_os = "windows")]
-fn configure_webview_memory_management(window: &WebviewWindow) {
-    let webview_window = window.clone();
-    window.on_window_event(move |event| {
-        if let tauri::WindowEvent::Focused(focused) = event {
-            let low_memory = !focused;
-            let _ = webview_window.with_webview(move |webview| {
-                use webview2_com::Microsoft::Web::WebView2::Win32::{
-                    ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
-                    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
-                };
-                use windows_core::Interface;
+enum WebviewSuspendAction {
+    None,
+    Resume,
+    TrySuspend,
+}
 
-                unsafe {
-                    if let Ok(core) = webview.controller().CoreWebView2() {
-                        if let Ok(core19) = core.cast::<ICoreWebView2_19>() {
-                            let level = if low_memory {
-                                COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
-                            } else {
-                                COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
-                            };
-                            let _ = core19.SetMemoryUsageTargetLevel(level);
-                        }
-                    }
-                }
-            });
+#[cfg(target_os = "windows")]
+fn configure_webview_memory_management(window: &WebviewWindow, state: AppState) {
+    let webview_window = window.clone();
+    let was_minimized = Arc::new(AtomicBool::new(false));
+    window.on_window_event(move |event| match event {
+        tauri::WindowEvent::Focused(focused) => {
+            if *focused {
+                set_webview_memory_state(&webview_window, false, WebviewSuspendAction::Resume);
+            } else {
+                set_webview_memory_state(&webview_window, true, WebviewSuspendAction::None);
+                catalog::clear_cache();
+                library::clear_timings_cache();
+                trim_windows_working_set();
+            }
         }
+        tauri::WindowEvent::Resized(_) => {
+            let minimized = webview_window.is_minimized().unwrap_or(false);
+            if minimized && !was_minimized.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                catalog::clear_cache();
+                library::clear_timings_cache();
+                if is_app_state_idle(&state) {
+                    telemetry::drop_sampler();
+                    set_webview_memory_state(
+                        &webview_window,
+                        true,
+                        WebviewSuspendAction::TrySuspend,
+                    );
+                }
+                trim_windows_working_set();
+            } else if !minimized && was_minimized.swap(false, std::sync::atomic::Ordering::Relaxed)
+            {
+                set_webview_memory_state(&webview_window, false, WebviewSuspendAction::Resume);
+            }
+        }
+        _ => {}
     });
 }
 
 pub fn run() {
-    sweep_stale_webview_profiles();
     let builder = tauri::Builder::default();
     #[cfg(feature = "updater")]
     let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
@@ -390,20 +500,27 @@ pub fn run() {
         .manage(AppState::default())
         .manage(PendingUpdate::default())
         .setup(|app| {
-            native_log::log_startup();
-            telemetry::init_at_startup(paths::settings_get_internal().enable_performance_monitor);
-            #[cfg(target_os = "windows")]
+            telemetry::init_at_startup(paths::performance_monitor_enabled_setting());
+            let _ = std::thread::Builder::new()
+                .name("jane-startup-bg".into())
+                .spawn(|| {
+                    sweep_stale_webview_profiles_sync();
+                    native_log::log_startup();
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                    #[cfg(target_os = "windows")]
+                    trim_windows_working_set();
+                    #[cfg(target_os = "linux")]
+                    trim_linux_heap();
+                });
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
             {
                 use tauri::Manager;
+                let state = app.state::<AppState>().inner().clone();
                 if let Some(window) = app.get_webview_window("main") {
-                    configure_webview_memory_management(&window);
-                }
-            }
-            #[cfg(target_os = "linux")]
-            {
-                use tauri::Manager;
-                if let Some(window) = app.get_webview_window("main") {
-                    configure_linux_webview_memory_management(&window);
+                    #[cfg(target_os = "windows")]
+                    configure_webview_memory_management(&window, state);
+                    #[cfg(target_os = "linux")]
+                    configure_linux_webview_memory_management(&window, state);
                 }
             }
             let _ = app;

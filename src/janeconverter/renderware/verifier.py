@@ -49,7 +49,7 @@ from .geometry_layout import (
     unpacked_rw_version,
     validate_geometry_struct,
 )
-from .inspector import inspect_rw_file
+from .inspector import _inspect_rw_bytes, inspect_rw_file
 from .models import RwInspectResult
 
 # Environment override for a RenderWare previewer executable.
@@ -398,8 +398,34 @@ def verify_rw_pair(
 
     dff_path = str(dff_path)
     txd_path = str(txd_path)
-    dff_info: RwInspectResult = inspect_rw_file(dff_path)
-    txd_info: RwInspectResult = inspect_rw_file(txd_path)
+    dff_bytes: bytes | None = None
+    txd_bytes: bytes | None = None
+    read_error: str | None = None
+    dff_info: RwInspectResult
+    txd_info: RwInspectResult
+    if run_preview_check:
+        try:
+            with open(dff_path, "rb") as handle:
+                dff_bytes = handle.read()
+        except OSError as exc:
+            read_error = f"deep validation could not read the pair: {exc}"
+        if dff_bytes is not None:
+            dff_info = _inspect_rw_bytes(dff_bytes, dff_path, size_bytes=len(dff_bytes))
+        else:
+            dff_info = inspect_rw_file(dff_path)
+        try:
+            with open(txd_path, "rb") as handle:
+                txd_bytes = handle.read()
+        except OSError as exc:
+            if read_error is None:
+                read_error = f"deep validation could not read the pair: {exc}"
+        if txd_bytes is not None:
+            txd_info = _inspect_rw_bytes(txd_bytes, txd_path, size_bytes=len(txd_bytes))
+        else:
+            txd_info = inspect_rw_file(txd_path)
+    else:
+        dff_info = inspect_rw_file(dff_path)
+        txd_info = inspect_rw_file(txd_path)
 
     for path, info, label in ((dff_path, dff_info, "Clump"), (txd_path, txd_info, "TexDictionary")):
         if not os.path.isfile(path):
@@ -488,6 +514,8 @@ def verify_rw_pair(
                 warnings.append(f"{label}: {note}")
 
     preview_verified = False
+    dff_info: RwInspectResult
+    txd_info: RwInspectResult
     if run_preview_check:
         binary = _find_preview_binary()
         binary_ok = False
@@ -501,17 +529,23 @@ def verify_rw_pair(
             )
 
         deep_problems: list[str] = []
-        try:
-            with open(dff_path, "rb") as handle:
-                deep_problems.extend(
-                    _validate_dff_stream(handle.read(), expected_version)
-                )
-            with open(txd_path, "rb") as handle:
-                deep_problems.extend(
-                    _validate_txd_stream(handle.read(), expected_platform)
-                )
-        except OSError as exc:
-            deep_problems.append(f"deep validation could not read the pair: {exc}")
+        if read_error is not None:
+            deep_problems.append(read_error)
+        elif dff_bytes is not None and txd_bytes is not None:
+            deep_problems.extend(_validate_dff_stream(dff_bytes, expected_version))
+            deep_problems.extend(_validate_txd_stream(txd_bytes, expected_platform))
+        else:
+            try:
+                with open(dff_path, "rb") as handle:
+                    deep_problems.extend(
+                        _validate_dff_stream(handle.read(), expected_version)
+                    )
+                with open(txd_path, "rb") as handle:
+                    deep_problems.extend(
+                        _validate_txd_stream(handle.read(), expected_platform)
+                    )
+            except OSError as exc:
+                deep_problems.append(f"deep validation could not read the pair: {exc}")
 
         if deep_problems:
             warnings.extend(f"deep stream validation: {problem}" for problem in deep_problems)

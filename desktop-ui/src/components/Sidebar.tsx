@@ -1,6 +1,5 @@
 import { Activity, Bug, Cpu, FileAudio, FolderOpen, Inbox, PanelLeftClose, PanelLeftOpen, Settings2, TerminalSquare } from "lucide-react";
-import { motion } from "framer-motion";
-import { useState } from "react";
+import { memo, useState } from "react";
 import { hexToRgba } from "../utils/appearanceStorage";
 
 export type ViewKey = "converter" | "fetched" | "library" | "hardware" | "console" | "settings";
@@ -23,7 +22,7 @@ function readCollapsedPreference() {
   }
 }
 
-export function Sidebar({
+export const Sidebar = memo(function Sidebar({
   activeView,
   onChange,
   onOpenBugReport,
@@ -53,12 +52,10 @@ export function Sidebar({
   const bgRgba = hexToRgba(sidebarColor, Math.min(100, Math.max(0, sidebarOpacity)) / 100);
 
   return (
-    <motion.aside
+    <aside
       data-collapsed={collapsed}
-      animate={{ width: collapsed ? 76 : 232 }}
-      transition={{ type: "spring", stiffness: 420, damping: 38 }}
-      style={{ backgroundColor: bgRgba }}
-      className="relative z-10 flex shrink-0 flex-col overflow-hidden border-r border-white/[0.08] px-4 py-5 backdrop-blur-2xl transition-[background-color] duration-200"
+      style={{ backgroundColor: bgRgba, width: collapsed ? 76 : 232 }}
+      className="relative z-10 flex shrink-0 flex-col overflow-hidden border-r border-white/[0.08] px-4 py-5 backdrop-blur-2xl transition-[width,background-color] duration-200 ease-out"
     >
       {/* Brand Header */}
       <div className={["flex min-h-9 items-center gap-3", collapsed ? "justify-center" : "justify-start"].join(" ")}>
@@ -96,11 +93,9 @@ export function Sidebar({
               ].join(" ")}
             >
               {active && (
-                <motion.span
-                  layoutId="active-nav"
-                  className="absolute inset-0 rounded-xl border bg-white/[0.05]"
+                <span
+                  className="absolute inset-0 rounded-xl border bg-white/[0.05] transition-colors duration-150"
                   style={{ borderColor: "var(--accent-glow, rgba(197,43,104,0.35))" }}
-                  transition={{ type: "spring", stiffness: 420, damping: 34 }}
                 />
               )}
               <Icon
@@ -118,7 +113,7 @@ export function Sidebar({
       {!collapsed && (
         <div className="mt-4">
           <div className="mb-3 border-t border-white/[0.08]" />
-          <div className="rounded-2xl border border-white/[0.07] bg-white/[0.025] p-3 backdrop-blur-md">
+          <div className="rounded-2xl border border-white/[0.07] bg-white/[0.025] p-3">
             <div className="flex items-center gap-2 text-xs text-zinc-300">
               <Activity className="size-3.5 text-zinc-500" /> Project-local workspace
             </div>
@@ -217,6 +212,6 @@ export function Sidebar({
           )}
         </button>
       </div>
-    </motion.aside>
+    </aside>
   );
-}
+});

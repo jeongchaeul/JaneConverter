@@ -118,8 +118,8 @@ def get_node_binary() -> Optional[str]:
     return None
 
 
-def get_js_runtimes_config() -> dict:
-    """Detect an available JavaScript runtime (Node, Deno, Bun) for yt-dlp EJS challenges."""
+@functools.lru_cache(maxsize=1)
+def _detect_js_runtimes_config() -> dict:
     node_bin = get_node_binary()
     if node_bin:
         return {"node": {"path": node_bin}}
@@ -135,6 +135,14 @@ def get_js_runtimes_config() -> dict:
             if os.path.isfile(p) and os.access(p, os.X_OK):
                 return {name: {"path": os.path.abspath(p)}}
     return {"node": {"path": None}}
+
+
+def get_js_runtimes_config() -> dict:
+    """Detect an available JavaScript runtime (Node, Deno, Bun) for yt-dlp EJS challenges."""
+    return {name: dict(cfg) for name, cfg in _detect_js_runtimes_config().items()}
+
+
+get_js_runtimes_config.cache_clear = _detect_js_runtimes_config.cache_clear  # type: ignore[attr-defined]
 
 
 def run_subprocess_binary(
@@ -391,11 +399,13 @@ def _registry_blender_locations() -> list[str]:
         "HKLM": getattr(winreg, "HKEY_LOCAL_MACHINE", None),
         "HKCU": getattr(winreg, "HKEY_CURRENT_USER", None),
     }
-    views = [getattr(winreg, "KEY_READ", 0)]
+    key_read = getattr(winreg, "KEY_READ", 0)
+    wow64_views = []
     for attribute in ("KEY_WOW64_64KEY", "KEY_WOW64_32KEY"):
         extra = getattr(winreg, attribute, 0)
         if extra:
-            views.append(getattr(winreg, "KEY_READ", 0) | extra)
+            wow64_views.append(key_read | extra)
+    default_views = wow64_views if wow64_views else [key_read]
 
     found: list[str] = []
     seen: set[str] = set()
@@ -403,6 +413,7 @@ def _registry_blender_locations() -> list[str]:
         hive = hives.get(hive_name)
         if hive is None:
             continue
+        views = [key_read] if "wow6432node" in subkey.lower() else default_views
         for access in views:
             try:
                 with winreg.OpenKey(hive, subkey, 0, access) as root:

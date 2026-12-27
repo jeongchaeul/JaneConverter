@@ -137,10 +137,9 @@ fn spawn_file_manager_select(target: &Path) -> Result<(), String> {
     Ok(())
 }
 
-#[tauri::command]
-pub fn open_path(path: String) -> Result<(), String> {
-    let resolved = library::resolve_existing_path(&path)
-        .unwrap_or_else(|| PathBuf::from(library::clean_windows_path(&path)));
+fn open_path_sync(path: &str) -> Result<(), String> {
+    let resolved = library::resolve_existing_path(path)
+        .unwrap_or_else(|| PathBuf::from(library::clean_windows_path(path)));
     let raw_target = if resolved.exists() {
         resolved
     } else if let Some(parent) = resolved.parent() {
@@ -164,9 +163,15 @@ pub fn open_path(path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn open_file(path: String) -> Result<(), String> {
-    let resolved = library::resolve_existing_path(&path)
-        .unwrap_or_else(|| PathBuf::from(library::clean_windows_path(&path)));
+pub async fn open_path(path: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || open_path_sync(&path))
+        .await
+        .map_err(|error| format!("Task execution error: {error}"))?
+}
+
+fn open_file_sync(path: &str) -> Result<(), String> {
+    let resolved = library::resolve_existing_path(path)
+        .unwrap_or_else(|| PathBuf::from(library::clean_windows_path(path)));
     let target = if resolved.is_dir() {
         library::first_media_file_in_dir(&resolved).unwrap_or(resolved)
     } else {
@@ -176,7 +181,7 @@ pub fn open_file(path: String) -> Result<(), String> {
         return Err("That media file no longer exists.".into());
     }
     if target.is_dir() {
-        return open_path(target.display().to_string());
+        return open_path_sync(&target.display().to_string());
     }
     let sym_meta = fs::symlink_metadata(&target)
         .map_err(|error| format!("Could not inspect file metadata: {error}"))?;
@@ -192,6 +197,13 @@ pub fn open_file(path: String) -> Result<(), String> {
         &canonical.display().to_string(),
     ));
     spawn_system_open(&clean_target)
+}
+
+#[tauri::command]
+pub async fn open_file(path: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || open_file_sync(&path))
+        .await
+        .map_err(|error| format!("Task execution error: {error}"))?
 }
 
 #[tauri::command]

@@ -20,7 +20,6 @@ import {
   SlidersHorizontal,
   X,
 } from "lucide-react";
-import { motion } from "framer-motion";
 import type { AccessStatus, Category, ConverterEvent, ConverterSettings, FetchedMedia, PlaylistCatalog, RuntimeInfo } from "../bridge";
 import { bridge } from "../bridge";
 import {
@@ -35,7 +34,7 @@ import {
   resolutions,
   videoFormats,
 } from "../options";
-import { PlaylistDialog } from "./PlaylistDialog";
+const PlaylistDialog = lazy(() => import("./PlaylistDialog").then((m) => ({ default: m.PlaylistDialog })));
 const FlpConverterView = lazy(() => import("./FlpConverterView").then((m) => ({ default: m.FlpConverterView })));
 const RenderWareConverterView = lazy(() =>
   import("./RenderWareConverterView").then((m) => ({ default: m.RenderWareConverterView })),
@@ -139,7 +138,16 @@ export function ConverterView({
   const [loadingQueueConfig, setLoadingQueueConfig] = useState(false);
   const [completedItem, setCompletedItem] = useState<{ name: string; path?: string } | null>(null);
   const [copiedCompleted, setCopiedCompleted] = useState(false);
+  const copiedCompletedTimerRef = useRef<number | null>(null);
   const [isDraggingOver, setIsDraggingOver] = useState(false);
+
+  useEffect(() => {
+    return () => {
+      if (copiedCompletedTimerRef.current !== null) {
+        window.clearTimeout(copiedCompletedTimerRef.current);
+      }
+    };
+  }, []);
   const isOperationActive = running || effectivePaused || facebookCaptureBusy || socialCaptureBusy || queueRunning;
 
   const capturedCategory = selectedCapture?.mediaKind
@@ -1108,7 +1116,7 @@ export function ConverterView({
 
   return (
     <div className="mx-auto max-w-[1180px] space-y-3.5 pb-2">
-      <motion.div initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.35 }} className="flex items-end justify-between gap-5">
+      <div className="animate-fade-in flex items-end justify-between gap-5">
         <div>
           <div className="mono-label">Universal media studio</div>
           <h1 className="mt-1 text-2xl font-semibold tracking-[-.04em] text-white">Convert with less friction.</h1>
@@ -1118,7 +1126,7 @@ export function ConverterView({
           <span className={`mr-2 inline-block size-1.5 rounded-full ${runtime?.pythonReady ? "bg-emerald-400" : "bg-amber-400"}`} />
           {runtime?.pythonReady ? "Python engine ready" : "Engine setup required"}
         </div>
-      </motion.div>
+      </div>
 
       {/* Converter Type Sub-Navigation Switcher */}
       <div className="flex flex-wrap items-center gap-2">
@@ -1448,10 +1456,8 @@ export function ConverterView({
 
       {/* 1-Click Completion Banner */}
       {completedItem && (
-        <motion.div
-          initial={{ opacity: 0, y: -6 }}
-          animate={{ opacity: 1, y: 0 }}
-          className="rounded-xl border border-emerald-500/20 bg-emerald-500/[0.06] p-3.5 text-xs text-zinc-200"
+        <div
+          className="animate-fade-in rounded-xl border border-emerald-500/20 bg-emerald-500/[0.06] p-3.5 text-xs text-zinc-200"
         >
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-2.5">
@@ -1484,7 +1490,13 @@ export function ConverterView({
                   onClick={async () => {
                     await navigator.clipboard.writeText(completedItem.path!);
                     setCopiedCompleted(true);
-                    setTimeout(() => setCopiedCompleted(false), 2000);
+                    if (copiedCompletedTimerRef.current !== null) {
+                      window.clearTimeout(copiedCompletedTimerRef.current);
+                    }
+                    copiedCompletedTimerRef.current = window.setTimeout(() => {
+                      setCopiedCompleted(false);
+                      copiedCompletedTimerRef.current = null;
+                    }, 2000);
                   }}
                   className="subtle-button flex items-center gap-1.5 px-3 py-1.5 text-xs"
                 >
@@ -1515,7 +1527,7 @@ export function ConverterView({
               </button>
             </div>
           </div>
-        </motion.div>
+        </div>
       )}
 
       {/* Unified Export Destination & Convert Action Panel */}
@@ -1546,6 +1558,7 @@ export function ConverterView({
       )}
 
       {playlist && (
+        <Suspense fallback={null}>
         <PlaylistDialog
           catalog={playlist}
           onClose={() => setPlaylist(null)}
@@ -1571,8 +1584,10 @@ export function ConverterView({
             }
           }}
         />
+        </Suspense>
       )}
       {configuringQueueItem && configuringQueueItem.playlistCatalog && (
+        <Suspense fallback={null}>
         <PlaylistDialog
           catalog={configuringQueueItem.playlistCatalog}
           initialIndexes={configuringQueueItem.playlistIndexes}
@@ -1629,6 +1644,7 @@ export function ConverterView({
             onStatus(`Saved selection for "${configuringQueueItem.name}" (${indexes.split(",").length} ${itemLabel} selected).`);
           }}
         />
+        </Suspense>
       )}
       {(loadingPlaylist || loadingQueueConfig) && (
         <div className="fixed inset-0 z-40 grid place-items-center bg-black/45 backdrop-blur-sm">

@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import ast
-import hashlib
 import importlib
 import importlib.abc
 import importlib.machinery
@@ -11,13 +9,13 @@ import importlib.metadata
 import json
 import os
 import re
-import shutil
 import sys
-import tempfile
-import zipfile
-from pathlib import Path, PurePosixPath
-from typing import Any, Callable, Dict, Optional
-from urllib.parse import urlparse
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
+
+if TYPE_CHECKING:
+    import zipfile
+    from pathlib import PurePosixPath
 
 OVERRIDES_ENV_VAR = "JANECONVERTER_ENGINE_OVERRIDES_DIR"
 ACTIVE_DIR_NAME = "yt_dlp_active"
@@ -38,6 +36,8 @@ def get_engine_overrides_dir() -> Path:
         return Path(os.path.abspath(configured))
 
     if os.name == "nt":
+        import tempfile
+
         base = (
             os.environ.get("LOCALAPPDATA", "").strip()
             or os.environ.get("APPDATA", "").strip()
@@ -150,6 +150,49 @@ def get_bundled_yt_dlp_version() -> Optional[str]:
     return None
 
 
+def get_active_yt_dlp_version(overrides_dir: Optional[Path] = None) -> Optional[str]:
+    """Return the active yt-dlp version without importing all of yt_dlp."""
+    loaded = sys.modules.get("yt_dlp")
+    if loaded is not None:
+        version_mod = getattr(loaded, "version", None)
+        ver = getattr(version_mod, "__version__", None)
+        if isinstance(ver, str) and ver.strip():
+            return ver.strip()
+
+    bundled_ver = get_bundled_yt_dlp_version()
+
+    try:
+        root = overrides_dir if overrides_dir is not None else get_engine_overrides_dir()
+        active_dir = root / ACTIVE_DIR_NAME
+        manifest_path = active_dir / MANIFEST_NAME
+        if manifest_path.is_file():
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(manifest, dict):
+                override_ver = str(manifest.get("version", "")).strip()
+                if (
+                    is_valid_calver(override_ver)
+                    and (active_dir / "yt_dlp" / "__init__.py").is_file()
+                    and (active_dir / "yt_dlp" / "version.py").is_file()
+                    and (not bundled_ver or is_newer_version(override_ver, bundled_ver))
+                ):
+                    return override_ver
+    except Exception:
+        pass
+
+    if bundled_ver:
+        return bundled_ver
+
+    try:
+        import yt_dlp.version
+
+        ver = getattr(yt_dlp.version, "__version__", None)
+        if isinstance(ver, str) and ver.strip():
+            return ver.strip()
+    except Exception:
+        pass
+    return None
+
+
 def activate_yt_dlp_override(overrides_dir: Optional[Path] = None) -> Optional[str]:
     """Prepend a verified yt-dlp override finder if it is newer than the bundled build."""
     try:
@@ -188,6 +231,8 @@ def activate_yt_dlp_override(overrides_dir: Optional[Path] = None) -> Optional[s
 
 def _extract_version_from_file(version_file: Path) -> Optional[str]:
     """Parse __version__ from yt_dlp/version.py safely using AST inspection."""
+    import ast
+
     try:
         tree = ast.parse(version_file.read_text(encoding="utf-8"))
     except (OSError, SyntaxError, UnicodeDecodeError):
@@ -218,6 +263,8 @@ def _select_wheel_entry(urls: Any) -> Optional[Dict[str, Any]]:
 
 def _validate_wheel_member(info: zipfile.ZipInfo) -> Optional[PurePosixPath]:
     """Validate a zip entry path and reject symlinks or traversal outside yt_dlp/."""
+    from pathlib import PurePosixPath
+
     mode = (info.external_attr >> 16) & 0o170000
     if mode == 0o120000:
         raise ValueError(f"Refusing symlink in wheel archive: {info.filename}")
@@ -242,6 +289,11 @@ def install_yt_dlp_override(
     overrides_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Download, verify, and atomically activate a yt-dlp wheel override from PyPI."""
+    import hashlib
+    import shutil
+    import tempfile
+    import zipfile
+    from urllib.parse import urlparse
     import requests
 
     def log(msg: str) -> None:

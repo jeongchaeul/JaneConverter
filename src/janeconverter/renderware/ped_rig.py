@@ -1147,7 +1147,9 @@ class PedFit:
         return self.rotate(normal)
 
 
-def _detect_up_axis(mesh: MeshData, bounds) -> int:
+def _detect_up_axis(
+    mesh: MeshData, bounds, primary: dict[int, int] | None = None
+) -> int:
     """Which source axis points up: 0 = +X, 1 = +Y, 2 = +Z.
 
     The head-to-pelvis line decides it whenever both bones are identifiable,
@@ -1160,7 +1162,8 @@ def _detect_up_axis(mesh: MeshData, bounds) -> int:
         (_finite_coord(p[0]), _finite_coord(p[1]), _finite_coord(p[2]))
         for p in (mesh.bone_positions or ())
     ]
-    primary = _primary_bone_index(mesh)
+    if primary is None:
+        primary = _primary_bone_index(mesh)
     head = primary.get(BONE_HEAD)
     pelvis = primary.get(BONE_PELVIS)
     if (
@@ -1186,7 +1189,9 @@ def _detect_up_axis(mesh: MeshData, bounds) -> int:
     return spans.index(max(spans))
 
 
-def _plan_ped_fit(mesh: MeshData, vertices) -> PedFit:
+def _plan_ped_fit(
+    mesh: MeshData, vertices, primary: dict[int, int] | None = None
+) -> PedFit:
     """Choose the axis swap, offset and scale that put *vertices* on a stock ped.
 
     The Pelvis bone, when the source has one, becomes the origin: that centres the
@@ -1196,41 +1201,31 @@ def _plan_ped_fit(mesh: MeshData, vertices) -> PedFit:
     it. A source with no pelvis bone is scaled to ``SA_TARGET_HEIGHT`` instead and
     seated on the same sole plane.
     """
-    vertices = [
-        (_finite_coord(v[0]), _finite_coord(v[1]), _finite_coord(v[2]))
-        for v in vertices
-    ]
-    axis = _detect_up_axis(mesh, _bounds(vertices))
+    src_bounds = _bounds(vertices)
+    if primary is None:
+        primary = _primary_bone_index(mesh)
+    axis = _detect_up_axis(mesh, src_bounds, primary=primary)
     axes = _AXIS_MAPS[axis]
-    mapped = [
-        (
-            v[0] * axes[0][0] + v[1] * axes[0][1] + v[2] * axes[0][2],
-            v[0] * axes[1][0] + v[1] * axes[1][1] + v[2] * axes[1][2],
-            v[0] * axes[2][0] + v[1] * axes[2][1] + v[2] * axes[2][2],
-        )
-        for v in vertices
-    ]
-    min_x = max_x = mapped[0][0]
-    min_y = max_y = mapped[0][1]
-    min_z = max_z = mapped[0][2]
-    for x, y, z in mapped[1:]:
-        if x < min_x:
-            min_x = x
-        elif x > max_x:
-            max_x = x
-        if y < min_y:
-            min_y = y
-        elif y > max_y:
-            max_y = y
-        if z < min_z:
-            min_z = z
-        elif z > max_z:
-            max_z = z
+    # Each row of _AXIS_MAPS is a signed basis vector, so the rotated bounding
+    # box comes straight from the source bounds in O(1).
+    s_min_x, s_max_x, s_min_y, s_max_y, s_min_z, s_max_z = src_bounds
+    r0 = axes[0]
+    a0 = s_min_x * r0[0] + s_min_y * r0[1] + s_min_z * r0[2]
+    b0 = s_max_x * r0[0] + s_max_y * r0[1] + s_max_z * r0[2]
+    min_x, max_x = (a0, b0) if a0 <= b0 else (b0, a0)
+    r1 = axes[1]
+    a1 = s_min_x * r1[0] + s_min_y * r1[1] + s_min_z * r1[2]
+    b1 = s_max_x * r1[0] + s_max_y * r1[1] + s_max_z * r1[2]
+    min_y, max_y = (a1, b1) if a1 <= b1 else (b1, a1)
+    r2 = axes[2]
+    a2 = s_min_x * r2[0] + s_min_y * r2[1] + s_min_z * r2[2]
+    b2 = s_max_x * r2[0] + s_max_y * r2[1] + s_max_z * r2[2]
+    min_z, max_z = (a2, b2) if a2 <= b2 else (b2, a2)
     height = max_x - min_x
 
     anchor = None
     raw_positions = mesh.bone_positions or ()
-    pelvis_index = _primary_bone_index(mesh).get(BONE_PELVIS)
+    pelvis_index = primary.get(BONE_PELVIS)
     if pelvis_index is not None and 0 <= pelvis_index < len(raw_positions):
         pivot = raw_positions[pelvis_index]
         px = _finite_coord(pivot[0])
@@ -1515,7 +1510,7 @@ def _primary_bone_index(mesh: MeshData) -> dict[int, int]:
 
 
 def _fitted_bone_positions(
-    mesh: MeshData, fit: PedFit
+    mesh: MeshData, fit: PedFit, primary: dict[int, int] | None = None
 ) -> list[tuple[float, float, float]] | None:
     """Rest pivots for all 32 SA slots, in the fitted Pelvis-bind space.
 
@@ -1527,7 +1522,8 @@ def _fitted_bone_positions(
     raw_positions = mesh.bone_positions or ()
     if not raw_positions or not (mesh.bone_names or mesh.bone_alt_names):
         return None
-    primary = _primary_bone_index(mesh)
+    if primary is None:
+        primary = _primary_bone_index(mesh)
     positions: list[tuple[float, float, float] | None] = [None] * SA_BONE_COUNT
     for slot, index in primary.items():
         if 0 <= slot < SA_BONE_COUNT and 0 <= index < len(raw_positions):
@@ -1845,65 +1841,87 @@ def retarget_arm_rest_pose(
     if not deltas:
         return None
 
-    def transformed(
-        index: int, position: Sequence[float]
-    ) -> tuple[float, float, float]:
-        """Smooth LBS of one vertex through its own normalised SA weights."""
+    delta_list: list[
+        tuple[tuple[float, ...], tuple[float, float, float], tuple[float, float, float]] | None
+    ] = [None] * SA_BONE_COUNT
+    for bone_id, entry in deltas.items():
+        if 0 <= bone_id < SA_BONE_COUNT:
+            delta_list[bone_id] = entry
+    delta_table = tuple(delta_list)
+
+    moved_vertices: list[tuple[float, float, float]] = []
+    append_vertex = moved_vertices.append
+    for index in range(len(vertices)):
+        position = vertices[index]
+        bi = bone_indices[index]
+        bw = bone_weights[index]
+        b0, b1, b2, b3 = int(bi[0]), int(bi[1]), int(bi[2]), int(bi[3])
+        d0 = delta_table[b0] if 0 <= b0 < SA_BONE_COUNT else None
+        d1 = delta_table[b1] if 0 <= b1 < SA_BONE_COUNT else None
+        d2 = delta_table[b2] if 0 <= b2 < SA_BONE_COUNT else None
+        d3 = delta_table[b3] if 0 <= b3 < SA_BONE_COUNT else None
+        if d0 is None and d1 is None and d2 is None and d3 is None:
+            px, py, pz = position[0], position[1], position[2]
+            append_vertex((float(px), float(py), float(pz)))
+            continue
         x = y = z = 0.0
-        for bone, weight in zip(bone_indices[index], bone_weights[index]):
-            weight = float(weight)
+        px, py, pz = float(position[0]), float(position[1]), float(position[2])
+        for delta, raw_w in ((d0, bw[0]), (d1, bw[1]), (d2, bw[2]), (d3, bw[3])):
+            weight = float(raw_w)
             if weight <= 0.0:
                 continue
-            delta = deltas.get(int(bone))
             if delta is None:
-                # Clavicle, Spine1, wings, legs: the transform is the identity,
-                # so a shoulder vertex blended onto the clavicle stays put and
-                # the crease bends smoothly instead of tearing.
-                x += weight * position[0]
-                y += weight * position[1]
-                z += weight * position[2]
+                x += weight * px
+                y += weight * py
+                z += weight * pz
                 continue
             rotation, src, dst = delta
-            offset = (
-                float(position[0]) - src[0],
-                float(position[1]) - src[1],
-                float(position[2]) - src[2],
-            )
-            moved = rotate3(offset, rotation)
-            x += weight * (moved[0] + dst[0])
-            y += weight * (moved[1] + dst[1])
-            z += weight * (moved[2] + dst[2])
-        return (x, y, z)
+            ox = px - src[0]
+            oy = py - src[1]
+            oz = pz - src[2]
+            mx = ox * rotation[0] + oy * rotation[3] + oz * rotation[6]
+            my = ox * rotation[1] + oy * rotation[4] + oz * rotation[7]
+            mz = ox * rotation[2] + oy * rotation[5] + oz * rotation[8]
+            x += weight * (mx + dst[0])
+            y += weight * (my + dst[1])
+            z += weight * (mz + dst[2])
+        append_vertex((x, y, z))
 
-    def rotated(index: int, normal: Sequence[float]) -> tuple[float, float, float]:
-        """Matching normal transform: the same weights, rotation only."""
-        x = y = z = 0.0
-        for bone, weight in zip(bone_indices[index], bone_weights[index]):
-            weight = float(weight)
-            if weight <= 0.0:
-                continue
-            delta = deltas.get(int(bone))
-            if delta is None:
-                x += weight * normal[0]
-                y += weight * normal[1]
-                z += weight * normal[2]
-                continue
-            unit = rotate3(normal, delta[0])
-            x += weight * unit[0]
-            y += weight * unit[1]
-            z += weight * unit[2]
-        unit = _unit3((x, y, z))
-        if unit is not None:
-            return unit
-        return (float(normal[0]), float(normal[1]), float(normal[2]))
-
-    moved_vertices: list[tuple[float, float, float]] = [
-        transformed(index, vertices[index]) for index in range(len(vertices))
-    ]
     if len(normals) == len(vertices):
-        moved_normals: list[tuple[float, float, float]] = [
-            rotated(index, normals[index]) for index in range(len(normals))
-        ]
+        moved_normals: list[tuple[float, float, float]] = []
+        append_normal = moved_normals.append
+        for index in range(len(normals)):
+            normal = normals[index]
+            bi = bone_indices[index]
+            bw = bone_weights[index]
+            b0, b1, b2, b3 = int(bi[0]), int(bi[1]), int(bi[2]), int(bi[3])
+            d0 = delta_table[b0] if 0 <= b0 < SA_BONE_COUNT else None
+            d1 = delta_table[b1] if 0 <= b1 < SA_BONE_COUNT else None
+            d2 = delta_table[b2] if 0 <= b2 < SA_BONE_COUNT else None
+            d3 = delta_table[b3] if 0 <= b3 < SA_BONE_COUNT else None
+            if d0 is None and d1 is None and d2 is None and d3 is None:
+                append_normal((float(normal[0]), float(normal[1]), float(normal[2])))
+                continue
+            nx, ny, nz = float(normal[0]), float(normal[1]), float(normal[2])
+            x = y = z = 0.0
+            for delta, raw_w in ((d0, bw[0]), (d1, bw[1]), (d2, bw[2]), (d3, bw[3])):
+                weight = float(raw_w)
+                if weight <= 0.0:
+                    continue
+                if delta is None:
+                    x += weight * nx
+                    y += weight * ny
+                    z += weight * nz
+                    continue
+                rotation = delta[0]
+                x += weight * (nx * rotation[0] + ny * rotation[3] + nz * rotation[6])
+                y += weight * (nx * rotation[1] + ny * rotation[4] + nz * rotation[7])
+                z += weight * (nx * rotation[2] + ny * rotation[5] + nz * rotation[8])
+            unit = _unit3((x, y, z))
+            if unit is not None:
+                append_normal(unit)
+            else:
+                append_normal((nx, ny, nz))
     else:
         moved_normals = [tuple(float(c) for c in n[:3]) for n in normals]
 
@@ -1916,7 +1934,7 @@ def retarget_arm_rest_pose(
     )
 
 
-def _fit_mesh(mesh: MeshData):
+def _fit_mesh(mesh: MeshData, primary: dict[int, int] | None = None):
     """Fitted geometry plus the transform that produced it.
 
     Returns ``(fit, vertices, normals, faces)``. Vertices move into retail
@@ -1931,7 +1949,7 @@ def _fit_mesh(mesh: MeshData):
     ]
     if not vertices:
         return identity_fit, [], [], []
-    fit = _plan_ped_fit(mesh, vertices)
+    fit = _plan_ped_fit(mesh, vertices, primary=primary)
     fitted_vertices = [fit.point(v) for v in vertices]
     raw_normals = mesh.normals
     fitted_normals = (
@@ -2045,6 +2063,121 @@ def _pack_weights(pairs: list[tuple[int, float]]) -> tuple[tuple[int, int, int, 
     )
 
 
+def _map_vertex_weights(
+    indices_row: Sequence[int],
+    weights_row: Sequence[float],
+    mapping: list[int] | None,
+) -> tuple[tuple[int, int, int, int], tuple[float, float, float, float]] | None:
+    """Normalise one vertex's raw weights, fast-pathing single-weight rows."""
+    isfinite = math.isfinite
+    mapping_len = len(mapping) if mapping is not None else SA_BONE_COUNT
+    limit = min(4, len(indices_row), len(weights_row))
+    valid_count = 0
+    first_bone = 0
+    first_weight = 0.0
+    pairs: list[tuple[int, float]] | None = None
+    accumulators: dict[int, float] | None = None
+
+    for slot in range(limit):
+        weight = float(weights_row[slot])
+        if not isfinite(weight) or weight <= 0.0:
+            continue
+        raw_bone = int(indices_row[slot])
+        if mapping is not None:
+            if 0 <= raw_bone < mapping_len:
+                sa_bone = mapping[raw_bone]
+            else:
+                continue
+        else:
+            if 0 <= raw_bone < SA_BONE_COUNT:
+                sa_bone = raw_bone
+            else:
+                continue
+        if sa_bone <= BONE_ROOT or sa_bone >= SA_BONE_COUNT:
+            sa_bone = BONE_PELVIS
+        if valid_count == 0:
+            first_bone = sa_bone
+            first_weight = weight
+            valid_count = 1
+        elif sa_bone == first_bone and accumulators is None:
+            first_weight += weight
+        else:
+            if accumulators is None:
+                accumulators = {first_bone: first_weight}
+            accumulators[sa_bone] = accumulators.get(sa_bone, 0.0) + weight
+            valid_count += 1
+
+    if valid_count == 0:
+        return None
+    if accumulators is None:
+        return (first_bone, 0, 0, 0), (1.0, 0.0, 0.0, 0.0)
+    pairs = [(bone, weight) for bone, weight in accumulators.items() if weight > 0.0]
+    if not pairs:
+        return None
+    return _pack_weights(pairs)
+
+
+def count_used_sa_bones(mesh: MeshData) -> int:
+    """Count distinct SA bones referenced by *mesh* without building a skeleton.
+
+    Matches ``len(compute_ped_rig(mesh).used_bone_indices)`` exactly so
+    ``estimate_dff_size_bytes`` avoids full fitting and arm retargeting.
+    """
+    if mesh is None:
+        raise ValueError("mesh is required")
+    vertex_count = len(mesh.vertices)
+    if vertex_count == 0:
+        raise ValueError("mesh has no vertices")
+
+    raw_indices = mesh.bone_indices
+    raw_weights = mesh.bone_weights
+    has_weights = bool(
+        raw_indices
+        and raw_weights
+        and len(raw_indices) == vertex_count
+        and len(raw_weights) == vertex_count
+    )
+
+    mapping: list[int] | None = None
+    if has_weights and (mesh.bone_names or mesh.bone_alt_names):
+        mapping = map_pmx_bones_to_sa(
+            mesh.bone_names, mesh.bone_alt_names, mesh.bone_parents
+        )
+
+    fit: PedFit | None = None
+    used_set: set[int] = set()
+    add_used = used_set.add
+
+    for vertex_index in range(vertex_count):
+        packed = (
+            _map_vertex_weights(raw_indices[vertex_index], raw_weights[vertex_index], mapping)
+            if has_weights
+            else None
+        )
+        if packed is None:
+            if fit is None:
+                clean_verts = [
+                    (_finite_coord(v[0]), _finite_coord(v[1]), _finite_coord(v[2]))
+                    for v in mesh.vertices
+                ]
+                fit = _plan_ped_fit(mesh, clean_verts)
+            raw_v = mesh.vertices[vertex_index]
+            x, y, z = fit.point(
+                (_finite_coord(raw_v[0]), _finite_coord(raw_v[1]), _finite_coord(raw_v[2]))
+            )
+            fb_bone = _fallback_weights_for_point(x, y, z)[0][0]
+            if fb_bone <= BONE_ROOT or fb_bone >= SA_BONE_COUNT:
+                fb_bone = BONE_PELVIS
+            add_used(fb_bone)
+            continue
+        indices_row, weights_row = packed
+        for bone, weight in zip(indices_row, weights_row):
+            if weight > 0.0 and 0 <= bone < SA_BONE_COUNT:
+                add_used(bone)
+
+    return len(used_set) if used_set else 1
+
+
 def compute_ped_rig(mesh: MeshData) -> PedRig:
     """Build normalized SA weights and fitted geometry without mutating *mesh*."""
     if mesh is None:
@@ -2052,7 +2185,8 @@ def compute_ped_rig(mesh: MeshData) -> PedRig:
     if not mesh.vertices:
         raise ValueError("mesh has no vertices")
 
-    fit, vertices, normals, faces = _fit_mesh(mesh)
+    primary = _primary_bone_index(mesh)
+    fit, vertices, normals, faces = _fit_mesh(mesh, primary=primary)
     fitted = not fit.is_identity
     vertex_count = len(vertices)
 
@@ -2060,7 +2194,7 @@ def compute_ped_rig(mesh: MeshData) -> PedRig:
     # proportions, so the bind matrices sit on the geometry instead of on the
     # retail body. Sources without bones use the retail rest pose unchanged.
     skeleton = SA_SKELETON
-    fitted_positions = _fitted_bone_positions(mesh, fit)
+    fitted_positions = _fitted_bone_positions(mesh, fit, primary=primary)
     if fitted_positions is not None:
         skeleton = _build_skeleton(fitted_positions)
 
@@ -2084,42 +2218,22 @@ def compute_ped_rig(mesh: MeshData) -> PedRig:
 
     bone_indices: list[tuple[int, int, int, int]] = []
     bone_weights: list[tuple[float, float, float, float]] = []
+    append_bi = bone_indices.append
+    append_bw = bone_weights.append
 
     for vertex_index in range(vertex_count):
-        pairs: list[tuple[int, float]] = []
-        if has_weights:
-            indices_row = raw_indices[vertex_index]
-            weights_row = raw_weights[vertex_index]
-            accumulators: dict[int, float] = {}
-            for slot in range(min(4, len(indices_row), len(weights_row))):
-                weight = float(weights_row[slot])
-                if not math.isfinite(weight) or weight <= 0.0:
-                    continue
-                raw_bone = int(indices_row[slot])
-                if mapping is not None:
-                    if 0 <= raw_bone < len(mapping):
-                        sa_bone = mapping[raw_bone]
-                    else:
-                        continue
-                else:
-                    if 0 <= raw_bone < SA_BONE_COUNT:
-                        sa_bone = raw_bone
-                    else:
-                        continue
-                if sa_bone == BONE_ROOT:
-                    # Root owns no geometry: its bind matrix is the retail
-                    # padding value, not a working bone.
-                    sa_bone = BONE_PELVIS
-                accumulators[sa_bone] = accumulators.get(sa_bone, 0.0) + weight
-            for sa_bone, weight in accumulators.items():
-                if weight > 0.0:
-                    pairs.append((sa_bone, weight))
-        if not pairs:
+        packed = (
+            _map_vertex_weights(raw_indices[vertex_index], raw_weights[vertex_index], mapping)
+            if has_weights
+            else None
+        )
+        if packed is None:
             x, y, z = vertices[vertex_index]
-            pairs = _fallback_weights_for_point(x, y, z)
-        index_row, weight_row = _pack_weights(pairs)
-        bone_indices.append(index_row)
-        bone_weights.append(weight_row)
+            index_row, weight_row = _pack_weights(_fallback_weights_for_point(x, y, z))
+        else:
+            index_row, weight_row = packed
+        append_bi(index_row)
+        append_bw(weight_row)
 
     used_set: set[int] = set()
     max_weights = 1

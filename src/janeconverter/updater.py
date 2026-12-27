@@ -544,9 +544,10 @@ def apply_repo_update(status_callback: Optional[Callable[[str], None]] = None,
     return {"success": True, "error": None}
 
 def get_current_engine_version() -> str:
-    """Returns the currently installed version of yt-dlp."""
-    import yt_dlp
-    return getattr(yt_dlp.version, "__version__", "unknown")
+    """Returns the currently installed version of yt-dlp without importing all of yt_dlp."""
+    from .engine_override import get_active_yt_dlp_version
+
+    return get_active_yt_dlp_version() or "unknown"
 
 def check_for_engine_updates(timeout_seconds: float = 3.0) -> Dict[str, Any]:
     """
@@ -1058,6 +1059,43 @@ def _fetch_cli_update_bytes(url: str, fetcher: Optional[Callable[[str], bytes]] 
     return bytes(data)
 
 
+def _download_cli_update_to_file(
+    url: str,
+    dest_path: str,
+    fetcher: Optional[Callable[[str], bytes]] = None,
+) -> str:
+    """Stream a CLI update archive to dest_path and return its lowercase SHA-256 hex digest."""
+    import hashlib
+
+    if fetcher is not None:
+        data = _fetch_cli_update_bytes(url, fetcher)
+        with open(dest_path, "wb") as handle:
+            handle.write(data)
+        return hashlib.sha256(data).hexdigest()
+
+    requests = _get_requests()
+    hasher = hashlib.sha256()
+    with requests.get(
+        url,
+        headers={
+            "Accept": "application/octet-stream",
+            "User-Agent": f"JaneConverter/{__version__}",
+        },
+        timeout=120.0,
+        stream=True,
+    ) as response:
+        status = getattr(response, "status_code", 200)
+        if status != 200:
+            raise RuntimeError(f"Download failed with HTTP {status}: {url}")
+        with open(dest_path, "wb") as handle:
+            for chunk in response.iter_content(chunk_size=65536):
+                if not chunk:
+                    continue
+                hasher.update(chunk)
+                handle.write(chunk)
+    return hasher.hexdigest()
+
+
 def _create_update_staging_dir(install_dir: str) -> str:
     import tempfile
 
@@ -1335,13 +1373,7 @@ def self_update_cli_engine(
 
         staging_root = _create_update_staging_dir(install_dir)
         archive_path = os.path.join(staging_root, asset_name)
-        archive_bytes = _fetch_cli_update_bytes(f"{base}/{asset_name}", fetcher)
-        with open(archive_path, "wb") as handle:
-            handle.write(archive_bytes)
-
-        import hashlib
-
-        actual_sha256 = hashlib.sha256(archive_bytes).hexdigest()
+        actual_sha256 = _download_cli_update_to_file(f"{base}/{asset_name}", archive_path, fetcher)
         if actual_sha256 != expected_sha256:
             return _self_update_failure(
                 f"Checksum mismatch for {asset_name}: expected {expected_sha256}, got {actual_sha256}.",

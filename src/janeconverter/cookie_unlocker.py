@@ -7,11 +7,16 @@ active cookie database without terminating or disrupting running browser process
 background network services, or active WebSockets.
 """
 
+from __future__ import annotations
+
 import os
 import shutil
-import sqlite3
+import struct
 import threading
-from typing import Any, List, Optional
+from typing import TYPE_CHECKING, Any, List, Optional
+
+if TYPE_CHECKING:
+    import sqlite3
 
 from .paths import clean_windows_path as clean_nt_path
 
@@ -200,19 +205,51 @@ def get_locking_pids(file_path: str) -> List[int]:
         return []
 
 
-def snapshot_file_via_handle_duplication(file_path: str, dst_path: str) -> bool:
-    """Safely snapshot a locked file by duplicating its open handle from the locking process.
+def _discover_file_object_type_index(
+    buf: Any,
+    header_size: int,
+    count: int,
+    entry_struct: struct.Struct,
+) -> Optional[int]:
+    """Identify the kernel ObjectTypeIndex for File objects using a handle in our own process."""
+    try:
+        import msvcrt
 
-    This operates completely non-destructively: it bypasses exclusive sharing locks
-    without terminating or interrupting the browser process holding the file lock.
-    """
-    if os.name != "nt":
-        return False
+        my_pid = os.getpid()
+        with open(os.devnull, "rb") as probe_file:
+            raw_handle = msvcrt.get_osfhandle(probe_file.fileno())
+            target_val = int(raw_handle)
+            for i in range(count):
+                _obj, upid, hval, _access, _bt, obj_type, _attr, _res = entry_struct.unpack_from(
+                    buf, header_size + i * entry_struct.size
+                )
+                if upid == my_pid and hval == target_val:
+                    return int(obj_type)
+    except Exception:
+        pass
+    return None
+
+
+def _snapshot_files_via_handle_duplication(file_pairs: list[tuple[str, str]]) -> dict[str, bool]:
+    """Snapshot one or more locked files in a single NtQuerySystemInformation pass."""
+    results: dict[str, bool] = {src: False for src, _dst in file_pairs}
+    if os.name != "nt" or not file_pairs:
+        return results
 
     try:
-        pids = get_locking_pids(file_path)
-        if not pids:
-            return False
+        targets_by_norm: dict[str, tuple[str, str]] = {}
+        pid_set: set[int] = set()
+        pids_ordered: list[int] = []
+        for src, dst in file_pairs:
+            norm = os.path.normcase(os.path.abspath(src))
+            targets_by_norm[norm] = (src, dst)
+            for pid in get_locking_pids(src):
+                if pid not in pid_set:
+                    pid_set.add(pid)
+                    pids_ordered.append(pid)
+
+        if not pids_ordered:
+            return results
 
         buf_size = 1024 * 1024 * 16
         max_buf_size = 256 * 1024 * 1024
@@ -231,43 +268,44 @@ def snapshot_file_via_handle_duplication(file_path: str, dst_path: str) -> bool:
             if status == 0:
                 break
             if status != 0xC0000004:  # STATUS_INFO_LENGTH_MISMATCH
-                return False
+                return results
             buf_size *= 2
             if buf_size > max_buf_size:
-                return False
+                return results
             buf = ctypes.create_string_buffer(buf_size)
 
         ptr_size = ctypes.sizeof(ctypes.c_size_t)
         header_size = 2 * ptr_size
-        count = ctypes.c_size_t.from_buffer(buf, 0).value
-        entry_size = ctypes.sizeof(SYSTEM_HANDLE_TABLE_ENTRY_INFO_EX)
+        entry_struct = struct.Struct("<QQQLHHLL" if ptr_size == 8 else "<IIILHHLL")
+        entry_size = entry_struct.size
+        count = struct.unpack_from("<Q" if ptr_size == 8 else "<I", buf, 0)[0]
         max_entries = max(0, (buf_size - header_size) // entry_size)
         count = min(count, max_entries)
-        curr_proc = kernel32.GetCurrentProcess()
-        norm_target = os.path.normcase(os.path.abspath(file_path))
 
-        os.makedirs(os.path.dirname(os.path.abspath(dst_path)), exist_ok=True)
-        tmp_dst = f"{dst_path}.{os.getpid()}.{threading.get_ident()}.tmp"
+        file_object_type_index = _discover_file_object_type_index(buf, header_size, count, entry_struct)
+        curr_proc = kernel32.GetCurrentProcess()
 
         PROCESS_DUP_HANDLE = 0x0040
         DUPLICATE_SAME_ACCESS = 0x0002
         FILE_BEGIN = 0
         FILE_CURRENT = 1
 
-        pid_set = set(pids)
-        pid_handles: dict[int, list[tuple[int, int, int]]] = {p: [] for p in pids}
+        pid_handles: dict[int, list[tuple[int, int, int]]] = {p: [] for p in pids_ordered}
+        unpack_from = entry_struct.unpack_from
         for i in range(count):
-            entry = SYSTEM_HANDLE_TABLE_ENTRY_INFO_EX.from_buffer(buf, header_size + i * entry_size)
-            if entry.UniqueProcessId in pid_set:
-                if not is_safe_candidate_handle_entry(entry.GrantedAccess, entry.ObjectTypeIndex):
+            _obj, upid, hval, granted_access, _bt, obj_type_idx, _attr, _res = unpack_from(
+                buf, header_size + i * entry_size
+            )
+            if upid in pid_set:
+                if not is_safe_candidate_handle_entry(granted_access, obj_type_idx, file_object_type_index):
                     continue
-                pid_handles[entry.UniqueProcessId].append(
-                    (entry.HandleValue, entry.GrantedAccess, entry.ObjectTypeIndex)
-                )
+                pid_handles[upid].append((hval, granted_access, obj_type_idx))
 
-        file_object_type_index: Optional[int] = None
+        remaining_norms = set(targets_by_norm.keys())
 
-        for pid in pids:
+        for pid in pids_ordered:
+            if not remaining_norms:
+                break
             handles = pid_handles.get(pid)
             if not handles:
                 continue
@@ -276,6 +314,8 @@ def snapshot_file_via_handle_duplication(file_path: str, dst_path: str) -> bool:
                 continue
             try:
                 for handle_val, granted_access, obj_type_idx in handles:
+                    if not remaining_norms:
+                        break
                     if not is_safe_candidate_handle_entry(
                         granted_access, obj_type_idx, file_object_type_index
                     ):
@@ -298,8 +338,12 @@ def snapshot_file_via_handle_duplication(file_path: str, dst_path: str) -> bool:
                                     file_object_type_index = obj_type_idx
                                 if raw_nt_path:
                                     clean = clean_nt_path(raw_nt_path)
-                                    if os.path.normcase(clean) == norm_target:
-                                        # Save original 64-bit file position to leave handle untouched
+                                    norm_clean = os.path.normcase(clean)
+                                    match = targets_by_norm.get(norm_clean)
+                                    if match and norm_clean in remaining_norms:
+                                        src_path, dst_path = match
+                                        os.makedirs(os.path.dirname(os.path.abspath(dst_path)), exist_ok=True)
+                                        tmp_dst = f"{dst_path}.{os.getpid()}.{threading.get_ident()}.tmp"
                                         orig_pos = wintypes.LARGE_INTEGER(0)
                                         has_orig_pos = bool(
                                             kernel32.SetFilePointerEx(
@@ -346,10 +390,9 @@ def snapshot_file_via_handle_duplication(file_path: str, dst_path: str) -> bool:
                                                 )
 
                                         if read_success and os.path.exists(tmp_dst) and os.path.getsize(tmp_dst) > 0:
-                                            kernel32.CloseHandle(target_handle)
-                                            target_handle = None
                                             os.replace(tmp_dst, dst_path)
-                                            return True
+                                            results[src_path] = True
+                                            remaining_norms.discard(norm_clean)
                                         elif os.path.exists(tmp_dst):
                                             try:
                                                 os.remove(tmp_dst)
@@ -361,14 +404,18 @@ def snapshot_file_via_handle_duplication(file_path: str, dst_path: str) -> bool:
             finally:
                 kernel32.CloseHandle(h_proc)
 
-        if os.path.exists(tmp_dst):
-            try:
-                os.remove(tmp_dst)
-            except OSError:
-                pass
-        return False
+        return results
     except Exception:
-        return False
+        return results
+
+
+def snapshot_file_via_handle_duplication(file_path: str, dst_path: str) -> bool:
+    """Safely snapshot a locked file by duplicating its open handle from the locking process.
+
+    This operates completely non-destructively: it bypasses exclusive sharing locks
+    without terminating or interrupting the browser process holding the file lock.
+    """
+    return _snapshot_files_via_handle_duplication([(file_path, dst_path)]).get(file_path, False)
 
 
 def _win32_shared_copy(src: str, dst: str) -> bool:
@@ -411,7 +458,7 @@ def _win32_shared_copy(src: str, dst: str) -> bool:
                 None,
             )
             invalid_val = (1 << (ctypes.sizeof(ctypes.c_void_p) * 8)) - 1
-            raw_val = handle.value or 0
+            raw_val = int(handle) if handle else 0
             if raw_val == 0 or raw_val == invalid_val:
                 return False
 
@@ -475,9 +522,12 @@ class AutoClosingCursor:
 
 def robust_open_database_copy(database_path: str, tmpdir: str) -> sqlite3.Cursor:
     """Open a copy of an SQLite database, safely handling Windows file locks non-destructively."""
+    import sqlite3
+
     database_copy_path = os.path.join(tmpdir, "temporary.sqlite")
     copied = False
     last_err: Optional[Exception] = None
+    locked_pairs: list[tuple[str, str]] = []
 
     try:
         shutil.copy(database_path, database_copy_path)
@@ -485,17 +535,9 @@ def robust_open_database_copy(database_path: str, tmpdir: str) -> sqlite3.Cursor
     except (PermissionError, OSError) as err:
         last_err = err
         if os.name == "nt":
-            # Attempt non-destructive Win32 handle duplication snapshot
-            copied = snapshot_file_via_handle_duplication(database_path, database_copy_path)
-            if not copied:
-                copied = _win32_shared_copy(database_path, database_copy_path)
+            locked_pairs.append((database_path, database_copy_path))
 
-    if not copied:
-        if last_err is not None:
-            raise last_err
-        raise PermissionError(f"Could not copy database file: {database_path}")
-
-    # Copy accompanying WAL / journal files if present
+    # Copy accompanying WAL / journal / SHM files if present, batching any locked ones
     for suffix in ("-wal", "-journal", "-shm"):
         sidecar_src = database_path + suffix
         if os.path.isfile(sidecar_src):
@@ -504,8 +546,21 @@ def robust_open_database_copy(database_path: str, tmpdir: str) -> sqlite3.Cursor
                 shutil.copy(sidecar_src, sidecar_dst)
             except (PermissionError, OSError):
                 if os.name == "nt":
-                    if not snapshot_file_via_handle_duplication(sidecar_src, sidecar_dst):
-                        _win32_shared_copy(sidecar_src, sidecar_dst)
+                    locked_pairs.append((sidecar_src, sidecar_dst))
+
+    if locked_pairs and os.name == "nt":
+        snap_results = _snapshot_files_via_handle_duplication(locked_pairs)
+        for src, dst in locked_pairs:
+            ok = snap_results.get(src, False)
+            if not ok:
+                ok = _win32_shared_copy(src, dst)
+            if src == database_path:
+                copied = ok
+
+    if not copied:
+        if last_err is not None:
+            raise last_err
+        raise PermissionError(f"Could not copy database file: {database_path}")
 
     conn = sqlite3.connect(database_copy_path)
     return AutoClosingCursor(conn)  # type: ignore[return-value]

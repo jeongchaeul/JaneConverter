@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   Check,
@@ -45,6 +45,25 @@ export {
   inferMediaKind,
   parseConversionEvents,
 };
+
+const MAX_IN_PROGRESS_PREVIEWS = 64;
+
+function setLruPreviewEntry(
+  cache: Record<string, string>,
+  key: string,
+  value: string,
+  maxEntries = MAX_IN_PROGRESS_PREVIEWS,
+): Record<string, string> {
+  const next = new Map<string, string>(Object.entries(cache));
+  next.delete(key);
+  next.set(key, value);
+  while (next.size > maxEntries) {
+    const oldest = next.keys().next().value;
+    if (oldest === undefined) break;
+    next.delete(oldest);
+  }
+  return Object.fromEntries(next);
+}
 
 export function InProgressView({
   events,
@@ -272,10 +291,48 @@ export function InProgressView({
     [events, category, format, sourceTitle, currentJobId, isViewingLive]
   );
 
+  const historyIndex = useMemo(() => {
+    const byId = new Map<string, ConversionHistoryItem>();
+    const byExportPath = new Map<string, ConversionHistoryItem>();
+    const byBaseName = new Map<string, ConversionHistoryItem>();
+    const byFileName = new Map<string, ConversionHistoryItem>();
+    for (const h of historyItems) {
+      if (!byId.has(h.id)) byId.set(h.id, h);
+      if (h.exportPath) {
+        const cleaned = cleanPath(h.exportPath);
+        const normKey = cleaned.replace(/\\/g, "/").toLowerCase();
+        if (!byExportPath.has(normKey)) byExportPath.set(normKey, h);
+        const base = cleaned.split(/[\\/]/).pop()?.toLowerCase();
+        if (base && !byBaseName.has(base)) byBaseName.set(base, h);
+      }
+      if (h.fileName) {
+        const fnLower = h.fileName.toLowerCase();
+        if (!byFileName.has(fnLower)) byFileName.set(fnLower, h);
+      }
+    }
+    return { byId, byExportPath, byBaseName, byFileName };
+  }, [historyItems]);
+
+  const timingsIndex = useMemo(() => {
+    const byKey = new Map<string, number>();
+    const byBaseName = new Map<string, number>();
+    for (const [k, v] of Object.entries(conversionTimings)) {
+      if (typeof v !== "number") continue;
+      const norm = k.replace(/\\/g, "/").toLowerCase();
+      byKey.set(norm, v);
+      const base = norm.split("/").pop();
+      if (base && !byBaseName.has(base)) byBaseName.set(base, v);
+    }
+    return { byKey, byBaseName };
+  }, [conversionTimings]);
+
   const currentHistoryItem = useMemo(() => {
     if (!currentJobId) return undefined;
-    return historyItems.find((h) => h.id === currentJobId || h.id.startsWith(currentJobId + "-"));
-  }, [currentJobId, historyItems]);
+    const exact = historyIndex.byId.get(currentJobId);
+    if (exact) return exact;
+    const prefix = `${currentJobId}-`;
+    return historyItems.find((h) => h.id.startsWith(prefix));
+  }, [currentJobId, historyIndex, historyItems]);
 
   const [copiedSource, setCopiedSource] = useState(false);
   const copiedSourceTimerRef = useRef<number | null>(null);
@@ -393,15 +450,8 @@ export function InProgressView({
 
   function getItemPreview(item: InProgressItem): string | undefined {
     const jobKey = currentJobId || "default";
-    const itemKey = `item-${item.index}`;
-
-    const cached =
-      previews[`${jobKey}:${itemKey}`] ||
-      previews[`${jobKey}:${item.id}`] ||
-      (item.outputPath ? previews[`${jobKey}:${item.outputPath}`] : undefined) ||
-      previews[itemKey] ||
-      previews[item.id] ||
-      (item.outputPath ? previews[item.outputPath] : undefined);
+    const canonicalKey = `${jobKey}:item-${item.index}`;
+    const cached = previews[canonicalKey];
 
     if (cached && !failedImages[cached]) {
       return cached;
@@ -426,7 +476,7 @@ export function InProgressView({
 
   function getBatchCover(): string | undefined {
     const jobKey = currentJobId || "default";
-    const cached = previews[`${jobKey}:batch_cover`] || previews["batch_cover"];
+    const cached = previews[`${jobKey}:batch_cover`];
     if (cached && !failedImages[cached]) {
       return cached;
     }
@@ -545,7 +595,7 @@ export function InProgressView({
       requestedThumbnailsRef.current.add(batchCoverKey);
       bridge.getThumbnail(resolvedDir, summary.coverArtPath)
         .then((thumb) => {
-          if (thumb) setPreviews((prev) => ({ ...prev, [batchCoverKey]: thumb }));
+          if (thumb) setPreviews((prev) => setLruPreviewEntry(prev, batchCoverKey, thumb));
         })
         .catch(() => {});
     }
@@ -579,12 +629,7 @@ export function InProgressView({
               requestedThumbnailsRef.current.add(itemKey);
               inFlightThumbnailsRef.current.delete(itemKey);
               if (thumb) {
-                setPreviews((prev) => ({
-                  ...prev,
-                  [itemKey]: thumb,
-                  [`${jobKey}:${item.id}`]: thumb,
-                  ...(item.outputPath ? { [`${jobKey}:${item.outputPath}`]: thumb } : {}),
-                }));
+                setPreviews((prev) => setLruPreviewEntry(prev, itemKey, thumb));
               }
               processNext();
             })
@@ -654,21 +699,15 @@ export function InProgressView({
       }
     }
 
-    // 3. Check historyItems for an exact file match by filename or title (never join onto an unrelated directory)
-    for (const hist of historyItems) {
-      if (!hist.exportPath) continue;
-      const histExport = cleanPath(hist.exportPath);
-      const histLower = histExport.toLowerCase();
-      const histBase = histExport.split(/[\\/]/).pop()?.toLowerCase();
-
-      // Direct match on filename
-      if (itemFilename && (histBase === itemFilename || histLower.endsWith("\\" + itemFilename) || histLower.endsWith("/" + itemFilename))) {
-        return histExport;
-      }
-      // Direct match on title if history is a file
-      if (hist.fileName && hist.fileName.toLowerCase() === itemTitle && /\.[a-zA-Z0-9]{2,5}$/.test(histExport)) {
-        return histExport;
-      }
+    // 3. Check pre-indexed historyItems for an exact file match by filename or title
+    if (itemFilename) {
+      const byBase = historyIndex.byBaseName.get(itemFilename);
+      if (byBase?.exportPath) return cleanPath(byBase.exportPath);
+    }
+    const byName = historyIndex.byFileName.get(itemTitle);
+    if (byName?.exportPath) {
+      const histExport = cleanPath(byName.exportPath);
+      if (/\.[a-zA-Z0-9]{2,5}$/.test(histExport)) return histExport;
     }
 
     // 4. Fallback to summary.outputDir or outputDir
@@ -701,8 +740,11 @@ export function InProgressView({
     return dir || undefined;
   }
 
-  async function openItemFile(item: InProgressItem) {
-    const fullPath = getItemFullPath(item);
+  const getItemFullPathRef = useRef(getItemFullPath);
+  getItemFullPathRef.current = getItemFullPath;
+
+  const openItemFile = useCallback(async (item: InProgressItem) => {
+    const fullPath = getItemFullPathRef.current(item);
     if (!fullPath) return;
     try {
       await bridge.openFile(fullPath);
@@ -710,10 +752,10 @@ export function InProgressView({
     } catch (err) {
       notifyAction("error", `Could not open file: ${err instanceof Error ? err.message : String(err)} (${fullPath})`);
     }
-  }
+  }, [onStatus]);
 
-  async function showItemInFolder(item: InProgressItem) {
-    const fullPath = getItemFullPath(item);
+  const showItemInFolder = useCallback(async (item: InProgressItem) => {
+    const fullPath = getItemFullPathRef.current(item);
     const dir = summary.outputDir || outputDir;
     const target = fullPath || dir;
     if (!target) return;
@@ -723,9 +765,10 @@ export function InProgressView({
     } catch (err) {
       notifyAction("error", `Could not open location: ${err instanceof Error ? err.message : String(err)} (${target})`);
     }
-  }
+  }, [summary.outputDir, outputDir, onStatus]);
 
-  async function deleteItemFile(item: InProgressItem) {
+  const deleteItemFileRef = useRef<(item: InProgressItem) => Promise<void>>(async () => {});
+  deleteItemFileRef.current = async (item: InProgressItem) => {
     const itemKey = scopedDeletedKey(item.id);
     if (deletingItemIds.has(itemKey)) return;
     const fullPath = getItemFullPath(item);
@@ -754,29 +797,30 @@ export function InProgressView({
         return next;
       });
     }
-  }
+  };
+  const deleteItemFile = useCallback((item: InProgressItem) => {
+    return deleteItemFileRef.current(item);
+  }, []);
 
   function getItemElapsedMs(item: InProgressItem): number | undefined {
     if (item.elapsedMs !== undefined) return item.elapsedMs;
     const full = getItemFullPath(item);
     if (full) {
       const key = full.replace(/\\/g, "/").toLowerCase();
-      if (conversionTimings[key]) return conversionTimings[key];
-      const fname = full.split(/[\\/]/).pop()?.toLowerCase();
+      const exactTiming = timingsIndex.byKey.get(key);
+      if (exactTiming !== undefined) return exactTiming;
+      const fname = key.split("/").pop();
       if (fname) {
-        for (const [k, v] of Object.entries(conversionTimings)) {
-          if (k.endsWith("/" + fname) || k === fname) return v;
-        }
+        const baseTiming = timingsIndex.byBaseName.get(fname);
+        if (baseTiming !== undefined) return baseTiming;
       }
-      const hist = historyItems.find(
-        (h) => h.exportPath && (h.exportPath === full || h.exportPath.replace(/\\/g, "/") === full.replace(/\\/g, "/"))
-      );
+      const hist = historyIndex.byExportPath.get(key);
       if (hist?.elapsedMs) return hist.elapsedMs;
     }
     return undefined;
   }
 
-  function handleContextMenu(e: React.MouseEvent, item: InProgressItem) {
+  const handleContextMenu = useCallback((e: React.MouseEvent, item: InProgressItem) => {
     e.preventDefault();
     e.stopPropagation();
     const menuWidth = 240;
@@ -784,7 +828,11 @@ export function InProgressView({
     const x = Math.min(e.clientX, window.innerWidth - menuWidth - 12);
     const y = Math.min(e.clientY, window.innerHeight - menuHeight - 12);
     setContextMenu({ x, y, item });
-  }
+  }, []);
+
+  const handleImageError = useCallback((url: string) => {
+    setFailedImages((prev) => (prev[url] ? prev : { ...prev, [url]: true }));
+  }, []);
 
   const rawProgress = isViewingLive && progress > 0
     ? Math.max(progress, summary.overallProgress)
@@ -906,8 +954,10 @@ export function InProgressView({
                 <img
                   src={batchCover}
                   alt=""
+                  loading="lazy"
+                  decoding="async"
                   referrerPolicy="no-referrer"
-                  onError={() => setFailedImages((prev) => ({ ...prev, [batchCover]: true }))}
+                  onError={() => handleImageError(batchCover)}
                   className="size-full object-cover"
                 />
               </div>
@@ -1149,7 +1199,7 @@ export function InProgressView({
                 elapsedMs={getItemElapsedMs(item)}
                 isDeleting={deletingItemIds.has(scopedDeletedKey(item.id))}
                 onContextMenu={handleContextMenu}
-                onImageError={(url) => setFailedImages((prev) => ({ ...prev, [url]: true }))}
+                onImageError={handleImageError}
                 onStatus={onStatus}
                 onOpen={openItemFile}
                 onShowInFolder={showItemInFolder}
@@ -1170,7 +1220,7 @@ export function InProgressView({
                 elapsedMs={getItemElapsedMs(item)}
                 isDeleting={deletingItemIds.has(scopedDeletedKey(item.id))}
                 onContextMenu={handleContextMenu}
-                onImageError={(url) => setFailedImages((prev) => ({ ...prev, [url]: true }))}
+                onImageError={handleImageError}
                 onStatus={onStatus}
                 onOpen={openItemFile}
                 onShowInFolder={showItemInFolder}

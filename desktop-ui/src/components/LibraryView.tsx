@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowLeft,
@@ -24,7 +24,6 @@ import {
   Video,
   XCircle,
 } from "lucide-react";
-import { motion } from "framer-motion";
 import type { ConversionHistoryItem, ConverterSettings, LibraryEntry } from "../bridge";
 import { bridge } from "../bridge";
 import { detectCategoryFromPath, formatBytes, formatElapsedMs } from "../options";
@@ -91,6 +90,153 @@ function mediaIcon(entry: LibraryEntry) {
   return <FileAudio size={17} />;
 }
 
+interface LibraryEntryRowProps {
+  entry: LibraryEntry;
+  preview?: string;
+  elapsed?: number;
+  isSelected: boolean;
+  showParent: boolean;
+  onSelect: (path: string) => void;
+  onNavigate: (path: string) => void;
+  onOpenFile: (path: string) => void;
+  onOpenPath: (path: string) => void;
+  onRemove: (entry: LibraryEntry) => void;
+  onDragFile: (event: React.DragEvent, entry: LibraryEntry) => void;
+  onContextMenu: (e: React.MouseEvent, entry: LibraryEntry) => void;
+  onRemovePreview: (path: string) => void;
+  onClearSelectedIfMatch: (path: string) => void;
+}
+
+const LibraryEntryRow = memo(function LibraryEntryRow({
+  entry,
+  preview,
+  elapsed,
+  isSelected,
+  showParent,
+  onSelect,
+  onNavigate,
+  onOpenFile,
+  onOpenPath,
+  onRemove,
+  onDragFile,
+  onContextMenu,
+  onRemovePreview,
+  onClearSelectedIfMatch,
+}: LibraryEntryRowProps) {
+  const metadata = isMetadataEntry(entry);
+  const details = entry.isDirectory
+    ? entry.mediaCount + " media item" + (entry.mediaCount === 1 ? "" : "s") + " - " + formatBytes(entry.totalBytes)
+    : entry.extension + " - " + formatBytes(entry.totalBytes);
+
+  return (
+    <div
+      draggable={!entry.isDirectory && !metadata}
+      onDragStartCapture={metadata ? undefined : (event) => onDragFile(event, entry)}
+      title={entry.isDirectory || metadata ? undefined : "Drag this file into another app"}
+      data-selected={isSelected}
+      onClick={() => {
+        onSelect(entry.path);
+        if (entry.isDirectory) {
+          onNavigate(entry.path);
+        }
+      }}
+      onDoubleClick={(event) => {
+        onSelect(entry.path);
+        if (entry.isDirectory || (event.target instanceof Element && event.target.closest("button"))) return;
+        onOpenFile(entry.path);
+      }}
+      onContextMenu={(e) => {
+        onSelect(entry.path);
+        onContextMenu(e, entry);
+      }}
+      className={`cv-auto converted-item-card group relative flex flex-wrap items-center gap-3 px-4 py-3 select-none cursor-pointer hover:scale-[1.002] active:scale-[0.998] ${
+        isSelected ? "is-last-clicked" : ""
+      }`}
+    >
+      <div className="grid size-12 shrink-0 place-items-center overflow-hidden rounded-xl border border-white/[0.07] bg-black/15 text-zinc-500">
+        {preview ? (
+          <img
+            src={preview}
+            alt=""
+            loading="lazy"
+            decoding="async"
+            draggable={false}
+            className="size-full object-cover"
+            onError={() => onRemovePreview(entry.path)}
+          />
+        ) : entry.isDirectory ? (
+          <Folder style={entry.isPlaylist ? { color: "var(--accent-color)" } : undefined} size={17} />
+        ) : (
+          mediaIcon(entry)
+        )}
+      </div>
+      <div className="min-w-0 flex-1">
+        <div className="truncate text-sm text-zinc-300 group-hover:text-white transition-colors">{entry.name}</div>
+        <div className="mt-1 text-[11px] text-zinc-600">
+          {details}
+          {entry.isPlaylist ? " - playlist" : ""}
+          {elapsed !== undefined ? ` - Converted in ${formatElapsedMs(elapsed)}` : ""}
+        </div>
+        {showParent && <div className="mt-1 truncate font-mono text-[10px] text-zinc-700">{parentPath(entry.path)}</div>}
+      </div>
+      {entry.isDirectory ? (
+        <button
+          type="button"
+          aria-label={"Open " + entry.name}
+          onClick={(e) => {
+            e.stopPropagation();
+            onSelect(entry.path);
+            onNavigate(entry.path);
+          }}
+          className="subtle-button flex items-center gap-1.5 px-3 py-1.5 text-xs transition-colors"
+        >
+          <FolderOpen className="size-3.5" style={{ color: "var(--accent-color)" }} /> Open
+        </button>
+      ) : (
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            aria-label={"Open " + entry.name}
+            onClick={(e) => {
+              e.stopPropagation();
+              onSelect(entry.path);
+              onOpenFile(entry.path);
+            }}
+            className="subtle-button flex items-center gap-1.5 px-3 py-1.5 text-xs transition-colors"
+          >
+            <Play className="size-3" style={{ color: "var(--accent-color)" }} /> Open
+          </button>
+          <button
+            type="button"
+            aria-label={"Show " + entry.name + " in folder"}
+            onClick={(e) => {
+              e.stopPropagation();
+              onSelect(entry.path);
+              onOpenPath(entry.path);
+            }}
+            className="subtle-button flex items-center gap-1.5 px-3 py-1.5 text-xs"
+          >
+            <FolderOpen className="size-3.5" /> Show file
+          </button>
+        </div>
+      )}
+      <button
+        type="button"
+        onClick={(e) => {
+          e.stopPropagation();
+          onClearSelectedIfMatch(entry.path);
+          onRemove(entry);
+        }}
+        className="grid size-8 place-items-center rounded-lg text-zinc-600 transition-colors hover:bg-red-500/10 hover:text-red-300"
+        aria-label={"Delete " + entry.name}
+        title={"Delete " + entry.name}
+      >
+        <Trash2 size={14} />
+      </button>
+    </div>
+  );
+});
+
 export function LibraryView({
   settings,
   onSettings,
@@ -131,14 +277,27 @@ export function LibraryView({
   const suppressClickUntil = useRef(0);
 
   const [copiedSourceId, setCopiedSourceId] = useState<string | null>(null);
+  const copiedSourceTimerRef = useRef<number | null>(null);
   const [lastClickedId, setLastClickedId] = useState<string | null>(null);
   const requestedRecentPreviews = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    return () => {
+      if (copiedSourceTimerRef.current !== null) {
+        window.clearTimeout(copiedSourceTimerRef.current);
+      }
+    };
+  }, []);
 
   function copySourcePath(id: string, source: string) {
     void navigator.clipboard.writeText(source);
     setCopiedSourceId(id);
-    setTimeout(() => {
+    if (copiedSourceTimerRef.current !== null) {
+      window.clearTimeout(copiedSourceTimerRef.current);
+    }
+    copiedSourceTimerRef.current = window.setTimeout(() => {
       setCopiedSourceId((current) => (current === id ? null : current));
+      copiedSourceTimerRef.current = null;
     }, 2000);
     onStatus("Copied source path to clipboard.");
   }
@@ -428,20 +587,57 @@ export function LibraryView({
 
   const confirmation = pendingActionCopy();
   const atRoot = pathKey(currentPath) === pathKey(root);
-  const visibleEntries = section === "recent"
-    ? pagedRecentEntries
-    : entries.filter((entry) => matchesMediaFilter(entry, mediaFilter));
+  const visibleEntries = useMemo(
+    () =>
+      section === "recent"
+        ? pagedRecentEntries
+        : entries.filter((entry) => matchesMediaFilter(entry, mediaFilter)),
+    [section, pagedRecentEntries, entries, mediaFilter],
+  );
   const visiblePreviews = section === "recent" ? recentPreviews : previews;
   const activeLoading = section === "recent" ? recentLoading : loading;
 
-  function removePreview(path: string) {
+  const removePreview = useCallback((path: string) => {
     const setPreview = section === "recent" ? setRecentPreviews : setPreviews;
     setPreview((current) => {
+      if (!(path in current)) return current;
       const next = { ...current };
       delete next[path];
       return next;
     });
-  }
+  }, [section]);
+
+  const handleRowSelect = useCallback((path: string) => {
+    setLastClickedId(path);
+  }, []);
+
+  const handleRowClearSelected = useCallback((path: string) => {
+    setLastClickedId((current) => (current === path ? null : current));
+  }, []);
+
+  const handleRowOpenFile = useCallback((path: string) => {
+    void openFile(path);
+  }, []);
+
+  const handleRowOpenPath = useCallback((path: string) => {
+    void openPath(path);
+  }, []);
+
+  const handleRowRemove = useCallback((entry: LibraryEntry) => {
+    remove(entry);
+  }, []);
+
+  const handleRowNavigate = useCallback((path: string) => {
+    navigate(path);
+  }, [root, onStatus]);
+
+  const handleRowDragFile = useCallback((event: React.DragEvent, entry: LibraryEntry) => {
+    dragFile(event, entry);
+  }, [onStatus]);
+
+  const handleRowContextMenu = useCallback((e: React.MouseEvent, entry: LibraryEntry) => {
+    handleContextMenu(e, entry);
+  }, []);
 
   return (
     <div
@@ -449,7 +645,7 @@ export function LibraryView({
       onClickCapture={preventClickAfterDragOut}
       onDropCapture={rejectLibraryDrop}
     >
-      <motion.div initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} className="flex flex-wrap items-end justify-between gap-4">
+      <div className="animate-fade-in flex flex-wrap items-end justify-between gap-4">
         <div>
           <div className="mono-label">Project library</div>
           <h1 className="mt-2 text-3xl font-semibold tracking-[-.04em] text-white">Converted media.</h1>
@@ -517,7 +713,7 @@ export function LibraryView({
             </button>
           )}
         </div>
-      </motion.div>
+      </div>
 
       {section !== "history" && (
         <section className="panel space-y-3 p-4">
@@ -567,13 +763,11 @@ export function LibraryView({
             const itemBytes = item.totalBytes ?? historySizes[item.id];
             const isSelected = lastClickedId === item.id;
             return (
-              <motion.div
+              <div
                 key={item.id}
-                initial={{ opacity: 0 }}
-                animate={{ opacity: 1 }}
                 data-selected={isSelected}
                 onClick={() => setLastClickedId(item.id)}
-                className={`converted-item-card space-y-2.5 p-4 cursor-pointer ${
+                className={`cv-auto converted-item-card space-y-2.5 p-4 cursor-pointer ${
                   isSelected ? "is-last-clicked" : ""
                 }`}
               >
@@ -760,7 +954,7 @@ export function LibraryView({
                     )}
                   </div>
                 </div>
-              </motion.div>
+              </div>
             );
           })}
           {totalHistoryPages > 1 && (
@@ -799,125 +993,25 @@ export function LibraryView({
       ) : (
         <section className="space-y-2">
           {!visibleEntries.length && <div className="panel py-14 text-center text-sm text-zinc-600">{activeLoading ? "Scanning converted media..." : section === "recent" ? "No recent conversions found in this library." : mediaFilter === "all" ? "No converted media found in this folder." : `No ${MEDIA_FILTERS.find((filter) => filter.id === mediaFilter)?.label.toLowerCase()} found in this folder.`}</div>}
-          {visibleEntries.slice(0, 500).map((entry) => {
-            const preview = visiblePreviews[entry.path];
-            const metadata = isMetadataEntry(entry);
-            const elapsed = entryElapsedMs(entry);
-            const details = entry.isDirectory
-              ? entry.mediaCount + " media item" + (entry.mediaCount === 1 ? "" : "s") + " - " + formatBytes(entry.totalBytes)
-              : entry.extension + " - " + formatBytes(entry.totalBytes);
-            const isSelected = lastClickedId === entry.path;
-            return (
-              <motion.div
-                key={entry.path}
-                draggable={!entry.isDirectory && !metadata}
-                onDragStartCapture={metadata ? undefined : (event) => dragFile(event, entry)}
-                title={entry.isDirectory || metadata ? undefined : "Drag this file into another app"}
-                initial={{ opacity: 0 }}
-                animate={{ opacity: 1 }}
-                whileHover={{ scale: 1.002 }}
-                whileTap={{ scale: 0.998 }}
-                data-selected={isSelected}
-                onClick={() => {
-                  setLastClickedId(entry.path);
-                  if (entry.isDirectory) {
-                    navigate(entry.path);
-                  }
-                }}
-                onDoubleClick={(event) => {
-                  setLastClickedId(entry.path);
-                  if (entry.isDirectory || (event.target instanceof Element && event.target.closest("button"))) return;
-                  void openFile(entry.path);
-                }}
-                onContextMenu={(e) => {
-                  setLastClickedId(entry.path);
-                  handleContextMenu(e, entry);
-                }}
-                className={`converted-item-card group relative flex flex-wrap items-center gap-3 px-4 py-3 select-none cursor-pointer ${
-                  isSelected ? "is-last-clicked" : ""
-                }`}
-              >
-                <div className="grid size-12 shrink-0 place-items-center overflow-hidden rounded-xl border border-white/[0.07] bg-black/15 text-zinc-500">
-                  {preview ? (
-                    <img
-                      src={preview}
-                      alt=""
-                      draggable={false}
-                      className="size-full object-cover"
-                      onError={() => removePreview(entry.path)}
-                    />
-                  ) : entry.isDirectory ? (
-                    <Folder style={entry.isPlaylist ? { color: "var(--accent-color)" } : undefined} size={17} />
-                  ) : (
-                    mediaIcon(entry)
-                  )}
-                </div>
-                <div className="min-w-0 flex-1">
-                  <div className="truncate text-sm text-zinc-300 group-hover:text-white transition-colors">{entry.name}</div>
-                  <div className="mt-1 text-[11px] text-zinc-600">
-                    {details}
-                    {entry.isPlaylist ? " - playlist" : ""}
-                    {elapsed !== undefined ? ` - Converted in ${formatElapsedMs(elapsed)}` : ""}
-                  </div>
-                  {section === "recent" && <div className="mt-1 truncate font-mono text-[10px] text-zinc-700">{parentPath(entry.path)}</div>}
-                </div>
-                {entry.isDirectory ? (
-                  <button
-                    type="button"
-                    aria-label={"Open " + entry.name}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setLastClickedId(entry.path);
-                      navigate(entry.path);
-                    }}
-                    className="subtle-button flex items-center gap-1.5 px-3 py-1.5 text-xs transition-colors"
-                  >
-                    <FolderOpen className="size-3.5" style={{ color: "var(--accent-color)" }} /> Open
-                  </button>
-                ) : (
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      aria-label={"Open " + entry.name}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setLastClickedId(entry.path);
-                        void openFile(entry.path);
-                      }}
-                      className="subtle-button flex items-center gap-1.5 px-3 py-1.5 text-xs transition-colors"
-                    >
-                      <Play className="size-3" style={{ color: "var(--accent-color)" }} /> Open
-                    </button>
-                    <button
-                      type="button"
-                      aria-label={"Show " + entry.name + " in folder"}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setLastClickedId(entry.path);
-                        void openPath(entry.path);
-                      }}
-                      className="subtle-button flex items-center gap-1.5 px-3 py-1.5 text-xs"
-                    >
-                      <FolderOpen className="size-3.5" /> Show file
-                    </button>
-                  </div>
-                )}
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    if (lastClickedId === entry.path) setLastClickedId(null);
-                    remove(entry);
-                  }}
-                  className="grid size-8 place-items-center rounded-lg text-zinc-600 transition-colors hover:bg-red-500/10 hover:text-red-300"
-                  aria-label={"Delete " + entry.name}
-                  title={"Delete " + entry.name}
-                >
-                  <Trash2 size={14} />
-                </button>
-              </motion.div>
-            );
-          })}
+          {visibleEntries.slice(0, 500).map((entry) => (
+            <LibraryEntryRow
+              key={entry.path}
+              entry={entry}
+              preview={visiblePreviews[entry.path]}
+              elapsed={entryElapsedMs(entry)}
+              isSelected={lastClickedId === entry.path}
+              showParent={section === "recent"}
+              onSelect={handleRowSelect}
+              onNavigate={handleRowNavigate}
+              onOpenFile={handleRowOpenFile}
+              onOpenPath={handleRowOpenPath}
+              onRemove={handleRowRemove}
+              onDragFile={handleRowDragFile}
+              onContextMenu={handleRowContextMenu}
+              onRemovePreview={removePreview}
+              onClearSelectedIfMatch={handleRowClearSelected}
+            />
+          ))}
           {section === "recent" && totalRecentPages > 1 && (
             <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/[0.08] bg-white/[0.025] px-4 py-3">
               <div className="text-xs text-zinc-400">
@@ -1064,18 +1158,14 @@ export function LibraryView({
       )}
 
       {pendingAction && confirmation && (
-        <motion.div
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          className="fixed inset-0 z-[80] grid place-items-center bg-black/70 p-4 backdrop-blur-sm"
+        <div
+          className="animate-fade-in fixed inset-0 z-[80] grid place-items-center bg-black/70 p-4 backdrop-blur-sm"
           role="presentation"
           onMouseDown={(event) => {
             if (event.target === event.currentTarget) setPendingAction(null);
           }}
         >
-          <motion.div
-            initial={{ opacity: 0, y: 8, scale: 0.98 }}
-            animate={{ opacity: 1, y: 0, scale: 1 }}
+          <div
             role="dialog"
             aria-modal="true"
             aria-labelledby="library-confirm-title"
@@ -1100,8 +1190,8 @@ export function LibraryView({
                 {confirmation.confirm}
               </button>
             </div>
-          </motion.div>
-        </motion.div>
+          </div>
+        </div>
       )}
     </div>
   );

@@ -450,14 +450,20 @@ def resolve_facebook_canonical_url(url: str, session: Optional[requests.Session]
 resolve_facebook_share_url = resolve_facebook_canonical_url
 
 
-def _extract_balanced_json(text: str, start_char: str = "{", end_char: str = "}") -> Optional[str]:
-    """Extract a complete balanced JSON object or array from the start of text."""
-    if not text or text[0] != start_char:
+def _extract_balanced_json(
+    text: str,
+    start_char: str = "{",
+    end_char: str = "}",
+    start: int = 0,
+) -> Optional[str]:
+    """Extract a complete balanced JSON object or array starting at offset `start`."""
+    if not text or start < 0 or start >= len(text) or text[start] != start_char:
         return None
     depth = 0
     in_string = False
     escape = False
-    for i, ch in enumerate(text):
+    for i in range(start, len(text)):
+        ch = text[i]
         if escape:
             escape = False
             continue
@@ -473,7 +479,7 @@ def _extract_balanced_json(text: str, start_char: str = "{", end_char: str = "}"
             elif ch == end_char:
                 depth -= 1
                 if depth == 0:
-                    return text[:i + 1]
+                    return text[start:i + 1]
     return None
 
 
@@ -532,10 +538,9 @@ def _resolve_facebook_pagination_query(html: str, session: requests.Session) -> 
         r'"refs"\s*:\s*\[[^\]]*(?:CometPhotoAlbumQueryRelayPreloader|ProfileCometLegacyAlbumViewRootQueryRelayPreloader)[^\]]*\]\s*,\s*"url"\s*:\s*"(https:[^"]+)"',
         html,
     )
-    all_candidate_urls = list(dict.fromkeys(
-        [u.replace(r"\/", "/") for u in bundle_matches if ".js" in u] +
-        [u for u in script_urls if ".js" in u]
-    ))
+    preloader_urls = [u.replace(r"\/", "/") for u in bundle_matches if ".js" in u]
+    fallback_urls = [u for u in script_urls if ".js" in u and u not in preloader_urls][:8]
+    all_candidate_urls = list(dict.fromkeys(preloader_urls + fallback_urls))
     for bundle_url in all_candidate_urls:
         try:
             parsed_bundle = urllib.parse.urlparse(bundle_url)
@@ -548,15 +553,20 @@ def _resolve_facebook_pagination_query(html: str, session: requests.Session) -> 
             ):
                 continue
             resp = session.get(bundle_url, timeout=(4, 8))
-            if resp.status_code == 200:
-                for q_name in candidate_queries:
-                    m = re.search(
-                        rf'{re.escape(q_name)}_facebookRelayOperation[^{{]*?\{{[^}}]*?"(\d{{15,}})"\}}',
-                        resp.text,
-                    )
-                    if m:
-                        _CACHED_FB_PAGINATION[preferred_query] = (q_name, m.group(1))
-                        return q_name, m.group(1)
+            try:
+                if resp.status_code == 200:
+                    for q_name in candidate_queries:
+                        m = re.search(
+                            rf'{re.escape(q_name)}_facebookRelayOperation[^{{]*?\{{[^}}]*?"(\d{{15,}})"\}}',
+                            resp.text,
+                        )
+                        if m:
+                            _CACHED_FB_PAGINATION[preferred_query] = (q_name, m.group(1))
+                            return q_name, m.group(1)
+            finally:
+                close_resp = getattr(resp, "close", None)
+                if callable(close_resp):
+                    close_resp()
         except Exception:
             continue
 
@@ -746,6 +756,7 @@ def _fetch_facebook_manifest_with_session(
     found_browser: Optional[str] = None,
     report: Optional[Callable[[float, str], None]] = None,
     abort_event: Optional[Any] = None,
+    _url_resolved: bool = False,
 ) -> Optional[dict[str, Any]]:
     """Internal helper to fetch and parse Facebook post/album HTML using a configured session."""
     requests = _get_requests()
@@ -763,7 +774,8 @@ def _fetch_facebook_manifest_with_session(
         except Exception:
             pass
 
-    url = resolve_facebook_share_url(url, session)
+    if not _url_resolved:
+        url = resolve_facebook_share_url(url, session)
 
     session.headers.update({
         "User-Agent": (
@@ -900,6 +912,7 @@ def _fetch_facebook_manifest_with_session(
 
     # Find scoped JSON blocks belonging specifically to the target post
     target_blocks: list[str] = []
+    seen_blocks: set[str] = set()
     if target_post_id:
         for m in re.finditer(re.escape(target_post_id), html, re.IGNORECASE):
             pos = m.start()
@@ -918,8 +931,9 @@ def _fetch_facebook_manifest_with_session(
             if story_start != -1:
                 brace_pos = html.rfind('{', max(0, story_start - 200), story_start + 1)
                 if brace_pos != -1:
-                    json_str = _extract_balanced_json(html[brace_pos:], '{', '}')
-                    if json_str and (target_post_id in json_str or target_post_id.lower() in json_str.lower()) and json_str not in target_blocks:
+                    json_str = _extract_balanced_json(html, '{', '}', start=brace_pos)
+                    if json_str and (target_post_id in json_str or target_post_id.lower() in json_str.lower()) and json_str not in seen_blocks:
+                        seen_blocks.add(json_str)
                         target_blocks.append(json_str)
 
     # Refine title if target post has a specific author or message
@@ -984,7 +998,7 @@ def _fetch_facebook_manifest_with_session(
 
     for b in scoped_search_blocks:
         for m in re.finditer(r'"all_subattachments"\s*:\s*(\{)', b):
-            obj_str = _extract_balanced_json(b[m.start(1):], "{", "}")
+            obj_str = _extract_balanced_json(b, "{", "}", start=m.start(1))
             if not obj_str:
                 continue
             try:
@@ -1061,7 +1075,7 @@ def _fetch_facebook_manifest_with_session(
                         title = sanitize_filename(album_title_m.group(1), max_length=60)
 
                 start_pos = edges_match.start(1)
-                arr_str = _extract_balanced_json(album_html[start_pos:], "[", "]")
+                arr_str = _extract_balanced_json(album_html, "[", "]", start=start_pos)
                 if arr_str:
                     try:
                         edges = json.loads(arr_str)
@@ -1216,7 +1230,7 @@ def _fetch_facebook_manifest_with_session(
         for b in scoped_search_blocks:
             for m in re.finditer(r'"all_subattachments"\s*:\s*(\{)', b):
                 start_pos = m.start(1)
-                obj_str = _extract_balanced_json(b[start_pos:], "{", "}")
+                obj_str = _extract_balanced_json(b, "{", "}", start=start_pos)
                 if obj_str:
                     try:
                         data = json.loads(obj_str)
@@ -1242,7 +1256,7 @@ def _fetch_facebook_manifest_with_session(
         for b in scoped_search_blocks:
             for m in re.finditer(r'"attachments"\s*:\s*(\[)', b):
                 start_pos = m.start(1)
-                arr_str = _extract_balanced_json(b[start_pos:], "[", "]")
+                arr_str = _extract_balanced_json(b, "[", "]", start=start_pos)
                 if arr_str:
                     try:
                         attachments = json.loads(arr_str)
@@ -1273,7 +1287,7 @@ def _fetch_facebook_manifest_with_session(
         for b in scoped_search_blocks:
             for m in re.finditer(r'"attachment"\s*:\s*(\{)', b):
                 start_pos = m.start(1)
-                obj_str = _extract_balanced_json(b[start_pos:], "{", "}")
+                obj_str = _extract_balanced_json(b, "{", "}", start=start_pos)
                 if obj_str:
                     try:
                         att_data = json.loads(obj_str)
@@ -1463,7 +1477,7 @@ def fetch_facebook_manifest(
         try:
             report(0.04, "Connecting to Facebook via guest session...")
             return _fetch_facebook_manifest_with_session(
-                guest_session, url, found_browser=None, report=report, abort_event=abort_event
+                guest_session, url, found_browser=None, report=report, abort_event=abort_event, _url_resolved=True
             )
         finally:
             _close_session(guest_session)
@@ -1491,7 +1505,7 @@ def fetch_facebook_manifest(
                 if "facebook.com" in getattr(c, "domain", ""):
                     warm_session.cookies.set(c.name, c.value, domain=c.domain, path=c.path)
             warm_manifest = _fetch_facebook_manifest_with_session(
-                warm_session, url, found_browser=cached_browser, report=report, abort_event=abort_event
+                warm_session, url, found_browser=cached_browser, report=report, abort_event=abort_event, _url_resolved=True
             )
             if warm_manifest:
                 with _FB_SESSION_LOCK:
@@ -1517,7 +1531,7 @@ def fetch_facebook_manifest(
         try:
             report(0.04, "Connecting to Facebook via guest session...")
             guest_manifest = _fetch_facebook_manifest_with_session(
-                guest_session, url, found_browser=None, report=report, abort_event=abort_event
+                guest_session, url, found_browser=None, report=report, abort_event=abort_event, _url_resolved=True
             )
             if guest_manifest:
                 return guest_manifest
@@ -1603,7 +1617,7 @@ def fetch_facebook_manifest(
             report(0.06, "Connecting to Facebook via guest session...")
 
         manifest = _fetch_facebook_manifest_with_session(
-            session, url, found_browser=found_browser, report=report, abort_event=abort_event
+            session, url, found_browser=found_browser, report=report, abort_event=abort_event, _url_resolved=True
         )
     finally:
         _close_session(session)
@@ -1612,7 +1626,7 @@ def fetch_facebook_manifest(
         guest_session = requests.Session()
         try:
             manifest = _fetch_facebook_manifest_with_session(
-                guest_session, url, found_browser=None, report=report, abort_event=abort_event
+                guest_session, url, found_browser=None, report=report, abort_event=abort_event, _url_resolved=True
             )
         finally:
             _close_session(guest_session)

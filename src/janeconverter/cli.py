@@ -79,7 +79,6 @@ from .paths import DEFAULT_CONVERTED_DIR, DEFAULT_TEMP_DIR, clean_windows_path, 
 from .auth import normalize_browser_session
 from .browser_session_fallback import BrowserSessionError
 from .extraction_recovery import classify_extraction, ExtractionCategory, humanize_extraction_error
-from .hardware_snapshot import get_hardware_snapshot
 
 # Heavy extractor, catalog, converter, updater, and social-capture modules are
 # imported lazily so utility commands and local-only conversions avoid loading
@@ -113,6 +112,7 @@ _LAZY_EXPORTS: Dict[str, tuple[str, str]] = {
     "fetch_instagram_manifest": (".social_photo_capture", "fetch_instagram_manifest"),
     "is_twitter_post_url": (".social_photo_capture", "is_twitter_post_url"),
     "fetch_twitter_manifest": (".social_photo_capture", "fetch_twitter_manifest"),
+    "get_hardware_snapshot": (".hardware_snapshot", "get_hardware_snapshot"),
 }
 
 
@@ -380,7 +380,7 @@ def process_conversion(
     if abort_event and abort_event.is_set():
         raise KeyboardInterrupt("Conversion aborted by user.")
 
-    _load_runtime_dependencies()
+    _load_lazy_names("is_ephemeral_story_url")
 
     if is_ephemeral_story_url(source) and not allow_ephemeral_stories:
         raise RuntimeError(
@@ -428,29 +428,40 @@ def process_conversion(
     )
     is_image_target = target_format in SUPPORTED_IMAGE_FORMATS
     skip_fb_photo_capture = is_video_target or target_format in SUPPORTED_AUDIO_FORMATS
+    source_lower = str(source or "").lower()
 
-    if facebook_photo_manifest is None and is_facebook_post_url(source) and not skip_fb_photo_capture:
-        try:
-            report(0.02, "Reading Facebook album / post...")
-            fb_browser = auth_browser if auth_browser and auth_browser.lower() not in ("none", "disabled", "off", "false") else "guest"
-            fb_manifest = fetch_facebook_manifest(
-                source,
-                browser=fb_browser,
-                progress_callback=report,
-                abort_event=abort_event,
+    check_facebook = (
+        facebook_photo_manifest is not None
+        or "is_facebook_post_url" in globals()
+        or "facebook" in source_lower
+        or "fb.watch" in source_lower
+    )
+    if check_facebook:
+        _load_lazy_names("is_facebook_post_url")
+        if facebook_photo_manifest is None and is_facebook_post_url(source) and not skip_fb_photo_capture:
+            _load_lazy_names("fetch_facebook_manifest")
+            try:
+                report(0.02, "Reading Facebook album / post...")
+                fb_browser = auth_browser if auth_browser and auth_browser.lower() not in ("none", "disabled", "off", "false") else "guest"
+                fb_manifest = fetch_facebook_manifest(
+                    source,
+                    browser=fb_browser,
+                    progress_callback=report,
+                    abort_event=abort_event,
+                )
+                if fb_manifest and fb_manifest.get("photos"):
+                    facebook_photo_manifest = fb_manifest
+            except Exception as fb_err:
+                report(0.05, f"Facebook browser session bypassed ({type(fb_err).__name__}). Proceeding to standard stream extractor...")
+
+        if facebook_photo_manifest is None and is_facebook_post_url(source) and is_image_target:
+            raise RuntimeError(
+                "Could not extract photos from this Facebook post or profile. "
+                "If this content requires a logged-in account, enable browser session access in Settings."
             )
-            if fb_manifest and fb_manifest.get("photos"):
-                facebook_photo_manifest = fb_manifest
-        except Exception as fb_err:
-            report(0.05, f"Facebook browser session bypassed ({type(fb_err).__name__}). Proceeding to standard stream extractor...")
-
-    if facebook_photo_manifest is None and is_facebook_post_url(source) and is_image_target:
-        raise RuntimeError(
-            "Could not extract photos from this Facebook post or profile. "
-            "If this content requires a logged-in account, enable browser session access in Settings."
-        )
 
     if facebook_photo_manifest is not None:
+        _load_lazy_names("download_facebook_photo_manifest")
         photo_format = target_format if is_image_target else None
         photo_folder = media_library_folder(output_dir, photo_format or "source", "facebook", "Images")
         album = download_facebook_photo_manifest(
@@ -469,51 +480,72 @@ def process_conversion(
         return album["folder_path"]
 
     if social_photo_manifest is None and (
-        is_pinterest_collection_url(source) or is_pinterest_pin_url(source)
+        "is_pinterest_collection_url" in globals()
+        or "is_pinterest_pin_url" in globals()
+        or "pinterest" in source_lower
+        or "pin.it" in source_lower
     ):
-        try:
-            report(0.02, "Reading Pinterest media via browser session...")
-            pin_manifest = fetch_pinterest_collection_manifest(
-                source,
-                browser=auth_browser,
-                progress_callback=report,
-            )
-            if pin_manifest and pin_manifest.get("media_kind") != "video":
-                social_photo_manifest = pin_manifest
-        except Exception as pin_err:
-            report(0.05, f"Pinterest direct API bypassed ({type(pin_err).__name__}). Proceeding to standard stream extractor...")
+        _load_lazy_names("is_pinterest_collection_url", "is_pinterest_pin_url")
+        if is_pinterest_collection_url(source) or is_pinterest_pin_url(source):
+            _load_lazy_names("fetch_pinterest_collection_manifest")
+            try:
+                report(0.02, "Reading Pinterest media via browser session...")
+                pin_manifest = fetch_pinterest_collection_manifest(
+                    source,
+                    browser=auth_browser,
+                    progress_callback=report,
+                )
+                if pin_manifest and pin_manifest.get("media_kind") != "video":
+                    social_photo_manifest = pin_manifest
+            except Exception as pin_err:
+                report(0.05, f"Pinterest direct API bypassed ({type(pin_err).__name__}). Proceeding to standard stream extractor...")
 
-    if social_photo_manifest is None and is_instagram_post_url(source):
-        try:
-            report(0.02, "Reading Instagram post via browser session API...")
-            ig_manifest = fetch_instagram_manifest(
-                source,
-                browser=auth_browser,
-                progress_callback=report,
-            )
-            if ig_manifest and ig_manifest.get("photos"):
-                social_photo_manifest = ig_manifest
-        except Exception as ig_err:
-            report(0.05, f"Instagram direct API bypassed ({type(ig_err).__name__}). Proceeding to standard stream extractor...")
+    if social_photo_manifest is None and (
+        "is_instagram_post_url" in globals()
+        or "instagram" in source_lower
+        or "instagr.am" in source_lower
+    ):
+        _load_lazy_names("is_instagram_post_url")
+        if is_instagram_post_url(source):
+            _load_lazy_names("fetch_instagram_manifest")
+            try:
+                report(0.02, "Reading Instagram post via browser session API...")
+                ig_manifest = fetch_instagram_manifest(
+                    source,
+                    browser=auth_browser,
+                    progress_callback=report,
+                )
+                if ig_manifest and ig_manifest.get("photos"):
+                    social_photo_manifest = ig_manifest
+            except Exception as ig_err:
+                report(0.05, f"Instagram direct API bypassed ({type(ig_err).__name__}). Proceeding to standard stream extractor...")
 
-    if social_photo_manifest is None and is_twitter_post_url(source):
-        try:
-            report(0.02, "Reading X/Twitter post metadata...")
-            tw_manifest = fetch_twitter_manifest(
-                source,
-                browser=auth_browser,
-                progress_callback=report,
-            )
-            if tw_manifest and tw_manifest.get("photos"):
-                social_photo_manifest = tw_manifest
-            elif tw_manifest and tw_manifest.get("media_kind") == "video":
-                report(0.05, "This X/Twitter post contains video. Proceeding to standard stream extractor...")
-                if tw_manifest.get("browser") and (not auth_browser or str(auth_browser).lower() in ("none", "auto", "default")):
-                    auth_browser = tw_manifest["browser"]
-        except Exception as tw_err:
-            report(0.05, f"X/Twitter direct extraction bypassed ({type(tw_err).__name__}). Proceeding to standard stream extractor...")
+    if social_photo_manifest is None and (
+        "is_twitter_post_url" in globals()
+        or "twitter" in source_lower
+        or "x.com" in source_lower
+    ):
+        _load_lazy_names("is_twitter_post_url")
+        if is_twitter_post_url(source):
+            _load_lazy_names("fetch_twitter_manifest")
+            try:
+                report(0.02, "Reading X/Twitter post metadata...")
+                tw_manifest = fetch_twitter_manifest(
+                    source,
+                    browser=auth_browser,
+                    progress_callback=report,
+                )
+                if tw_manifest and tw_manifest.get("photos"):
+                    social_photo_manifest = tw_manifest
+                elif tw_manifest and tw_manifest.get("media_kind") == "video":
+                    report(0.05, "This X/Twitter post contains video. Proceeding to standard stream extractor...")
+                    if tw_manifest.get("browser") and (not auth_browser or str(auth_browser).lower() in ("none", "auto", "default")):
+                        auth_browser = tw_manifest["browser"]
+            except Exception as tw_err:
+                report(0.05, f"X/Twitter direct extraction bypassed ({type(tw_err).__name__}). Proceeding to standard stream extractor...")
 
     if social_photo_manifest is not None:
+        _load_lazy_names("SOCIAL_PHOTO_MEDIA_HOSTS", "download_social_photo_manifest")
         platform = social_photo_manifest.get("platform")
         source_type = platform if platform in SOCIAL_PHOTO_MEDIA_HOSTS else "other"
         photo_format = target_format if is_image_target else None
@@ -536,7 +568,12 @@ def process_conversion(
     work_dir = os.path.join(DEFAULT_TEMP_DIR, f"job_{job_id}")
     os.makedirs(work_dir, exist_ok=True)
 
-    enc_info = get_best_hardware_encoder() if (active_gpu and target_format in HARDWARE_VIDEO_FORMATS) else {"has_gpu": False}
+    _load_lazy_names("is_url", "sanitize_filename", "format_duration", "fetch_media_stream", "convert_media")
+    if active_gpu and target_format in HARDWARE_VIDEO_FORMATS:
+        _load_lazy_names("get_best_hardware_encoder")
+        enc_info = get_best_hardware_encoder()
+    else:
+        enc_info = {"has_gpu": False}
     gpu_desc = f"{enc_info['short_name']} ({enc_info['encoder_label']})" if active_gpu and enc_info.get("has_gpu") else "CPU Multi-Core"
 
     print("=" * 60)
@@ -913,7 +950,17 @@ def process_playlist_conversion(
     """
     if abort_event and abort_event.is_set():
         raise KeyboardInterrupt("Playlist conversion aborted by user.")
-    _load_runtime_dependencies()
+    _load_lazy_names(
+        "is_url",
+        "sanitize_filename",
+        "format_duration",
+        "fetch_media_stream",
+        "convert_media",
+        "resolve_entry_thumbnail",
+        "identify_source_type",
+    )
+    if save_cover_art:
+        _load_lazy_names("download_and_convert_thumbnail")
     target_format = target_format.lower().strip(".")
 
     if check_updates:
@@ -969,7 +1016,11 @@ def process_playlist_conversion(
             print(f"[*] Adaptive Engine: Rate-sensitive {reason} detected. Adapting to safe sequential execution to prevent session throttling.", flush=True)
             worker_count = 1
 
-    enc_info = get_best_hardware_encoder() if (active_gpu and target_format in HARDWARE_VIDEO_FORMATS) else {"has_gpu": False}
+    if active_gpu and target_format in HARDWARE_VIDEO_FORMATS:
+        _load_lazy_names("get_best_hardware_encoder")
+        enc_info = get_best_hardware_encoder()
+    else:
+        enc_info = {"has_gpu": False}
     gpu_desc = f"{enc_info['short_name']} ({enc_info['encoder_label']})" if active_gpu and enc_info.get("has_gpu") else "CPU Multi-Core"
 
     print("=" * 60)
@@ -1963,7 +2014,8 @@ def main():
             sys.exit(1)
         return
     if args.compatibility_info:
-        from yt_dlp.version import __version__ as extractor_version
+        from .engine_override import get_active_yt_dlp_version
+        extractor_version = get_active_yt_dlp_version() or "unknown"
         print(json.dumps({"applicationVersion": __version__, "bridgeProtocol": 2, "extractorVersion": extractor_version,
                           "captureValidation": True, "automaticBrowserSession": True}))
         return
@@ -1974,6 +2026,7 @@ def main():
     if args.hardware_snapshot_json:
         if not args.hardware_target_pid or args.hardware_target_pid < 1:
             parser.error("A valid target process is required for hardware telemetry.")
+        from .hardware_snapshot import get_hardware_snapshot
         print(json.dumps(get_hardware_snapshot(args.hardware_target_pid)))
         return
 
@@ -2065,7 +2118,7 @@ def main():
     if not args.source:
         parser.error("the following arguments are required: --source/-s")
     _reject_renderware_source_misuse(args, parser)
-    _load_runtime_dependencies()
+    _load_lazy_names("is_url")
     args.format, args.bitrate = validate_cli_args(args, parser)
 
     if args.list_playlist and not is_url(args.source):
@@ -2091,6 +2144,7 @@ def main():
     args.browser_session = normalize_browser_session(args.browser_session)
 
     if args.list_playlist:
+        _load_lazy_names("fetch_playlist_entries")
         pdata = fetch_playlist_entries(
             args.source,
             auth_browser=args.browser_session,
@@ -2110,7 +2164,10 @@ def main():
             ))
         return
 
+    if not args.playlist:
+        _load_lazy_names("is_playlist_url")
     if args.playlist or is_playlist_url(args.source):
+        _load_lazy_names("fetch_playlist_entries")
         print("[*] Detected playlist source. Fetching items...")
         pdata = fetch_playlist_entries(
             args.source,

@@ -196,10 +196,32 @@ def has_soxr_support() -> bool:
     with _soxr_lock:
         if _soxr_supported is not None:
             return _soxr_supported
+        ffmpeg_bin = get_ffmpeg_binary()
+        cache_path = None
+        cache_key = None
+        try:
+            from .hardware import (
+                _ffmpeg_fingerprint,
+                _lookup_hw_disk_cache,
+                _resolve_hw_cache_path,
+                _store_hw_disk_cache_entry,
+            )
+
+            fingerprint = _ffmpeg_fingerprint(ffmpeg_bin)
+            cache_path = _resolve_hw_cache_path()
+            if fingerprint and cache_path:
+                cache_key = f"{fingerprint}|soxr"
+                cached = _lookup_hw_disk_cache(cache_path, cache_key, time.time())
+                if cached is not None:
+                    _soxr_supported = cached
+                    return cached
+        except Exception:
+            cache_path = None
+            cache_key = None
         try:
             no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             res = subprocess.run(
-                [get_ffmpeg_binary(), "-f", "lavfi", "-i", "sine=duration=0.05",
+                [ffmpeg_bin, "-f", "lavfi", "-i", "sine=duration=0.05",
                  "-af", "aresample=resampler=soxr:precision=28", "-f", "null", "-"],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -208,6 +230,11 @@ def has_soxr_support() -> bool:
             _soxr_supported = (res.returncode == 0)
         except Exception:
             _soxr_supported = False
+        if cache_path and cache_key:
+            try:
+                _store_hw_disk_cache_entry(cache_path, cache_key, _soxr_supported, time.time())
+            except Exception:
+                pass
         return _soxr_supported
 
 

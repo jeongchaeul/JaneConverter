@@ -225,7 +225,62 @@ fn clean_profile_directory_delayed(path: PathBuf, prefix: &'static str) {
         });
 }
 
+fn schedule_expiry(delay: Duration, task: impl FnOnce() + Send + 'static) {
+    type ExpiryQueue = (
+        Mutex<(Vec<(Instant, Box<dyn FnOnce() + Send>)>, bool)>,
+        std::sync::Condvar,
+    );
+    static QUEUE: std::sync::OnceLock<ExpiryQueue> = std::sync::OnceLock::new();
+    let (mutex, condvar) =
+        QUEUE.get_or_init(|| (Mutex::new((Vec::new(), false)), std::sync::Condvar::new()));
+    let deadline = Instant::now() + delay;
+    let should_spawn = {
+        let Ok(mut guard) = mutex.lock() else {
+            return;
+        };
+        guard.0.push((deadline, Box::new(task)));
+        guard.0.sort_by_key(|(at, _)| *at);
+        let spawn = !guard.1;
+        guard.1 = true;
+        condvar.notify_one();
+        spawn
+    };
+    if should_spawn {
+        let _ = std::thread::Builder::new()
+            .name("jane-capture-expiry".into())
+            .spawn(move || loop {
+                let (mutex, condvar) = QUEUE.get().unwrap();
+                let ready = {
+                    let Ok(mut guard) = mutex.lock() else {
+                        return;
+                    };
+                    loop {
+                        let now = Instant::now();
+                        if guard.0.first().is_some_and(|(at, _)| *at <= now) {
+                            break guard.0.remove(0).1;
+                        }
+                        if let Some((next_at, _)) = guard.0.first() {
+                            let wait = next_at.saturating_duration_since(now);
+                            let (next_guard, _) = match condvar.wait_timeout(guard, wait) {
+                                Ok(pair) => pair,
+                                Err(_) => return,
+                            };
+                            guard = next_guard;
+                        } else {
+                            guard.1 = false;
+                            return;
+                        }
+                    }
+                };
+                ready();
+            });
+    }
+}
+
 fn clean_facebook_capture_profile(path: &Path) {
+    if path.file_name().and_then(|value| value.to_str()) == Some("JaneConverter-guest-webview") {
+        return;
+    }
     clean_profile_directory_delayed(path.to_path_buf(), "JaneConverter-facebook-");
 }
 
@@ -280,6 +335,7 @@ fn try_fast_facebook_guest_probe(
     paths::prepare_command(&mut command);
 
     let mut child = command.spawn().ok()?;
+    crate::process::register_child_process(&child);
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
@@ -306,8 +362,8 @@ fn try_fast_facebook_guest_probe(
 
     let stdout_handle = std::thread::spawn(move || {
         let mut buf = Vec::new();
-        if let Some(mut pipe) = stdout_pipe {
-            let _ = pipe.read_to_end(&mut buf);
+        if let Some(pipe) = stdout_pipe {
+            let _ = pipe.take(4 * 1024 * 1024).read_to_end(&mut buf);
         }
         buf
     });
@@ -412,36 +468,31 @@ fn try_fast_facebook_guest_probe(
     ))
 }
 
-pub fn sweep_stale_webview_profiles() {
-    let _ = std::thread::Builder::new()
-        .name("jane-sweep-profiles".into())
-        .spawn(|| {
-            let temp = std::env::temp_dir();
-            let Ok(entries) = fs::read_dir(&temp) else {
-                return;
-            };
-            let max_age = Duration::from_secs(15 * 60);
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if name.starts_with("JaneConverter-facebook-")
-                    || name.starts_with("JaneConverter-social-")
-                {
-                    let path = entry.path();
-                    if let Ok(metadata) = fs::symlink_metadata(&path) {
-                        if metadata.file_type().is_dir() && !metadata.file_type().is_symlink() {
-                            let is_stale = metadata
-                                .modified()
-                                .ok()
-                                .and_then(|m| m.elapsed().ok())
-                                .is_some_and(|elapsed| elapsed > max_age);
-                            if is_stale {
-                                let _ = fs::remove_dir_all(&path);
-                            }
-                        }
+pub fn sweep_stale_webview_profiles_sync() {
+    let temp = std::env::temp_dir();
+    let Ok(entries) = fs::read_dir(&temp) else {
+        return;
+    };
+    let max_age = Duration::from_secs(15 * 60);
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with("JaneConverter-facebook-") || name.starts_with("JaneConverter-social-")
+        {
+            let path = entry.path();
+            if let Ok(metadata) = fs::symlink_metadata(&path) {
+                if metadata.file_type().is_dir() && !metadata.file_type().is_symlink() {
+                    let is_stale = metadata
+                        .modified()
+                        .ok()
+                        .and_then(|m| m.elapsed().ok())
+                        .is_some_and(|elapsed| elapsed > max_age);
+                    if is_stale {
+                        let _ = fs::remove_dir_all(&path);
                     }
                 }
             }
-        });
+        }
+    }
 }
 
 #[tauri::command]
@@ -523,8 +574,7 @@ pub async fn capture_facebook_album(
                     );
                 let manifests = Arc::clone(&state.facebook_manifests);
                 let expiry_capture_id = capture_id;
-                std::thread::spawn(move || {
-                    std::thread::sleep(Duration::from_secs(600));
+                schedule_expiry(Duration::from_secs(600), move || {
                     if let Ok(mut values) = manifests.lock() {
                         let is_expired =
                             values
@@ -570,6 +620,7 @@ pub async fn capture_facebook_album(
         .inner_size(940.0, 700.0)
         .visible(false)
         .incognito(true)
+        .additional_browser_args(crate::LEAN_WEBVIEW_ARGS)
         .data_directory(profile.clone())
         .initialization_script(&initial_script)
         .on_navigation(|url| facebook_capture::is_facebook_navigation(url.as_str()))
@@ -777,8 +828,7 @@ pub async fn capture_facebook_album(
             let captures = Arc::clone(&state.facebook_captures);
             let manifests = Arc::clone(&state.facebook_manifests);
             let expiry_capture_id = capture_id;
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_secs(600));
+            schedule_expiry(Duration::from_secs(600), move || {
                 let expired = captures.lock().ok().and_then(|mut sessions| {
                     let is_expired = sessions.get(&expiry_capture_id).is_some_and(|session| {
                         session.created.elapsed() >= Duration::from_secs(600)
@@ -793,7 +843,15 @@ pub async fn capture_facebook_album(
                     clean_facebook_capture_profile(&session.profile);
                 }
                 if let Ok(mut values) = manifests.lock() {
-                    values.remove(&expiry_capture_id);
+                    let is_expired =
+                        values
+                            .get(&expiry_capture_id)
+                            .is_some_and(|(_, _, created)| {
+                                created.elapsed() >= Duration::from_secs(600)
+                            });
+                    if is_expired {
+                        values.remove(&expiry_capture_id);
+                    }
                 }
             });
             Ok(result)
@@ -895,6 +953,7 @@ pub async fn capture_social_post_photos(
         .inner_size(940.0, 700.0)
         .visible(false)
         .incognito(true)
+        .additional_browser_args(crate::LEAN_WEBVIEW_ARGS)
         .data_directory(profile.clone())
         .initialization_script(&initial_script)
         .on_navigation(move |url| {
@@ -1066,13 +1125,28 @@ pub async fn capture_social_post_photos(
                 .lock()
                 .map_err(|_| "The public photo manifest registry is unavailable.")?
                 .insert(
-                    capture_id,
+                    capture_id.clone(),
                     (
                         source.trim().to_string(),
                         manifest,
                         std::time::Instant::now(),
                     ),
                 );
+            let manifests = Arc::clone(&state.social_manifests);
+            let expiry_capture_id = capture_id;
+            schedule_expiry(Duration::from_secs(600), move || {
+                if let Ok(mut values) = manifests.lock() {
+                    let is_expired =
+                        values
+                            .get(&expiry_capture_id)
+                            .is_some_and(|(_, _, created)| {
+                                created.elapsed() >= Duration::from_secs(600)
+                            });
+                    if is_expired {
+                        values.remove(&expiry_capture_id);
+                    }
+                }
+            });
             Ok(result)
         }
         Ok(Ok(Ok(social_photo_capture::CaptureOutcome::Video(title)))) => Ok(SocialCaptureResult {

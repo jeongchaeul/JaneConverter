@@ -324,9 +324,32 @@ pub fn forward_output<R: Read + Send + 'static>(
 
         loop {
             line_buf.clear();
-            match buf_reader.read_until(b'\n', &mut line_buf) {
+            match buf_reader
+                .by_ref()
+                .take((MAX_LINE_BYTES + 1) as u64)
+                .read_until(b'\n', &mut line_buf)
+            {
                 Ok(0) => break,
                 Ok(_) => {
+                    let hit_newline = line_buf.last() == Some(&b'\n');
+                    if !hit_newline && line_buf.len() > MAX_LINE_BYTES {
+                        // Drain remainder of an oversized line without allocating.
+                        let mut discard = [0u8; 4096];
+                        loop {
+                            match buf_reader.read(&mut discard) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    if discard[..n].contains(&b'\n') {
+                                        break;
+                                    }
+                                }
+                                Err(ref err) if err.kind() == std::io::ErrorKind::Interrupted => {
+                                    continue
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    }
                     while line_buf.last() == Some(&b'\n') || line_buf.last() == Some(&b'\r') {
                         line_buf.pop();
                     }

@@ -44,9 +44,20 @@ pub fn job_is_active(active_job: Option<&str>, requested_job: &str) -> bool {
 }
 
 #[tauri::command]
-pub fn start_conversion(
+pub async fn start_conversion(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
+    request: ConversionRequest,
+) -> Result<String, String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || start_conversion_sync(app, &state, request))
+        .await
+        .map_err(|error| format!("Task execution error: {error}"))?
+}
+
+fn start_conversion_sync(
+    app: tauri::AppHandle,
+    state: &AppState,
     request: ConversionRequest,
 ) -> Result<String, String> {
     if request.facebook_capture_id.is_some() && request.social_capture_id.is_some() {
@@ -168,7 +179,7 @@ pub fn start_conversion(
     let completed_job_id = job_id.clone();
     let browser = request.browser_session.clone();
     let capture_path = active_capture_path(
-        &state,
+        state,
         &request.source,
         request.browser_capture_path.as_deref(),
     );
@@ -402,39 +413,44 @@ pub fn resume_conversion(
 }
 
 #[tauri::command]
-pub fn cancel_conversion(state: State<'_, AppState>, job_id: String) -> Result<(), String> {
-    if job_id.trim().is_empty() {
-        return Err("The conversion id is missing.".into());
-    }
-    let active_job = state
-        .active_job
-        .lock()
-        .map_err(|_| "The conversion registry is unavailable.")?
-        .clone();
-    if !job_is_active(active_job.as_deref(), &job_id) {
-        return Err("That conversion is no longer active.".into());
-    }
-    state.active_paused.store(false, Ordering::Relaxed);
-    let cancel = state
-        .active_cancel
-        .lock()
-        .map_err(|_| "The cancellation registry is unavailable.")?
-        .clone();
-    let child = state
-        .active_child
-        .lock()
-        .map_err(|_| "The conversion registry is unavailable.")?
-        .clone();
-    let Some(cancel) = cancel else {
-        return Err("No conversion is running.".into());
-    };
-    cancel.store(true, Ordering::Relaxed);
-    if let Some(child) = child {
-        if let Ok(mut value) = child.lock() {
-            terminate_child(&mut value);
+pub async fn cancel_conversion(state: State<'_, AppState>, job_id: String) -> Result<(), String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if job_id.trim().is_empty() {
+            return Err("The conversion id is missing.".into());
         }
-    }
-    Ok(())
+        let active_job = state
+            .active_job
+            .lock()
+            .map_err(|_| "The conversion registry is unavailable.")?
+            .clone();
+        if !job_is_active(active_job.as_deref(), &job_id) {
+            return Err("That conversion is no longer active.".into());
+        }
+        state.active_paused.store(false, Ordering::Relaxed);
+        let cancel = state
+            .active_cancel
+            .lock()
+            .map_err(|_| "The cancellation registry is unavailable.")?
+            .clone();
+        let child = state
+            .active_child
+            .lock()
+            .map_err(|_| "The conversion registry is unavailable.")?
+            .clone();
+        let Some(cancel) = cancel else {
+            return Err("No conversion is running.".into());
+        };
+        cancel.store(true, Ordering::Relaxed);
+        if let Some(child) = child {
+            if let Ok(mut value) = child.lock() {
+                terminate_child(&mut value);
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|error| format!("Task execution error: {error}"))?
 }
 
 #[tauri::command]

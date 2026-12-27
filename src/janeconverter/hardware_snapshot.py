@@ -62,10 +62,15 @@ def _number(value: str, default: float = 0.0) -> float:
     return number if math.isfinite(number) else default
 
 
+@functools.lru_cache(maxsize=1)
+def _nvidia_smi_path() -> str | None:
+    return shutil.which("nvidia-smi")
+
+
 def _nvidia_snapshot(target_pids: set[int]) -> dict[str, Any]:
     import csv
 
-    executable = shutil.which("nvidia-smi")
+    executable = _nvidia_smi_path()
     if not executable:
         return {}
     creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -91,24 +96,25 @@ def _nvidia_snapshot(target_pids: set[int]) -> dict[str, Any]:
             return {}
 
         app_vram = 0
-        process_result = subprocess.run(
-            [
-                executable,
-                "--query-compute-apps=pid,used_memory",
-                "--format=csv,noheader,nounits",
-            ],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=1.5,
-            creationflags=creation_flags,
-            check=False,
-        )
-        if process_result.returncode == 0 and process_result.stdout:
-            for row in csv.reader(process_result.stdout.splitlines(), skipinitialspace=True):
-                if len(row) >= 2 and row[0].strip().isdigit() and int(row[0]) in target_pids:
-                    app_vram += int(_number(row[1]))
+        if target_pids:
+            process_result = subprocess.run(
+                [
+                    executable,
+                    "--query-compute-apps=pid,used_memory",
+                    "--format=csv,noheader,nounits",
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=1.5,
+                creationflags=creation_flags,
+                check=False,
+            )
+            if process_result.returncode == 0 and process_result.stdout:
+                for row in csv.reader(process_result.stdout.splitlines(), skipinitialspace=True):
+                    if len(row) >= 2 and row[0].strip().isdigit() and int(row[0]) in target_pids:
+                        app_vram += int(_number(row[1]))
 
         return {
             "gpuName": fields[0].strip() or "NVIDIA GPU",
@@ -125,6 +131,8 @@ def _nvidia_snapshot(target_pids: set[int]) -> dict[str, Any]:
 
 def get_hardware_snapshot(target_pid: int) -> dict[str, Any]:
     """Return one local-only system and JaneConverter process sample."""
+    import threading
+
     try:
         import psutil
     except ImportError as error:  # pragma: no cover - psutil is a declared runtime dependency
@@ -148,6 +156,14 @@ def get_hardware_snapshot(target_pid: int) -> dict[str, Any]:
         except (OSError, psutil.Error):
             continue
 
+    gpu_result: list[dict[str, Any]] = []
+
+    def _collect_gpu() -> None:
+        gpu_result.append(_nvidia_snapshot(process_ids))
+
+    gpu_thread = threading.Thread(target=_collect_gpu, daemon=True)
+    gpu_thread.start()
+
     cpu_system_pct = psutil.cpu_percent(interval=0.25)
     cpu_app_pct = 0.0
     ram_app_bytes = 0
@@ -159,7 +175,8 @@ def get_hardware_snapshot(target_pid: int) -> dict[str, Any]:
             continue
 
     memory = psutil.virtual_memory()
-    gpu = _nvidia_snapshot(process_ids)
+    gpu_thread.join(timeout=3.5)
+    gpu = gpu_result[0] if gpu_result else {}
     return {
         "cpuName": _cpu_name(),
         "logicalCores": logical_cores,

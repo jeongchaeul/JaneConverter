@@ -136,6 +136,9 @@ def is_url(path_or_url: str) -> bool:
 _UNICODE_BIDI_AND_FORMAT_RE = re.compile(
     r"[\u200b\u200e\u200f\u202a-\u202e\u2060-\u206f\u061c\ufeff]"
 )
+_FILENAME_ILLEGAL_RE = re.compile(r'[\\/*?:"<>|]')
+_FILENAME_CTRL_RE = re.compile(r'[\x00-\x1f\x7f-\x9f]')
+_FILENAME_WS_RE = re.compile(r'\s+')
 
 
 def sanitize_filename(name: str, max_length: int = 100) -> str:
@@ -154,9 +157,9 @@ def sanitize_filename(name: str, max_length: int = 100) -> str:
         ch for ch in cleaned
         if unicodedata.category(ch) != "Cf" or ch in ("\u200c", "\u200d")
     )
-    cleaned = re.sub(r'[\\/*?:"<>|]', '_', cleaned)
-    cleaned = re.sub(r'[\x00-\x1f\x7f-\x9f]', '', cleaned)
-    cleaned = re.sub(r'\s+', ' ', cleaned).strip()
+    cleaned = _FILENAME_ILLEGAL_RE.sub('_', cleaned)
+    cleaned = _FILENAME_CTRL_RE.sub('', cleaned)
+    cleaned = _FILENAME_WS_RE.sub(' ', cleaned).strip()
     cleaned = cleaned.strip(" .\u200c\u200d")
     if cleaned.upper().split(".")[0] in WINDOWS_RESERVED_NAMES:
         cleaned = f"_{cleaned}"
@@ -522,21 +525,24 @@ def download_and_convert_thumbnail(thumbnail_url: str, output_path: str) -> Opti
                 return None
             if img.width * img.height > MAX_THUMBNAIL_PIXELS:
                 return None
-            converted = img.convert("RGB")
-
-        os.makedirs(os.path.dirname(abs_out), exist_ok=True)
-        if is_url(thumbnail_url):
-            buf = io.BytesIO()
-            converted.save(buf, "JPEG", quality=95)
-            jpeg_bytes = buf.getvalue()
-            with open(abs_out, "wb") as f:
-                f.write(jpeg_bytes)
-            with _THUMBNAIL_SESSION_LOCK:
-                if len(_THUMBNAIL_BYTES_CACHE) >= _MAX_THUMBNAIL_CACHE_ENTRIES:
-                    _THUMBNAIL_BYTES_CACHE.pop(next(iter(_THUMBNAIL_BYTES_CACHE)))
-                _THUMBNAIL_BYTES_CACHE[thumbnail_url.strip()] = jpeg_bytes
-        else:
-            converted.save(abs_out, "JPEG", quality=95)
+            converted = img if img.mode == "RGB" else img.convert("RGB")
+            try:
+                os.makedirs(os.path.dirname(abs_out), exist_ok=True)
+                if is_url(thumbnail_url):
+                    buf = io.BytesIO()
+                    converted.save(buf, "JPEG", quality=95)
+                    jpeg_bytes = buf.getvalue()
+                    with open(abs_out, "wb") as f:
+                        f.write(jpeg_bytes)
+                    with _THUMBNAIL_SESSION_LOCK:
+                        if len(_THUMBNAIL_BYTES_CACHE) >= _MAX_THUMBNAIL_CACHE_ENTRIES:
+                            _THUMBNAIL_BYTES_CACHE.pop(next(iter(_THUMBNAIL_BYTES_CACHE)))
+                        _THUMBNAIL_BYTES_CACHE[thumbnail_url.strip()] = jpeg_bytes
+                else:
+                    converted.save(abs_out, "JPEG", quality=95)
+            finally:
+                if converted is not img:
+                    converted.close()
         return abs_out
     except Exception as e:
         print(f"[Thumbnail] Could not process cover image: {e}")

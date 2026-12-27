@@ -31,6 +31,11 @@ WINDOWS_RESERVED_NAMES = {
 }
 
 
+_SANITIZE_BAD_CHARS_RE = re.compile(
+    r'[\x00-\x1f\x7f-\x9f\u200e\u200f\u202a-\u202e\u2066-\u2069<>:"/\\|?*]'
+)
+
+
 def sanitize_filename(filename: str) -> str:
     """
     Sanitize a filename to be safe across Windows, macOS, and Linux filesystems.
@@ -54,8 +59,8 @@ def sanitize_filename(filename: str) -> str:
     stem, ext = os.path.splitext(filename)
 
     # Replace forbidden Windows characters: < > : " / \ | ? * and ASCII/C1 controls
-    stem = re.sub(r'[\x00-\x1f\x7f-\x9f\u200e\u200f\u202a-\u202e\u2066-\u2069<>:"/\\|?*]', '_', stem)
-    ext = re.sub(r'[\x00-\x1f\x7f-\x9f\u200e\u200f\u202a-\u202e\u2066-\u2069<>:"/\\|?*]', '_', ext)
+    stem = _SANITIZE_BAD_CHARS_RE.sub('_', stem)
+    ext = _SANITIZE_BAD_CHARS_RE.sub('_', ext)
 
     # Strip trailing periods and whitespace from stem (Windows filesystem limitation)
     stem = stem.rstrip(". ").lstrip()

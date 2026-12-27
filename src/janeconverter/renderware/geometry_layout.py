@@ -36,8 +36,10 @@ was derived from their own (possibly wrong) writer.
 
 from __future__ import annotations
 
+from array import array
 import math
 import struct
+import sys
 
 # Unpacked RenderWare versions that matter for this struct, in the
 # ``0x<major><minor><build><revision>`` form the labels use (3.3.0.2 ->
@@ -219,21 +221,30 @@ def validate_geometry_struct(
                 _truncated("the triangle list", cursor, end, TRIANGLE_SIZE * triangles)
             )
             return info, problems, notes
-        for index in range(triangles):
-            corner0, corner1, _material, corner2 = struct.unpack_from(
-                "<HHHH", data, cursor + TRIANGLE_SIZE * index
-            )
-            for vertex_index in (corner0, corner1, corner2):
-                if vertex_index > info["max_triangle_index"]:
-                    info["max_triangle_index"] = vertex_index
-                if vertex_index >= vertices:
-                    info["triangle_index_violations"] += 1
-        if info["triangle_index_violations"]:
-            problems.append(
-                f"{info['triangle_index_violations']} triangle corner index(es) point past "
-                f"the {vertices} vertices (highest index "
-                f"{info['max_triangle_index']})"
-            )
+        if triangles > 0:
+            tri_arr = array("H")
+            tri_arr.frombytes(data[cursor:triangles_end])
+            if sys.byteorder != "little":
+                tri_arr.byteswap()
+            max_idx = max(max(tri_arr[0::4]), max(tri_arr[1::4]), max(tri_arr[3::4]))
+            if max_idx < vertices:
+                info["max_triangle_index"] = max_idx
+            else:
+                for index in range(triangles):
+                    corner0, corner1, _material, corner2 = struct.unpack_from(
+                        "<HHHH", data, cursor + TRIANGLE_SIZE * index
+                    )
+                    for vertex_index in (corner0, corner1, corner2):
+                        if vertex_index > info["max_triangle_index"]:
+                            info["max_triangle_index"] = vertex_index
+                        if vertex_index >= vertices:
+                            info["triangle_index_violations"] += 1
+                if info["triangle_index_violations"]:
+                    problems.append(
+                        f"{info['triangle_index_violations']} triangle corner index(es) point past "
+                        f"the {vertices} vertices (highest index "
+                        f"{info['max_triangle_index']})"
+                    )
         cursor = triangles_end
 
     morph_count = morph_targets if morph_targets > 0 else 1

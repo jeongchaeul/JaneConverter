@@ -7,7 +7,9 @@ import os
 import struct
 from typing import Any, Dict, Optional
 from .models import FLPProject
-from .parser import parse_flp_file
+from .parser import FLPParseError, MAX_FLP_FILE_SIZE, parse_flp_selected_stream
+
+_METADATA_EVENT_IDS = frozenset({199, 159, 194, 68, 156, 28, 200})
 
 
 def _clean_string(raw: bytes) -> str:
@@ -134,5 +136,18 @@ def inspect_flp(project: FLPProject, file_path: Optional[str] = None) -> Dict[st
 
 def inspect_flp_file(path: str) -> Dict[str, Any]:
     """Parse and inspect an FLP project from file path."""
-    project = parse_flp_file(path)
-    return inspect_flp(project, file_path=path)
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"FLP file does not exist: {path}")
+    file_size = os.path.getsize(path)
+    if file_size > MAX_FLP_FILE_SIZE:
+        raise FLPParseError(
+            f"FLP project file size ({file_size} bytes) exceeds maximum safe parsing limit ({MAX_FLP_FILE_SIZE} bytes)."
+        )
+    with open(path, "rb") as f:
+        fmt, channels, ppq, events, total_events = parse_flp_selected_stream(
+            f, file_size, _METADATA_EVENT_IDS
+        )
+    project = FLPProject(format=fmt, channels=channels, ppq=ppq, events=events)
+    result = inspect_flp(project, file_path=path)
+    result["eventsCount"] = total_events
+    return result

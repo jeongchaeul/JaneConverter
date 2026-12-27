@@ -4,7 +4,6 @@ Performs binary surgical patching of version signatures, build numbers,
 extended playlist records, and chunk lengths with bit-perfect reliability.
 """
 
-import io
 import os
 import re
 import shutil
@@ -13,7 +12,7 @@ import threading
 from typing import Any, Dict, Optional, Tuple
 
 from .models import FLPProject, KNOWN_FL_VERSIONS, write_varint
-from .parser import parse_flp
+from .parser import _read_varint, count_flp_events, parse_flp
 
 
 TARGET_PROFILES: Dict[str, Dict[str, Any]] = {
@@ -178,51 +177,51 @@ def downgrade_flp_bytes(
         target_ver_bytes = target_ver_str.encode("ascii")
         new_c7_event = b"\xc7" + write_varint(len(target_ver_bytes)) + target_ver_bytes
 
-        # Replace 0xC7 in header
+        # Replace 0xC7 in header in-place
         c7_pos = match_c7.start() + c7_offset_bias
         if 0 <= c7_pos < len(data):
-            data = bytearray(
-                data[:c7_pos] + new_c7_event + data[c7_pos + len(old_c7_match):]
-            )
+            data[c7_pos : c7_pos + len(old_c7_match)] = new_c7_event
 
     # 2. Patch Event 0x9F (FLBuild DWORD) via event-aligned traversal first, falling back to raw scan
     new_build_payload = b"\x9f" + struct.pack("<I", target_b_int)
     patched_9f = False
 
-    from .parser import parse_varint as _parse_varint
-
     cur_fldt_idx = data.find(b"FLdt", 8 + flhd_len)
     if cur_fldt_idx == -1:
         cur_fldt_idx = data.find(b"FLdt")
     if cur_fldt_idx != -1 and cur_fldt_idx + 8 < len(data):
-        scan_stream = io.BytesIO(data[cur_fldt_idx + 8 : min(len(data), cur_fldt_idx + 4096)])
+        scan_pos = cur_fldt_idx + 8
+        scan_end = min(len(data), cur_fldt_idx + 4096)
         try:
             for _ in range(64):
-                ev_pos = cur_fldt_idx + 8 + scan_stream.tell()
-                ev_raw = scan_stream.read(1)
-                if not ev_raw:
+                if scan_pos >= scan_end:
                     break
-                ev_id = ev_raw[0]
+                ev_pos = scan_pos
+                ev_id = data[scan_pos]
+                scan_pos += 1
                 if ev_id < 64:
-                    if len(scan_stream.read(1)) < 1:
+                    if scan_pos + 1 > scan_end:
                         break
+                    scan_pos += 1
                 elif ev_id < 128:
-                    if len(scan_stream.read(2)) < 2:
+                    if scan_pos + 2 > scan_end:
                         break
+                    scan_pos += 2
                 elif ev_id < 192:
-                    payload4 = scan_stream.read(4)
-                    if len(payload4) < 4:
+                    if scan_pos + 4 > scan_end:
                         break
                     if ev_id == 0x9F:
-                        cur_val = struct.unpack("<I", payload4)[0]
+                        cur_val = struct.unpack_from("<I", data, scan_pos)[0]
                         if 10 <= cur_val <= 99999:
                             data[ev_pos : ev_pos + 5] = new_build_payload
                             patched_9f = True
                             break
+                    scan_pos += 4
                 else:
-                    vlen = _parse_varint(scan_stream)
-                    if len(scan_stream.read(vlen)) < vlen:
+                    vlen, scan_pos = _read_varint(data, scan_pos, scan_end)
+                    if scan_pos + vlen > scan_end:
                         break
+                    scan_pos += vlen
         except Exception:
             pass
 
@@ -272,11 +271,7 @@ def downgrade_flp_bytes(
                         + new_text_bytes
                     )
 
-                    data = bytearray(
-                        data[:ev_start]
-                        + new_chunk
-                        + data[str_end:]
-                    )
+                    data[ev_start:str_end] = new_chunk
                 except (ValueError, KeyError, IndexError):
                     pass
 
@@ -291,67 +286,59 @@ def downgrade_flp_bytes(
     # 4. Truncate modern 80-byte playlist clip arrangement records (Event 0xD4 / 212)
     if source_major >= 25 and target_maj <= 24:
         if new_fldt_idx != -1 and len(data) >= new_fldt_idx + 8:
-            old_fldt_len = struct.unpack("<I", data[new_fldt_idx + 4 : new_fldt_idx + 8])[0]
-            fldt_data = data[new_fldt_idx + 8 : new_fldt_idx + 8 + old_fldt_len]
-            stream = io.BytesIO(fldt_data)
-            out_stream = io.BytesIO()
+            old_fldt_len = struct.unpack_from("<I", data, new_fldt_idx + 4)[0]
+            fldt_start = new_fldt_idx + 8
+            fldt_end = fldt_start + old_fldt_len
+            view = memoryview(data)
+            pos = fldt_start
+            out_buf: bytearray | None = None
             changed_records = 0
 
             try:
-                from .parser import parse_varint
-
-                while stream.tell() < len(fldt_data):
-                    ev_id_raw = stream.read(1)
-                    if not ev_id_raw:
-                        break
-                    ev_id = ev_id_raw[0]
+                while pos < fldt_end:
+                    ev_start = pos
+                    ev_id = view[pos]
+                    pos += 1
                     if ev_id < 64:
-                        ev_payload = stream.read(1)
-                        if len(ev_payload) < 1:
+                        if pos + 1 > fldt_end:
                             raise ValueError("Truncated 1-byte FLP event")
-                        out_stream.write(ev_id_raw)
-                        out_stream.write(ev_payload)
+                        pos += 1
                     elif ev_id < 128:
-                        ev_payload = stream.read(2)
-                        if len(ev_payload) < 2:
+                        if pos + 2 > fldt_end:
                             raise ValueError("Truncated 2-byte FLP event")
-                        out_stream.write(ev_id_raw)
-                        out_stream.write(ev_payload)
+                        pos += 2
                     elif ev_id < 192:
-                        ev_payload = stream.read(4)
-                        if len(ev_payload) < 4:
+                        if pos + 4 > fldt_end:
                             raise ValueError("Truncated 4-byte FLP event")
-                        out_stream.write(ev_id_raw)
-                        out_stream.write(ev_payload)
+                        pos += 4
                     else:
-                        var_len = parse_varint(stream)
-                        ev_payload = stream.read(var_len)
-                        if len(ev_payload) < var_len:
+                        var_len, payload_start = _read_varint(view, pos, fldt_end)
+                        payload_end = payload_start + var_len
+                        if payload_end > fldt_end:
                             raise ValueError("Truncated variable-length FLP event")
-                        if ev_id == 212 and len(ev_payload) > 0 and len(ev_payload) % 80 == 0:
-                            num_recs = len(ev_payload) // 80
-                            new_payload = bytearray()
+                        pos = payload_end
+                        if ev_id == 212 and var_len > 0 and var_len % 80 == 0:
+                            num_recs = var_len // 80
+                            if out_buf is None:
+                                out_buf = bytearray()
+                                out_buf.extend(view[fldt_start:ev_start])
+                            new_payload_len = num_recs * 60
+                            out_buf.append(212)
+                            out_buf.extend(write_varint(new_payload_len))
                             for r in range(num_recs):
-                                new_payload.extend(ev_payload[r * 80 : r * 80 + 60])
+                                rec_off = payload_start + r * 80
+                                out_buf.extend(view[rec_off : rec_off + 60])
                             changed_records += num_recs
-                            out_stream.write(ev_id_raw)
-                            out_stream.write(write_varint(len(new_payload)))
-                            out_stream.write(new_payload)
-                        else:
-                            out_stream.write(ev_id_raw)
-                            out_stream.write(write_varint(len(ev_payload)))
-                            out_stream.write(ev_payload)
+                            continue
+                    if out_buf is not None:
+                        out_buf.extend(view[ev_start:pos])
 
-                if changed_records > 0:
-                    new_fldt_bytes = out_stream.getvalue()
-                    data = bytearray(
-                        data[: new_fldt_idx + 8]
-                        + new_fldt_bytes
-                        + data[new_fldt_idx + 8 + old_fldt_len :]
-                    )
+                del view
+                if changed_records > 0 and out_buf is not None:
+                    data[fldt_start:fldt_end] = out_buf
                     records_adjusted += changed_records
             except Exception:
-                pass
+                del view
 
     # 5. Synchronize FLdt chunk length
     new_fldt_idx = data.find(b"FLdt", 8 + flhd_len)
@@ -464,10 +451,9 @@ def downgrade_flp_file(
                 pass
         raise
 
-    # Calculate actual event count for summary
+    # Calculate actual event count for summary without full object allocation
     try:
-        parsed = parse_flp(downgraded_bytes)
-        summary["eventsCount"] = len(parsed.events)
+        summary["eventsCount"] = count_flp_events(downgraded_bytes)
     except Exception:
         summary["eventsCount"] = 0
 

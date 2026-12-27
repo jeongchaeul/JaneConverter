@@ -288,6 +288,10 @@ def extract_with_browser_fallback(ydl, options, query, download, browser=None,
                             auth_jar.clear()
                     except (AttributeError, RuntimeError):
                         pass
+                    try:
+                        authenticated.close()
+                    except Exception:
+                        pass
         if session_found:
             break
 

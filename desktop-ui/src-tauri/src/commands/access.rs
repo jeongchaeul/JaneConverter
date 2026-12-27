@@ -42,16 +42,24 @@ pub fn access_status(state: State<'_, AppState>) -> AccessStatus {
 }
 
 #[tauri::command]
-pub fn fetched_media(state: State<'_, AppState>) -> Result<Vec<FetchedMedia>, String> {
-    let fallback_root = PathBuf::from(settings_get_internal().fetched_dir);
-    // Surface a catalog failure instead of silently replacing provenance with filenames.
-    catalog::captures(&fallback_root.join("capture-catalog.json"))?;
-    Ok(state
-        .access
-        .lock()
-        .ok()
-        .and_then(|value| value.as_ref().map(access::AccessServer::fetched_media))
-        .unwrap_or_else(|| access::scan_fetched_media(&fallback_root)))
+pub async fn fetched_media(state: State<'_, AppState>) -> Result<Vec<FetchedMedia>, String> {
+    let access = std::sync::Arc::clone(&state.access);
+    tauri::async_runtime::spawn_blocking(move || {
+        let fallback_root = PathBuf::from(settings_get_internal().fetched_dir);
+        // Surface a catalog failure instead of silently replacing provenance with filenames.
+        let saved = catalog::captures(&fallback_root.join("capture-catalog.json"))?;
+        if let Ok(guard) = access.lock() {
+            if let Some(server) = guard.as_ref() {
+                return Ok(server.fetched_media_with_catalog(saved));
+            }
+        }
+        Ok(access::scan_fetched_media_with_catalog(
+            &fallback_root,
+            Some(saved),
+        ))
+    })
+    .await
+    .map_err(|e| format!("Task execution error: {e}"))?
 }
 
 #[tauri::command]
@@ -82,52 +90,58 @@ pub async fn fetched_media_thumbnail(
 }
 
 #[tauri::command]
-pub fn discard_fetched_media(state: State<'_, AppState>, path: String) -> Result<(), String> {
-    let _storage_guard = state
-        .storage_operation
-        .try_lock()
-        .map_err(|error| match error {
+pub async fn discard_fetched_media(state: State<'_, AppState>, path: String) -> Result<(), String> {
+    let storage_operation = std::sync::Arc::clone(&state.storage_operation);
+    let active_job = std::sync::Arc::clone(&state.active_job);
+    let access = std::sync::Arc::clone(&state.access);
+    tauri::async_runtime::spawn_blocking(move || {
+        let _storage_guard = storage_operation.try_lock().map_err(|error| match error {
             std::sync::TryLockError::WouldBlock => "Another storage operation is already running.",
             std::sync::TryLockError::Poisoned(_) => {
                 "The storage operation registry is unavailable."
             }
         })?;
-    if state
-        .active_job
-        .lock()
-        .map_err(|_| "The conversion registry is unavailable.")?
-        .is_some()
-    {
-        return Err(
-            "Wait for the active conversion to finish before discarding captured media.".into(),
-        );
-    }
-    let fallback_root = settings_get_internal().fetched_dir;
-    let access = state
-        .access
-        .lock()
-        .map_err(|_| "The access registry is unavailable.".to_owned())?;
-    match access.as_ref() {
-        Some(server) => server.discard_fetched_media(&path),
-        None => {
-            let res = library::delete_inside(&fallback_root, &path);
-            if res.is_ok() {
-                let _ = crate::catalog::remove_capture(
-                    &Path::new(&fallback_root).join("capture-catalog.json"),
-                    Path::new(&path),
-                );
-            }
-            res
+        if active_job
+            .lock()
+            .map_err(|_| "The conversion registry is unavailable.")?
+            .is_some()
+        {
+            return Err(
+                "Wait for the active conversion to finish before discarding captured media.".into(),
+            );
         }
-    }
+        let fallback_root = settings_get_internal().fetched_dir;
+        let access = access
+            .lock()
+            .map_err(|_| "The access registry is unavailable.".to_owned())?;
+        match access.as_ref() {
+            Some(server) => server.discard_fetched_media(&path),
+            None => {
+                let res = library::delete_inside(&fallback_root, &path);
+                if res.is_ok() {
+                    let _ = crate::catalog::remove_capture(
+                        &Path::new(&fallback_root).join("capture-catalog.json"),
+                        Path::new(&path),
+                    );
+                }
+                res
+            }
+        }
+    })
+    .await
+    .map_err(|e| format!("Task execution error: {e}"))?
 }
 
 #[tauri::command]
-pub fn clear_access_link(state: State<'_, AppState>) -> Result<(), String> {
-    let mut access = state
-        .access
-        .lock()
-        .map_err(|_| "The access registry is unavailable.")?;
-    *access = None;
-    Ok(())
+pub async fn clear_access_link(state: State<'_, AppState>) -> Result<(), String> {
+    let access = std::sync::Arc::clone(&state.access);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut access = access
+            .lock()
+            .map_err(|_| "The access registry is unavailable.")?;
+        *access = None;
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("Task execution error: {e}"))?
 }

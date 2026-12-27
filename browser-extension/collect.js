@@ -16,16 +16,18 @@
 
   function visible(element) {
     const rect = element.getBoundingClientRect();
-    const style = getComputedStyle(element);
     const area = Math.max(0, rect.width) * Math.max(0, rect.height);
+    if (area <= 4
+      || rect.bottom <= 0
+      || rect.right <= 0
+      || rect.top >= innerHeight
+      || rect.left >= innerWidth) {
+      return null;
+    }
+    const style = getComputedStyle(element);
     return style.display !== "none"
       && style.visibility !== "hidden"
       && style.opacity !== "0"
-      && rect.bottom > 0
-      && rect.right > 0
-      && rect.top < innerHeight
-      && rect.left < innerWidth
-      && area > 4
       ? { rect: rect, area: area }
       : null;
   }
@@ -126,17 +128,34 @@
     };
   }
 
-  async function encodeBlob(blob, fileName, captureMethod = "rendered") {
+  function bytesToBase64(bytes) {
+    const chunks = [];
+    for (let offset = 0; offset < bytes.length; offset += 0x8000) {
+      chunks.push(String.fromCharCode.apply(null, bytes.subarray(offset, Math.min(offset + 0x8000, bytes.length))));
+    }
+    return btoa(chunks.join(""));
+  }
+
+  async function encodeBlob(blob, fileName, captureMethod = "rendered", candidate = null) {
     if (!blob || !blob.size || blob.size > MAX_BYTES) throw new Error("The rendered capture is empty or larger than 64 MB.");
     const bytes = new Uint8Array(await blob.arrayBuffer());
-    let binary = "";
-    for (let offset = 0; offset < bytes.length; offset += 0x8000) {
-      binary += String.fromCharCode.apply(null, bytes.subarray(offset, Math.min(offset + 0x8000, bytes.length)));
+    const hash = await globalThis.JaneMediaUtils.contentHash(bytes);
+    if (candidate) {
+      const fingerprint = fingerprintFor(candidate, hash);
+      const now = Date.now();
+      state.fingerprints = state.fingerprints.filter(function (previous) {
+        return now - previous.capturedAt < 2 * 60 * 1000;
+      });
+      if (globalThis.JaneMediaUtils && state.fingerprints.some(function (previous) {
+        return globalThis.JaneMediaUtils.sameStoryFingerprint(previous.value, fingerprint);
+      })) {
+        return { duplicate: true, contentHash: hash, fingerprint: fingerprint };
+      }
     }
     return {
-      contentHash: await globalThis.JaneMediaUtils.contentHash(bytes),
+      contentHash: hash,
       captureMethod,
-      base64: btoa(binary),
+      base64: bytesToBase64(bytes),
       contentType: blob.type || "application/octet-stream",
       fileName: fileName,
       mediaKind: blob.type.startsWith("image/") ? "image" : blob.type.startsWith("audio/") ? "audio" : "video",
@@ -179,7 +198,7 @@
     }
     if (blob) {
       return {
-        payload: await encodeBlob(blob, "browser-collect-" + Date.now() + ".png", isCanvas ? "canvas-render" : "rendered")
+        payload: await encodeBlob(blob, "browser-collect-" + Date.now() + ".png", isCanvas ? "canvas-render" : "rendered", candidate)
       };
     }
     const source = currentUrl(element);
@@ -191,7 +210,7 @@
       throw new Error("The story image response was not a valid image.");
     }
     blob = await response.blob();
-    return { payload: await encodeBlob(blob, "browser-collect-" + Date.now() + ".png", "page-fetch") };
+    return { payload: await encodeBlob(blob, "browser-collect-" + Date.now() + ".png", "page-fetch", candidate) };
   }
 
   async function captureVideo(candidate) {
@@ -244,7 +263,7 @@
           return;
         }
         try {
-          finish(resolve, await encodeBlob(blob, "browser-collect-" + Date.now() + ".webm"));
+          finish(resolve, await encodeBlob(blob, "browser-collect-" + Date.now() + ".webm", "rendered", candidate));
         } catch (error) {
           finish(reject, error);
         }
@@ -277,6 +296,11 @@
     try {
       const captured = await captureCandidate(candidate);
       if (!state.enabled) return;
+      if (captured.payload && captured.payload.duplicate) {
+        state.lastKeys.add(key);
+        if (state.lastKeys.size > 48) state.lastKeys.delete(state.lastKeys.values().next().value);
+        return;
+      }
       const fingerprint = fingerprintFor(candidate, captured.payload.contentHash);
       state.fingerprints = state.fingerprints.filter(function (previous) {
         return Date.now() - previous.capturedAt < 2 * 60 * 1000;
@@ -328,7 +352,7 @@
       if (debounceTimer) clearTimeout(debounceTimer);
       debounceTimer = setTimeout(function () { void scan(); }, 250);
     });
-    if (document.documentElement) state.observer.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ["src", "poster", "class", "style"] });
+    if (document.documentElement) state.observer.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ["src", "srcset", "poster"] });
     void scan();
   }
 

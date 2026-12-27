@@ -42,12 +42,17 @@ def _prepare_frame(image: Image.Image, target_format: str, extension: str) -> Im
 
     alpha = _has_alpha(image)
     if target_format == "JPEG":
+        if not alpha:
+            return image if image.mode == "RGB" else image.convert("RGB")
         if image.mode == "CMYK":
             return image.convert("RGB")
         rgba = image.convert("RGBA")
-        output = Image.new("RGB", rgba.size, "white")
-        output.paste(rgba, mask=rgba.getchannel("A"))
-        return output
+        try:
+            output = Image.new("RGB", rgba.size, "white")
+            output.paste(rgba, mask=rgba.getchannel("A"))
+            return output
+        finally:
+            rgba.close()
     if extension == ".pgm":
         return image.convert("L")
     if extension == ".pbm":
@@ -133,51 +138,91 @@ def convert_image_format(
         frame_total = min(frame_count, MAX_ANIMATION_FRAMES) if preserve_frames else 1
         frames = []
         durations = []
-        for index in range(frame_total):
-            source.seek(index)
-            frame = ImageOps.exif_transpose(source.copy())
-            if pillow_format == "JPEG" and frame.mode == "CMYK":
-                frame = frame.convert("RGB")
-            frames.append(_prepare_frame(frame, pillow_format, extension))
-            duration = frame.info.get("duration", source_info.get("duration", 100))
-            durations.append(duration if duration is not None else 100)
+        try:
+            source_orientation = None
+            try:
+                source_orientation = source.getexif().get(274)
+            except Exception:
+                pass
+            needs_transpose = source_orientation in (2, 3, 4, 5, 6, 7, 8)
+            for index in range(frame_total):
+                source.seek(index)
+                raw_frame = source.copy()
+                frame = raw_frame
+                if needs_transpose:
+                    try:
+                        transposed = ImageOps.exif_transpose(raw_frame)
+                        if transposed is not raw_frame:
+                            raw_frame.close()
+                        frame = transposed
+                    except Exception:
+                        frame = raw_frame
+                try:
+                    if pillow_format == "JPEG" and frame.mode == "CMYK":
+                        rgb_frame = frame.convert("RGB")
+                        frame.close()
+                        frame = rgb_frame
+                    prepared = _prepare_frame(frame, pillow_format, extension)
+                    frames.append(prepared)
+                    if prepared is not frame:
+                        frame.close()
+                    duration = frame.info.get("duration", source_info.get("duration", 100)) if prepared is frame else source_info.get("duration", 100)
+                    durations.append(duration if duration is not None else 100)
+                except Exception:
+                    if frame is not None and not any(f is frame for f in frames):
+                        try:
+                            frame.close()
+                        except Exception:
+                            pass
+                    raise
 
-    if source_info.get("icc_profile") and source_mode == "CMYK" and any(frame.mode != "CMYK" for frame in frames):
-        raise ValueError("A color-managed CMYK image needs a compatible output format to preserve its color profile.")
+            if source_info.get("icc_profile") and source_mode == "CMYK" and any(frame.mode != "CMYK" for frame in frames):
+                raise ValueError("A color-managed CMYK image needs a compatible output format to preserve its color profile.")
 
-    if output_path is None:
-        output_path = os.path.splitext(image_path)[0] + extension
-    output_dir = os.path.dirname(os.path.abspath(output_path))
-    os.makedirs(output_dir, exist_ok=True)
+            if output_path is None:
+                output_path = os.path.splitext(image_path)[0] + extension
+            output_dir = os.path.dirname(os.path.abspath(output_path))
+            os.makedirs(output_dir, exist_ok=True)
 
-    quality_value = _IMAGE_QUALITY.get(str(quality).lower().strip(), 95)
-    save_options = {}
-    icc_profile = source_info.get("icc_profile")
-    if icc_profile and pillow_format in {"JPEG", "PNG", "TIFF", "WEBP"}:
-        save_options["icc_profile"] = icc_profile
+            quality_value = _IMAGE_QUALITY.get(str(quality).lower().strip(), 95)
+            save_options = {}
+            icc_profile = source_info.get("icc_profile")
+            if icc_profile and pillow_format in {"JPEG", "PNG", "TIFF", "WEBP"}:
+                save_options["icc_profile"] = icc_profile
 
-    if pillow_format == "JPEG":
-        save_options.update(quality=quality_value, optimize=True, progressive=True)
-    elif pillow_format == "PNG":
-        # PNG is mathematically lossless at every level; compress_level=1 yields
-        # ~3x faster batch encoding without changing decoded pixel data.
-        save_options["compress_level"] = 1
-    elif pillow_format == "WEBP":
-        save_options.update(quality=quality_value, method=6)
-    elif pillow_format == "GIF" and "transparency" in frames[0].info:
-        save_options["transparency"] = frames[0].info["transparency"]
+            if pillow_format == "JPEG":
+                save_options.update(quality=quality_value, optimize=True, progressive=True)
+            elif pillow_format == "PNG":
+                # PNG is mathematically lossless at every level; compress_level=1 yields
+                # ~3x faster batch encoding without changing decoded pixel data.
+                save_options["compress_level"] = 1
+            elif pillow_format == "WEBP":
+                save_options.update(quality=quality_value, method=6)
+            elif pillow_format == "GIF" and "transparency" in frames[0].info:
+                save_options["transparency"] = frames[0].info["transparency"]
 
-    if len(frames) > 1:
-        save_options["save_all"] = True
-        save_options["append_images"] = frames[1:]
-        if durations:
-            save_options["duration"] = durations
-        if pillow_format in {"GIF", "PNG", "WEBP"}:
-            save_options["loop"] = int(source_info.get("loop", 0) or 0)
-        if pillow_format == "GIF":
-            save_options["disposal"] = 2
+            if len(frames) > 1:
+                save_options["save_all"] = True
+                save_options["append_images"] = frames[1:]
+                if durations:
+                    save_options["duration"] = durations
+                if pillow_format in {"GIF", "PNG", "WEBP"}:
+                    save_options["loop"] = int(source_info.get("loop", 0) or 0)
+                if pillow_format == "GIF":
+                    save_options["disposal"] = 2
 
-    frames[0].save(output_path, format=pillow_format, **save_options)
+            frames[0].save(output_path, format=pillow_format, **save_options)
+        finally:
+            seen_ids = set()
+            for f in frames:
+                fid = id(f)
+                if fid in seen_ids:
+                    continue
+                seen_ids.add(fid)
+                try:
+                    f.close()
+                except Exception:
+                    pass
 
     if remove_source and os.path.abspath(output_path) != os.path.abspath(image_path):
         os.remove(image_path)

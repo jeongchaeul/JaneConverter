@@ -6,10 +6,13 @@
  */
 (function () {
   const MAX_NETWORK_CAPTURE_BYTES = 256 * 1024 * 1024;
+  const CHILD_NETWORK_BUFFER_BYTES = 64 * 1024 * 1024;
   const MAX_NETWORK_PENDING = 96;
+  const PENDING_TTL_MS = 60 * 1000;
   const NETWORK_STORAGE_KEY = "janeNetworkTabs";
   const DEBUGGER_PROTOCOL = "0.1";
   const states = new Map();
+  const activeNetworkTabIds = new Set();
 
   function safeHost(url) {
     try {
@@ -42,13 +45,11 @@
     if (response.status < 200 || response.status >= 300) {
       return { accepted: false, reason: "response was not successful" };
     }
-    let mediaKind = globalThis.JaneMediaUtils.classify(mediaUrl, contentType);
-    if (!mediaKind && resourceType === "media" && globalThis.JaneMediaUtils.isStreamSegment(mediaUrl, contentType)) {
-      mediaKind = "video";
+    const candidate = globalThis.JaneMediaUtils.networkMediaCandidate(mediaUrl, contentType, resourceType);
+    if (!candidate.accepted) {
+      return { accepted: false, reason: candidate.reason || "not a media response" };
     }
-    if (!mediaKind || !["video", "audio", "image", "stream", "model"].includes(mediaKind)) {
-      return { accepted: false, reason: "not a media response" };
-    }
+    const mediaKind = candidate.mediaKind;
     const encodedBytes = Number(response.encodedDataLength || 0);
     if (encodedBytes > MAX_NETWORK_CAPTURE_BYTES) {
       return { accepted: false, reason: "response exceeded the 256 MB limit" };
@@ -119,12 +120,13 @@
       attached: false
     };
     states.set(tabId, state);
+    activeNetworkTabIds.add(tabId);
     return state;
   }
 
-  async function diagnose(state, event, fields) {
+  async function diagnose(state, event, fields, bridgeArg) {
     try {
-      const bridge = await findConfirmedAccess();
+      const bridge = bridgeArg || state.bridge || await findConfirmedAccess();
       await sendDiagnostic(bridge, event, Object.assign({
         platform: state.platform,
         host: safeHost(state.pageUrl)
@@ -156,7 +158,7 @@
             "X-JaneConverter-Capture-Id": captureId,
             "X-JaneConverter-Capture-Offset": String(offset)
           },
-          body: bytes.slice(offset, next)
+          body: bytes.subarray(offset, next)
         }, deadline);
         const result = await readJson(chunk);
         if (!chunk.ok) throw new Error(result.error || "JaneConverter rejected a network-media chunk.");
@@ -216,6 +218,7 @@
       const uploadTask = (state.uploadQueue || Promise.resolve()).then(async function () {
         if (!state.attached) return;
         const bridge = await findConfirmedAccess();
+        state.bridge = bridge;
         const result = await uploadNetworkBytes(bridge, state, item, bytes);
         await sendDiagnostic(bridge, "upload_complete", { mediaKind: item.mediaKind, bytes: bytes.byteLength });
         await setBadge(state.tabId, String(Math.min(Number(result && result.captureCount || 1), 99)), "#0f766e");
@@ -239,7 +242,7 @@
         await chrome.debugger.sendCommand(
           { tabId: source.tabId, sessionId: sessionId },
           "Network.enable",
-          { maxTotalBufferSize: MAX_NETWORK_CAPTURE_BYTES, maxResourceBufferSize: MAX_NETWORK_CAPTURE_BYTES }
+          { maxTotalBufferSize: CHILD_NETWORK_BUFFER_BYTES, maxResourceBufferSize: CHILD_NETWORK_BUFFER_BYTES }
         );
       } catch (_) {}
       return;
@@ -247,12 +250,19 @@
     if (method === "Network.responseReceived") {
       const item = candidateForResponse(state.pageUrl, Object.assign({}, params && params.response || {}, { resourceType: params && params.type }));
       if (!item.accepted) return;
+      const now = Date.now();
+      for (const [key, pendingItem] of state.pending) {
+        if (now - (pendingItem.receivedAt || 0) > PENDING_TTL_MS) {
+          state.pending.delete(key);
+        }
+      }
       if (state.pending.size >= MAX_NETWORK_PENDING) {
         const oldestKey = state.pending.keys().next().value;
         state.pending.delete(oldestKey);
       }
       item.requestId = String(params.requestId);
       item.target = targetForSource(source);
+      item.receivedAt = now;
       state.pending.set(sourceKey(source, params.requestId), item);
       void diagnose(state, "network_probe", {
         mediaKind: item.mediaKind,
@@ -290,9 +300,11 @@
     state.pageUrl = pageUrl;
     state.platform = platform.id;
     state.attached = true;
+    state.bridge = bridge;
     states.set(tabId, state);
+    activeNetworkTabIds.add(tabId);
     await writeEntry(tabId, { enabled: true, pageUrl: pageUrl, platform: platform.id });
-    await diagnose(state, "network_mode_enabled", {});
+    await diagnose(state, "network_mode_enabled", {}, bridge);
     await setBadge(tabId, "NET", "#f59e0b");
     return state;
   }
@@ -302,7 +314,10 @@
     if (state) {
       state.attached = false;
       state.pending.clear();
+      state.uploadQueue = null;
+      state.bridge = null;
     }
+    activeNetworkTabIds.delete(tabId);
     try { await chrome.debugger.detach({ tabId: tabId }); } catch (_) {}
     states.delete(tabId);
     if (persist !== false) await writeEntry(tabId, null);
@@ -355,6 +370,7 @@
   });
 
   chrome.tabs.onRemoved.addListener(function (tabId) {
+    if (!activeNetworkTabIds.has(tabId)) return;
     void detachNetworkMode(tabId, true);
   });
 

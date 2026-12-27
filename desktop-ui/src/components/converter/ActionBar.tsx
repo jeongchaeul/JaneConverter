@@ -6,7 +6,6 @@ import {
   RefreshCw,
   Square,
 } from "lucide-react";
-import { motion } from "framer-motion";
 import type { ConverterEvent } from "../../bridge";
 
 interface ActionBarProps {
@@ -186,14 +185,13 @@ export function ActionBar({
               </span>
             </div>
             <div className="mt-1 h-2 overflow-hidden rounded-full bg-white/[0.06] p-[1px] ring-1 ring-white/10">
-              <motion.div
-                className="h-full rounded-full"
+              <div
+                className="h-full rounded-full transition-[width] duration-200 ease-out"
                 style={{
+                  width: `${Math.round(progress * 100)}%`,
                   background: "linear-gradient(to right, var(--accent-color, #c52b68), var(--accent-hover, #e0407b))",
                   boxShadow: "0 0 8px var(--accent-glow, rgba(197,43,104,0.4))",
                 }}
-                animate={{ width: `${Math.round(progress * 100)}%` }}
-                transition={{ ease: "easeOut", duration: 0.25 }}
               />
             </div>
             {lastEvent && (

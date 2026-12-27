@@ -1,4 +1,3 @@
-import { AnimatePresence, motion } from "framer-motion";
 import {
   Wand2,
   ShieldCheck,
@@ -181,15 +180,11 @@ export function ParametersPanel({
       </div>
 
       {/* Collapsible Advanced Parameters */}
-      <AnimatePresence>
-        {showAdvanced && (
-          <motion.div
-            id="advanced-conversion-parameters"
-            initial={{ opacity: 0, height: 0 }}
-            animate={{ opacity: 1, height: "auto" }}
-            exit={{ opacity: 0, height: 0 }}
-            className="overflow-hidden"
-          >
+      {showAdvanced && (
+        <div
+          id="advanced-conversion-parameters"
+          className="animate-fade-in overflow-hidden"
+        >
             <div className="mt-3 border-t border-white/[0.06] pt-3">
               <div className="mb-3 max-w-md">
                 <span className="mb-2 block text-[11px] font-medium text-zinc-500">Playlist download strategy</span>
@@ -443,9 +438,8 @@ export function ParametersPanel({
                 </div>
               )}
             </div>
-          </motion.div>
-        )}
-      </AnimatePresence>
+        </div>
+      )}
     </section>
   );
 }

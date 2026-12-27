@@ -2,9 +2,10 @@
 use crate::model::FetchedMedia;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 static CATALOG_LOCK: Mutex<()> = Mutex::new(());
@@ -29,7 +30,35 @@ struct CachedCatalog {
     catalog: Catalog,
 }
 
-static CATALOG_CACHE: Mutex<Option<(std::path::PathBuf, CachedCatalog)>> = Mutex::new(None);
+const MAX_CACHE_ENTRIES: usize = 4;
+
+static CATALOG_CACHE: Mutex<Option<HashMap<PathBuf, CachedCatalog>>> = Mutex::new(None);
+
+pub fn clear_cache() {
+    if let Ok(mut cache) = CATALOG_CACHE.lock() {
+        *cache = None;
+    }
+}
+
+fn cache_insert(path: &Path, entry: CachedCatalog) {
+    if let Ok(mut guard) = CATALOG_CACHE.lock() {
+        let map = guard.get_or_insert_with(HashMap::new);
+        if !map.contains_key(path) && map.len() >= MAX_CACHE_ENTRIES {
+            if let Some(evict_key) = map.keys().next().cloned() {
+                map.remove(&evict_key);
+            }
+        }
+        map.insert(path.to_path_buf(), entry);
+    }
+}
+
+fn cache_remove(path: &Path) {
+    if let Ok(mut guard) = CATALOG_CACHE.lock() {
+        if let Some(map) = guard.as_mut() {
+            map.remove(path);
+        }
+    }
+}
 
 fn decode(bytes: &[u8]) -> Result<Catalog, String> {
     let catalog: Catalog =
@@ -43,19 +72,35 @@ fn decode(bytes: &[u8]) -> Result<Catalog, String> {
     Ok(catalog)
 }
 
-fn load(path: &Path) -> Result<Catalog, String> {
+fn with_catalog<R>(path: &Path, f: impl FnOnce(&Catalog) -> R) -> Result<R, String> {
     if let Ok(metadata) = fs::metadata(path) {
         let mtime = metadata.modified().ok();
         let len = metadata.len();
-        if let Ok(cache) = CATALOG_CACHE.lock() {
-            if let Some((cached_path, cached_data)) = cache.as_ref() {
-                if cached_path == path && cached_data.mtime == mtime && cached_data.len == len {
-                    return Ok(cached_data.catalog.clone());
+        if let Ok(guard) = CATALOG_CACHE.lock() {
+            if let Some(cached_data) = guard.as_ref().and_then(|map| map.get(path)) {
+                if cached_data.mtime == mtime && cached_data.len == len {
+                    return Ok(f(&cached_data.catalog));
                 }
             }
         }
     }
-    let loaded = match fs::read(path) {
+    let loaded = load_uncached(path)?;
+    let result = f(&loaded);
+    if let Ok(metadata) = fs::metadata(path) {
+        cache_insert(
+            path,
+            CachedCatalog {
+                mtime: metadata.modified().ok(),
+                len: metadata.len(),
+                catalog: loaded,
+            },
+        );
+    }
+    Ok(result)
+}
+
+fn load_uncached(path: &Path) -> Result<Catalog, String> {
+    match fs::read(path) {
         Ok(bytes) => {
             match decode(&bytes) {
                 Ok(catalog) => Ok(catalog),
@@ -81,21 +126,11 @@ fn load(path: &Path) -> Result<Catalog, String> {
             })
         }
         Err(error) => Err(format!("Could not read the local catalog: {error}")),
-    }?;
-
-    if let Ok(metadata) = fs::metadata(path) {
-        if let Ok(mut cache) = CATALOG_CACHE.lock() {
-            *cache = Some((
-                path.to_path_buf(),
-                CachedCatalog {
-                    mtime: metadata.modified().ok(),
-                    len: metadata.len(),
-                    catalog: loaded.clone(),
-                },
-            ));
-        }
     }
-    Ok(loaded)
+}
+
+fn load(path: &Path) -> Result<Catalog, String> {
+    with_catalog(path, Clone::clone)
 }
 
 fn save(path: &Path, catalog: &Catalog) -> Result<(), String> {
@@ -139,22 +174,18 @@ fn save(path: &Path, catalog: &Catalog) -> Result<(), String> {
     })();
     if result.is_err() {
         let _ = fs::remove_file(staging);
-        if let Ok(mut cache) = CATALOG_CACHE.lock() {
-            *cache = None;
-        }
+        cache_remove(path);
     } else if let Ok(metadata) = fs::metadata(path) {
-        if let Ok(mut cache) = CATALOG_CACHE.lock() {
-            let mut clean_catalog = catalog.clone();
-            clean_catalog.warning = None;
-            *cache = Some((
-                path.to_path_buf(),
-                CachedCatalog {
-                    mtime: metadata.modified().ok(),
-                    len: metadata.len(),
-                    catalog: clean_catalog,
-                },
-            ));
-        }
+        let mut clean_catalog = catalog.clone();
+        clean_catalog.warning = None;
+        cache_insert(
+            path,
+            CachedCatalog {
+                mtime: metadata.modified().ok(),
+                len: metadata.len(),
+                catalog: clean_catalog,
+            },
+        );
     }
     result.map_err(|error| {
         format!("Could not save the local catalog: {error}. Your media files were preserved.")
@@ -270,18 +301,18 @@ pub fn load_history_paths(path: &Path) -> Vec<String> {
     let Ok(_guard) = CATALOG_LOCK.lock() else {
         return Vec::new();
     };
-    let Ok(catalog) = load(path) else {
-        return Vec::new();
-    };
-    catalog
-        .history
-        .iter()
-        .filter_map(|item| {
-            item.get("exportPath")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        })
-        .collect()
+    with_catalog(path, |catalog| {
+        catalog
+            .history
+            .iter()
+            .filter_map(|item| {
+                item.get("exportPath")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .collect()
+    })
+    .unwrap_or_default()
 }
 
 pub fn capture(path: &Path, item: FetchedMedia) -> Result<(), String> {
@@ -301,7 +332,7 @@ pub fn captures(path: &Path) -> Result<Vec<FetchedMedia>, String> {
     let _guard = CATALOG_LOCK
         .lock()
         .map_err(|_| "The local catalog is unavailable.")?;
-    Ok(load(path)?.captures)
+    with_catalog(path, |catalog| catalog.captures.clone())
 }
 
 pub fn remove_capture(path: &Path, media_path: &Path) -> Result<(), String> {

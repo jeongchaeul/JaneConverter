@@ -80,8 +80,11 @@ export function ConsoleView({
   const logContainerRef = useRef<HTMLDivElement>(null);
 
   const distinctJobIds = useMemo(
-    () => extractDistinctJobIds(events, jobId, running, category, format),
-    [events, jobId, running, category, format],
+    () =>
+      activeMode === "in_progress"
+        ? []
+        : extractDistinctJobIds(events, jobId, running, category, format),
+    [activeMode, events, jobId, running, category, format],
   );
 
   const isOngoing = Boolean(running || paused);

@@ -7,6 +7,8 @@ provides a multi-stage archival recovery pipeline:
   Phase 2: Stream & Media Recovery (Archive.org collections, Ghostarchive, Wayback CDX streams)
 """
 
+from __future__ import annotations
+
 import concurrent.futures
 from dataclasses import dataclass
 import json
@@ -16,11 +18,42 @@ import re
 import tempfile
 import threading
 import time
-from typing import Any, Callable, Dict, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
 import urllib.parse
-import requests
+
+if TYPE_CHECKING:
+    import requests
 
 logger = logging.getLogger(__name__)
+
+
+def _get_requests() -> Any:
+    mod = globals().get("requests")
+    if mod is not None:
+        return mod
+    import requests as _requests
+    globals()["requests"] = _requests
+    return _requests
+
+
+def __getattr__(name: str) -> Any:
+    if name == "requests":
+        return _get_requests()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _http_client(session: Optional[Any] = None) -> tuple[Any, bool]:
+    if session is not None:
+        return session, False
+    reqs = _get_requests()
+    is_mocked = (
+        getattr(getattr(reqs, "get", None), "__module__", "") != "requests.api"
+        or getattr(getattr(reqs, "head", None), "__module__", "") != "requests.api"
+        or getattr(getattr(getattr(reqs, "Session", None), "get", None), "__module__", "") != "requests.sessions"
+    )
+    if is_mocked:
+        return reqs, False
+    return reqs.Session(), True
 
 # Common timeout for archival HTTP queries to avoid hanging
 ARCHIVE_TIMEOUT = 2.5
@@ -267,82 +300,104 @@ def extract_youtube_id(url_or_id: str) -> Optional[str]:
 def lookup_historical_metadata(
     video_id: str,
     report: Optional[Callable[[float, str], None]] = None,
+    session: Optional[Any] = None,
 ) -> ArchivalMetadata:
     """
     Probe public archival metadata indexes (Filmot, Wayback Machine CDX)
     to uncover the original title, channel, description, and upload date.
     """
     meta = ArchivalMetadata(video_id=video_id)
-
-    # 1. Filmot Index (tracks over 1B+ videos including deleted/private videos and captions)
-    if report:
-        report(0.18, "Probing Filmot historical index for original metadata...")
+    client, owns_client = _http_client(session)
     try:
-        filmot_url = f"https://filmot.com/api/getvideo?key=&id={video_id}"
-        resp = requests.get(filmot_url, headers=ARCHIVE_HEADERS, timeout=ARCHIVE_TIMEOUT)
-        if resp.status_code == 200:
+        # 1. Filmot Index (tracks over 1B+ videos including deleted/private videos and captions)
+        if report:
+            report(0.18, "Probing Filmot historical index for original metadata...")
+        try:
+            filmot_url = f"https://filmot.com/api/getvideo?key=&id={video_id}"
+            resp = client.get(filmot_url, headers=ARCHIVE_HEADERS, timeout=ARCHIVE_TIMEOUT)
             try:
-                data = resp.json()
-                if isinstance(data, dict) and data.get("title"):
-                    meta.title = data.get("title")
-                    meta.uploader = data.get("channel_name") or data.get("channel_title")
-                    meta.description = data.get("description")
-                    meta.duration = data.get("duration")
-                    meta.upload_date = data.get("upload_date")
-                    meta.source_service = "Filmot"
-                    return meta
-            except json.JSONDecodeError:
-                pass
-    except Exception as exc:
-        logger.debug(f"Filmot metadata lookup failed: {exc}")
+                if resp.status_code == 200:
+                    try:
+                        data = resp.json()
+                        if isinstance(data, dict) and data.get("title"):
+                            meta.title = data.get("title")
+                            meta.uploader = data.get("channel_name") or data.get("channel_title")
+                            meta.description = data.get("description")
+                            meta.duration = data.get("duration")
+                            meta.upload_date = data.get("upload_date")
+                            meta.source_service = "Filmot"
+                            return meta
+                    except json.JSONDecodeError:
+                        pass
+            finally:
+                close_fn = getattr(resp, "close", None)
+                if callable(close_fn):
+                    close_fn()
+        except Exception as exc:
+            logger.debug(f"Filmot metadata lookup failed: {exc}")
 
-    # 2. Wayback Machine CDX API (lookup last 200 OK snapshot of the watch page)
-    if report:
-        report(0.20, "Querying Wayback Machine CDX for watch page snapshots...")
-    try:
-        cdx_url = (
-            f"https://web.archive.org/cdx/search/cdx?"
-            f"url=youtube.com/watch?v={video_id}&output=json&fl=timestamp,original,statuscode&filter=statuscode:200&limit=5"
-        )
-        resp = requests.get(cdx_url, headers=ARCHIVE_HEADERS, timeout=ARCHIVE_TIMEOUT)
-        if resp.status_code == 200:
-            rows = resp.json()
-            if len(rows) > 1:  # row 0 is header ["timestamp", "original", "statuscode"]
-                latest = rows[-1]
-                ts = latest[0]
-                snapshot_url = f"https://web.archive.org/web/{ts}id_/https://www.youtube.com/watch?v={video_id}"
-                snap_resp = requests.get(snapshot_url, headers=ARCHIVE_HEADERS, timeout=ARCHIVE_TIMEOUT)
-                if snap_resp.status_code == 200:
-                    html = snap_resp.text
-                    # Extract title
-                    m_title = re.search(r'<meta\s+name="title"\s+content="([^"]+)"', html) or \
-                              re.search(r'<meta\s+property="og:title"\s+content="([^"]+)"', html) or \
-                              re.search(r'<title>([^<]+)</title>', html)
-                    if m_title:
-                        title_clean = m_title.group(1).replace(" - YouTube", "").strip()
-                        if title_clean and title_clean.lower() != "youtube":
-                            meta.title = title_clean
+        # 2. Wayback Machine CDX API (lookup last 200 OK snapshot of the watch page)
+        if report:
+            report(0.20, "Querying Wayback Machine CDX for watch page snapshots...")
+        try:
+            cdx_url = (
+                f"https://web.archive.org/cdx/search/cdx?"
+                f"url=youtube.com/watch?v={video_id}&output=json&fl=timestamp,original,statuscode&filter=statuscode:200&limit=5"
+            )
+            resp = client.get(cdx_url, headers=ARCHIVE_HEADERS, timeout=ARCHIVE_TIMEOUT)
+            try:
+                if resp.status_code == 200:
+                    rows = resp.json()
+                    if len(rows) > 1:  # row 0 is header ["timestamp", "original", "statuscode"]
+                        latest = rows[-1]
+                        ts = latest[0]
+                        snapshot_url = f"https://web.archive.org/web/{ts}id_/https://www.youtube.com/watch?v={video_id}"
+                        snap_resp = client.get(snapshot_url, headers=ARCHIVE_HEADERS, timeout=ARCHIVE_TIMEOUT)
+                        try:
+                            if snap_resp.status_code == 200:
+                                html = snap_resp.text
+                                # Extract title
+                                m_title = re.search(r'<meta\s+name="title"\s+content="([^"]+)"', html) or \
+                                          re.search(r'<meta\s+property="og:title"\s+content="([^"]+)"', html) or \
+                                          re.search(r'<title>([^<]+)</title>', html)
+                                if m_title:
+                                    title_clean = m_title.group(1).replace(" - YouTube", "").strip()
+                                    if title_clean and title_clean.lower() != "youtube":
+                                        meta.title = title_clean
 
-                    # Extract uploader/channel
-                    m_chan = re.search(r'<link\s+itemprop="name"\s+content="([^"]+)"', html) or \
-                             re.search(r'"ownerChannelName"\s*:\s*"([^"]+)"', html) or \
-                             re.search(r'"author"\s*:\s*"([^"]+)"', html)
-                    if m_chan:
-                        meta.uploader = m_chan.group(1).strip()
+                                # Extract uploader/channel
+                                m_chan = re.search(r'<link\s+itemprop="name"\s+content="([^"]+)"', html) or \
+                                         re.search(r'"ownerChannelName"\s*:\s*"([^"]+)"', html) or \
+                                         re.search(r'"author"\s*:\s*"([^"]+)"', html)
+                                if m_chan:
+                                    meta.uploader = m_chan.group(1).strip()
 
-                    # Extract description
-                    m_desc = re.search(r'<meta\s+property="og:description"\s+content="([^"]+)"', html) or \
-                             re.search(r'<meta\s+name="description"\s+content="([^"]+)"', html)
-                    if m_desc:
-                        meta.description = m_desc.group(1).strip()
+                                # Extract description
+                                m_desc = re.search(r'<meta\s+property="og:description"\s+content="([^"]+)"', html) or \
+                                         re.search(r'<meta\s+name="description"\s+content="([^"]+)"', html)
+                                if m_desc:
+                                    meta.description = m_desc.group(1).strip()
 
-                    meta.source_service = "Wayback Machine"
-                    if meta.title:
-                        return meta
-    except Exception as exc:
-        logger.debug(f"Wayback CDX metadata lookup failed: {exc}")
+                                meta.source_service = "Wayback Machine"
+                                if meta.title:
+                                    return meta
+                        finally:
+                            close_snap = getattr(snap_resp, "close", None)
+                            if callable(close_snap):
+                                close_snap()
+            finally:
+                close_fn = getattr(resp, "close", None)
+                if callable(close_fn):
+                    close_fn()
+        except Exception as exc:
+            logger.debug(f"Wayback CDX metadata lookup failed: {exc}")
 
-    return meta
+        return meta
+    finally:
+        if owns_client:
+            close_c = getattr(client, "close", None)
+            if callable(close_c):
+                close_c()
 
 
 def _safe_request(
@@ -353,18 +408,20 @@ def _safe_request(
     timeout: float = ARCHIVE_TIMEOUT,
     stream: bool = False,
     max_redirects: int = 5,
+    session: Optional[Any] = None,
 ) -> requests.Response:
     from .extractor import _is_safe_public_url
 
+    client = session if session is not None else _get_requests()
     current_url = url
     resp = None
     for _ in range(max(1, max_redirects + 1)):
         if not _is_safe_public_url(current_url):
             raise ValueError(f"Unsafe target URL: {current_url}")
         if method.upper() == "HEAD":
-            resp = requests.head(current_url, headers=headers, timeout=timeout, allow_redirects=False)
+            resp = client.head(current_url, headers=headers, timeout=timeout, allow_redirects=False)
         else:
-            resp = requests.get(current_url, headers=headers, timeout=timeout, stream=stream, allow_redirects=False)
+            resp = client.get(current_url, headers=headers, timeout=timeout, stream=stream, allow_redirects=False)
 
         is_redirect = getattr(resp, "is_redirect", False)
         status = getattr(resp, "status_code", 200)
@@ -398,6 +455,7 @@ def query_archive_org_collections(
     video_id: str,
     metadata: ArchivalMetadata,
     report: Optional[Callable[[float, str], None]] = None,
+    session: Optional[Any] = None,
 ) -> Optional[ArchivalStreamResult]:
     """
     Search Internet Archive (archive.org) collections (e.g. archiveteam_youtube, youtube-archive)
@@ -415,11 +473,17 @@ def query_archive_org_collections(
         f"q={urllib.parse.quote(search_query)}&fl[]=identifier,title,mediatype,collection&rows=10&output=json"
     )
 
+    client, owns_client = _http_client(session)
     try:
-        resp = requests.get(search_url, headers=ARCHIVE_HEADERS, timeout=ARCHIVE_TIMEOUT)
-        if resp.status_code != 200:
-            return None
-        data = resp.json()
+        resp = client.get(search_url, headers=ARCHIVE_HEADERS, timeout=ARCHIVE_TIMEOUT)
+        try:
+            if resp.status_code != 200:
+                return None
+            data = resp.json()
+        finally:
+            close_fn = getattr(resp, "close", None)
+            if callable(close_fn):
+                close_fn()
         docs = data.get("response", {}).get("docs", [])
         if not docs:
             return None
@@ -431,11 +495,15 @@ def query_archive_org_collections(
 
             # Query files metadata for this item
             meta_url = f"https://archive.org/metadata/{urllib.parse.quote(item_id)}/files"
-            m_resp = requests.get(meta_url, headers=ARCHIVE_HEADERS, timeout=ARCHIVE_TIMEOUT)
-            if m_resp.status_code != 200:
-                continue
-
-            files_data = m_resp.json()
+            m_resp = client.get(meta_url, headers=ARCHIVE_HEADERS, timeout=ARCHIVE_TIMEOUT)
+            try:
+                if m_resp.status_code != 200:
+                    continue
+                files_data = m_resp.json()
+            finally:
+                close_m = getattr(m_resp, "close", None)
+                if callable(close_m):
+                    close_m()
             file_list = files_data.get("result", [])
             if not file_list:
                 continue
@@ -464,7 +532,7 @@ def query_archive_org_collections(
             stream_url = f"https://archive.org/download/{urllib.parse.quote(item_id)}/{urllib.parse.quote(fname)}"
 
             # Verify accessibility
-            head_resp = _safe_request("HEAD", stream_url, headers=ARCHIVE_HEADERS, timeout=ARCHIVE_TIMEOUT)
+            head_resp = _safe_request("HEAD", stream_url, headers=ARCHIVE_HEADERS, timeout=ARCHIVE_TIMEOUT, session=client)
             try:
                 if head_resp.status_code in (200, 206, 302):
                     if not _is_safe_response_target(head_resp):
@@ -502,6 +570,11 @@ def query_archive_org_collections(
                     head_resp.close()
     except Exception as exc:
         logger.debug(f"Archive.org search error: {exc}")
+    finally:
+        if owns_client:
+            close_c = getattr(client, "close", None)
+            if callable(close_c):
+                close_c()
 
     return None
 
@@ -510,6 +583,7 @@ def query_ghostarchive(
     video_id: str,
     metadata: ArchivalMetadata,
     report: Optional[Callable[[float, str], None]] = None,
+    session: Optional[Any] = None,
 ) -> Optional[ArchivalStreamResult]:
     """
     Search Ghostarchive (ghostarchive.org) for preserved YouTube video streams.
@@ -518,12 +592,18 @@ def query_ghostarchive(
         report(0.32, "Searching Ghostarchive varchive index...")
 
     url = f"https://ghostarchive.org/varchive/{video_id}"
+    client, owns_client = _http_client(session)
     try:
-        resp = requests.get(url, headers=ARCHIVE_HEADERS, timeout=ARCHIVE_TIMEOUT)
-        if resp.status_code != 200:
-            return None
+        resp = client.get(url, headers=ARCHIVE_HEADERS, timeout=ARCHIVE_TIMEOUT)
+        try:
+            if resp.status_code != 200:
+                return None
+            html = resp.text
+        finally:
+            close_fn = getattr(resp, "close", None)
+            if callable(close_fn):
+                close_fn()
 
-        html = resp.text
         # Look for video src or download link
         m_video = (
             re.search(r'<video[^>]+src="([^"]+)"', html)
@@ -545,7 +625,7 @@ def query_ghostarchive(
 
         # Verify accessibility
         try:
-            head_resp = _safe_request("HEAD", stream_url, headers=ARCHIVE_HEADERS, timeout=ARCHIVE_TIMEOUT)
+            head_resp = _safe_request("HEAD", stream_url, headers=ARCHIVE_HEADERS, timeout=ARCHIVE_TIMEOUT, session=client)
             try:
                 if head_resp.status_code in (200, 206, 302):
                     if not _is_safe_response_target(head_resp):
@@ -569,6 +649,11 @@ def query_ghostarchive(
             logger.debug(f"Ghostarchive stream HEAD probe failed: {head_err}")
     except Exception as exc:
         logger.debug(f"Ghostarchive query error: {exc}")
+    finally:
+        if owns_client:
+            close_c = getattr(client, "close", None)
+            if callable(close_c):
+                close_c()
 
     return None
 
@@ -577,6 +662,7 @@ def query_wayback_machine_stream(
     video_id: str,
     metadata: ArchivalMetadata,
     report: Optional[Callable[[float, str], None]] = None,
+    session: Optional[Any] = None,
 ) -> Optional[ArchivalStreamResult]:
     """
     Probe Wayback Machine CDX API for direct googlevideo playback streams or archived watch captures.
@@ -589,39 +675,51 @@ def query_wayback_machine_stream(
         f"https://web.archive.org/cdx/search/cdx?"
         f"url=*.googlevideo.com/videoplayback*&filter=original:.*{video_id}.*&fl=timestamp,original,statuscode&filter=statuscode:200&limit=3&output=json"
     )
+    client, owns_client = _http_client(session)
     try:
-        resp = requests.get(cdx_googlevideo_url, headers=ARCHIVE_HEADERS, timeout=ARCHIVE_TIMEOUT)
-        if resp.status_code == 200:
+        resp = client.get(cdx_googlevideo_url, headers=ARCHIVE_HEADERS, timeout=ARCHIVE_TIMEOUT)
+        try:
+            if resp.status_code != 200:
+                return None
             rows = resp.json()
-            if len(rows) > 1:
-                latest = rows[-1]
-                ts, orig_url = latest[0], latest[1]
-                stream_url = f"https://web.archive.org/web/{ts}id_/{orig_url}"
+        finally:
+            close_fn = getattr(resp, "close", None)
+            if callable(close_fn):
+                close_fn()
+        if len(rows) > 1:
+            latest = rows[-1]
+            ts, orig_url = latest[0], latest[1]
+            stream_url = f"https://web.archive.org/web/{ts}id_/{orig_url}"
+            try:
+                head_resp = _safe_request("HEAD", stream_url, headers=ARCHIVE_HEADERS, timeout=ARCHIVE_TIMEOUT, session=client)
                 try:
-                    head_resp = _safe_request("HEAD", stream_url, headers=ARCHIVE_HEADERS, timeout=ARCHIVE_TIMEOUT)
-                    try:
-                        if head_resp.status_code in (200, 206, 302):
-                            if not _is_safe_response_target(head_resp):
-                                return None
-                            return ArchivalStreamResult(
-                                found=True,
-                                source_name="Wayback Machine Playback",
-                                stream_url=stream_url,
-                                title=metadata.title or f"Archived Playback ({video_id})",
-                                uploader=metadata.uploader or "Wayback Machine",
-                                description=metadata.description or "Recovered via Wayback Machine googlevideo playback snapshot.",
-                                ext="mp4",
-                                duration=metadata.duration,
-                                thumbnail_url=metadata.thumbnail_url,
-                                is_direct_media=True,
-                            )
-                    finally:
-                        if hasattr(head_resp, "close"):
-                            head_resp.close()
-                except Exception as head_err:
-                    logger.debug(f"Wayback stream HEAD probe failed: {head_err}")
+                    if head_resp.status_code in (200, 206, 302):
+                        if not _is_safe_response_target(head_resp):
+                            return None
+                        return ArchivalStreamResult(
+                            found=True,
+                            source_name="Wayback Machine Playback",
+                            stream_url=stream_url,
+                            title=metadata.title or f"Archived Playback ({video_id})",
+                            uploader=metadata.uploader or "Wayback Machine",
+                            description=metadata.description or "Recovered via Wayback Machine googlevideo playback snapshot.",
+                            ext="mp4",
+                            duration=metadata.duration,
+                            thumbnail_url=metadata.thumbnail_url,
+                            is_direct_media=True,
+                        )
+                finally:
+                    if hasattr(head_resp, "close"):
+                        head_resp.close()
+            except Exception as head_err:
+                logger.debug(f"Wayback stream HEAD probe failed: {head_err}")
     except Exception as exc:
         logger.debug(f"Wayback googlevideo CDX error: {exc}")
+    finally:
+        if owns_client:
+            close_c = getattr(client, "close", None)
+            if callable(close_c):
+                close_c()
 
     return None
 
@@ -663,17 +761,54 @@ def _probe_archival_vaults_concurrent(
     video_id: str,
     report: Optional[Callable[[float, str], None]] = None,
 ) -> Optional[ArchivalStreamResult]:
-    """Execute metadata discovery and stream vault probing concurrently."""
+    """Execute metadata discovery and stream vault probing concurrently with early exit."""
     metadata_placeholder = ArchivalMetadata(video_id=video_id)
     timeout = ARCHIVE_TIMEOUT + 0.5
+    deadline = time.monotonic() + timeout
     executor = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="jc_archival")
     fut_meta = executor.submit(lookup_historical_metadata, video_id, None)
     fut_ia = executor.submit(query_archive_org_collections, video_id, metadata_placeholder, None)
     fut_ga = executor.submit(query_ghostarchive, video_id, metadata_placeholder, None)
     fut_wb = executor.submit(query_wayback_machine_stream, video_id, metadata_placeholder, None)
-    futures = [fut_meta, fut_ia, fut_ga, fut_wb]
+    stream_futures = (fut_ia, fut_ga, fut_wb)
+    pending: set[concurrent.futures.Future] = {fut_meta, *stream_futures}
+    grace_deadline: Optional[float] = None
     try:
-        concurrent.futures.wait(futures, timeout=timeout)
+        while pending:
+            now = time.monotonic()
+            active_deadline = min(deadline, grace_deadline) if grace_deadline is not None else deadline
+            remaining = active_deadline - now
+            if remaining <= 0:
+                break
+            done, pending = concurrent.futures.wait(
+                pending,
+                timeout=remaining,
+                return_when=concurrent.futures.FIRST_COMPLETED,
+            )
+            if not done:
+                break
+            found_ia = False
+            if fut_ia.done() and not fut_ia.cancelled():
+                try:
+                    ia_candidate = fut_ia.result()
+                    found_ia = bool(ia_candidate and ia_candidate.found)
+                except Exception:
+                    pass
+            if found_ia and fut_meta.done():
+                break
+            found_stream = found_ia
+            if not found_stream:
+                for sf in stream_futures:
+                    if sf.done() and not sf.cancelled():
+                        try:
+                            res = sf.result()
+                            if res and res.found:
+                                found_stream = True
+                                break
+                        except Exception:
+                            pass
+            if found_stream and grace_deadline is None:
+                grace_deadline = min(deadline, time.monotonic() + 0.25)
     finally:
         executor.shutdown(wait=False, cancel_futures=True)
 

@@ -25,7 +25,7 @@ def write_varint(value: int) -> bytes:
     return bytes(out)
 
 
-@dataclass
+@dataclass(slots=True)
 class FLPEvent:
     """A single FL Studio event chunk in the FLdt stream."""
     event_id: int
@@ -74,15 +74,45 @@ class FLPProject:
 
     def to_bytes(self) -> bytes:
         """Serialize the entire project to a valid Image-Line .flp binary file."""
-        flhd_payload = struct.pack("<HHH", self.format, self.channels, self.ppq)
-        flhd_chunk = b"FLhd" + struct.pack("<I", len(flhd_payload)) + flhd_payload
+        # Single bytearray: 4 ("FLhd") + 4 (6) + 6 (fmt, ch, ppq) + 4 ("FLdt") + 4 (len)
+        out = bytearray(22)
+        out[0:4] = b"FLhd"
+        struct.pack_into("<IHHH", out, 4, 6, self.format, self.channels, self.ppq)
+        out[14:18] = b"FLdt"
 
-        fldt_payload = bytearray()
+        extend = out.extend
+        append = out.append
         for ev in self.events:
-            fldt_payload.extend(ev.to_bytes())
+            ev_id = ev.event_id & 0xFF
+            append(ev_id)
+            data = ev.data
+            if ev_id >= 192:
+                val = len(data)
+                if val < 0x80:
+                    append(val)
+                else:
+                    while True:
+                        b = val & 0x7F
+                        val >>= 7
+                        if val > 0:
+                            append(b | 0x80)
+                        else:
+                            append(b)
+                            break
+                extend(data)
+            else:
+                exp_len = 1 if ev_id < 64 else (2 if ev_id < 128 else 4)
+                if len(data) != exp_len:
+                    if len(data) < exp_len:
+                        extend(data)
+                        extend(b"\x00" * (exp_len - len(data)))
+                    else:
+                        extend(data[:exp_len])
+                else:
+                    extend(data)
 
-        fldt_chunk = b"FLdt" + struct.pack("<I", len(fldt_payload)) + bytes(fldt_payload)
-        return flhd_chunk + fldt_chunk
+        struct.pack_into("<I", out, 18, len(out) - 22)
+        return bytes(out)
 
 
 # Exhaustive database of known FL Studio releases and official build numbers

@@ -28,8 +28,8 @@ def _reject_unsafe_xml(xml_bytes: bytes) -> None:
         raise AlsParseError("Unsafe XML DOCTYPE or ENTITY declarations are not permitted in ALS files.")
 
 
-def parse_als(data: bytes, file_path: Optional[str] = None) -> AlsProject:
-    """Parse raw bytes of an Ableton Live (.als) project into an AlsProject."""
+def _decompress_als_bytes(data: bytes) -> bytes:
+    """Validate and decompress raw ALS bytes into XML bytes."""
     if not data:
         raise AlsParseError("ALS file is empty.")
     if len(data) > MAX_ALS_FILE_SIZE:
@@ -55,30 +55,27 @@ def parse_als(data: bytes, file_path: Optional[str] = None) -> AlsProject:
             f"Decompressed ALS XML size ({len(xml_bytes)} bytes) exceeds maximum ceiling ({MAX_ALS_FILE_SIZE} bytes)."
         )
     _reject_unsafe_xml(xml_bytes)
+    return xml_bytes
 
+
+def _decode_xml_bytes(xml_bytes: bytes) -> str:
+    """Decode XML bytes into a string using UTF-16/UTF-8/Latin-1 detection."""
     try:
         if xml_bytes.startswith((b"\xff\xfe", b"\xfe\xff")) or b"\x00" in xml_bytes[:100]:
-            xml_text = xml_bytes.decode("utf-16", errors="replace")
-        else:
-            xml_text = xml_bytes.decode("utf-8")
+            return xml_bytes.decode("utf-16", errors="replace")
+        return xml_bytes.decode("utf-8")
     except UnicodeDecodeError:
-        xml_text = xml_bytes.decode("latin-1", errors="replace")
+        return xml_bytes.decode("latin-1", errors="replace")
 
-    try:
-        root = ET.fromstring(xml_text)
-    except ET.ParseError as exc:
-        raise AlsParseError(f"Corrupted XML structure in ALS project: {exc}") from exc
 
-    if root.tag != "Ableton":
-        raise AlsParseError(f"Expected root tag <Ableton>, got <{root.tag}>.")
-
+def _extract_als_metadata(root: ET.Element) -> dict:
+    """Extract version, BPM, track names, and plugin names in a single tree pass."""
     creator = root.attrib.get("Creator", "Unknown")
     major_ver = root.attrib.get("MajorVersion", "5")
     minor_ver = root.attrib.get("MinorVersion", "Unknown")
     schema_count = root.attrib.get("SchemaChangeCount", "0")
     revision = root.attrib.get("Revision", "")
 
-    # Infer detected major from creator or minor_version
     detected_major = 0
     m_creator = re.search(r"Live\s+(\d+)", creator, re.I)
     if m_creator:
@@ -88,63 +85,125 @@ def parse_als(data: bytes, file_path: Optional[str] = None) -> AlsProject:
         if m_minor:
             detected_major = int(m_minor.group(1))
 
-    # BPM extraction
     bpm = 120.0
-    tempo_elem = root.find(".//Tempo//Manual")
-    if tempo_elem is not None and "Value" in tempo_elem.attrib:
-        try:
-            bpm = round(float(tempo_elem.attrib["Value"]), 2)
-        except (ValueError, TypeError):
-            pass
+    found_bpm = False
+    tracks_found = False
+    track_names: list[str] = []
+    plugin_names: set[str] = set()
 
-    # Tracks extraction
-    track_names = []
-    tracks_elem = root.find(".//Tracks")
-    if tracks_elem is not None:
-        for track in tracks_elem:
-            tag = track.tag.lower()
-            if "track" in tag:
-                eff_name = track.find(".//Name/EffectiveName")
-                user_name = track.find(".//Name/UserName")
-                name_val = ""
-                if eff_name is not None and eff_name.attrib.get("Value"):
-                    name_val = eff_name.attrib["Value"]
-                elif user_name is not None and user_name.attrib.get("Value"):
-                    name_val = user_name.attrib["Value"]
-                if name_val:
-                    track_names.append(name_val)
+    # Iterative DFS in document order: (element, in_tempo, track_slot_idx, parent_is_name)
+    # track_slot_idx >= 0 means we are inside track_names[track_slot_idx]
+    track_eff: list[str] = []
+    track_user: list[str] = []
+    track_tags: list[str] = []
+
+    stack: list[tuple[ET.Element, bool, int, bool]] = [(root, False, -1, False)]
+    while stack:
+        elem, in_tempo, track_idx, parent_is_name = stack.pop()
+        tag = elem.tag
+
+        if in_tempo and not found_bpm and tag == "Manual" and "Value" in elem.attrib:
+            try:
+                bpm = round(float(elem.attrib["Value"]), 2)
+            except (ValueError, TypeError):
+                pass
+            found_bpm = True
+
+        if tag == "PlugName":
+            val = elem.attrib.get("Value")
+            if val:
+                plugin_names.add(val)
+        elif tag == "PresetName":
+            val = elem.attrib.get("Value")
+            if val:
+                plugin_names.add(val)
+
+        if track_idx >= 0 and parent_is_name:
+            if tag == "EffectiveName" and not track_eff[track_idx]:
+                val = elem.attrib.get("Value")
+                if val:
+                    track_eff[track_idx] = val
+            elif tag == "UserName" and not track_user[track_idx]:
+                val = elem.attrib.get("Value")
+                if val:
+                    track_user[track_idx] = val
+
+        next_in_tempo = in_tempo or tag == "Tempo"
+        next_parent_is_name = tag == "Name"
+
+        if not tracks_found and tag == "Tracks":
+            tracks_found = True
+            children = list(elem)
+            for child in reversed(children):
+                if "track" in child.tag.lower():
+                    idx = len(track_tags)
+                    track_tags.append(child.tag)
+                    track_eff.append("")
+                    track_user.append("")
+                    stack.append((child, next_in_tempo, idx, False))
                 else:
-                    track_names.append(track.tag)
+                    stack.append((child, next_in_tempo, -1, False))
+            continue
 
-    # Plugins extraction
-    plugin_names = set()
-    for plug in root.findall(".//PlugName"):
-        val = plug.attrib.get("Value")
-        if val:
-            plugin_names.add(val)
-    for plug in root.findall(".//PresetName"):
-        val = plug.attrib.get("Value")
-        if val and val not in plugin_names:
-            plugin_names.add(val)
+        children = list(elem)
+        if children:
+            for child in reversed(children):
+                stack.append((child, next_in_tempo, track_idx, next_parent_is_name))
 
-    sorted_plugins = sorted(list(plugin_names))
+    # Reverse track entries because children were pushed in reversed order
+    for idx in range(len(track_tags) - 1, -1, -1):
+        name_val = track_eff[idx] or track_user[idx] or track_tags[idx]
+        track_names.append(name_val)
 
-    return AlsProject(
+    return {
+        "creator": creator,
+        "major_version": major_ver,
+        "minor_version": minor_ver,
+        "schema_change_count": schema_count,
+        "revision": revision,
+        "detected_major": detected_major,
+        "bpm": bpm,
+        "track_names": track_names,
+        "plugin_names": sorted(plugin_names),
+    }
+
+
+def parse_als_with_root(data: bytes, file_path: Optional[str] = None, *, keep_raw_xml: bool = False) -> tuple[AlsProject, ET.Element]:
+    """Parse raw ALS bytes into ``(AlsProject, root_element)`` without double-parsing."""
+    xml_bytes = _decompress_als_bytes(data)
+    xml_text = _decode_xml_bytes(xml_bytes) if keep_raw_xml else ""
+    try:
+        root = ET.fromstring(xml_text if keep_raw_xml else xml_bytes)
+    except ET.ParseError as exc:
+        raise AlsParseError(f"Corrupted XML structure in ALS project: {exc}") from exc
+
+    if root.tag != "Ableton":
+        raise AlsParseError(f"Expected root tag <Ableton>, got <{root.tag}>.")
+
+    meta = _extract_als_metadata(root)
+    project = AlsProject(
         file_path=file_path,
         file_size=len(data),
-        creator=creator,
-        major_version=major_ver,
-        minor_version=minor_ver,
-        schema_change_count=schema_count,
-        revision=revision,
-        detected_major=detected_major,
-        bpm=bpm,
-        tracks_count=len(track_names),
-        track_names=track_names,
-        plugins_count=len(sorted_plugins),
-        plugin_names=sorted_plugins,
+        creator=meta["creator"],
+        major_version=meta["major_version"],
+        minor_version=meta["minor_version"],
+        schema_change_count=meta["schema_change_count"],
+        revision=meta["revision"],
+        detected_major=meta["detected_major"],
+        bpm=meta["bpm"],
+        tracks_count=len(meta["track_names"]),
+        track_names=meta["track_names"],
+        plugins_count=len(meta["plugin_names"]),
+        plugin_names=meta["plugin_names"],
         raw_xml=xml_text,
     )
+    return project, root
+
+
+def parse_als(data: bytes, file_path: Optional[str] = None, *, keep_raw_xml: bool = True) -> AlsProject:
+    """Parse raw bytes of an Ableton Live (.als) project into an AlsProject."""
+    project, _root = parse_als_with_root(data, file_path=file_path, keep_raw_xml=keep_raw_xml)
+    return project
 
 
 def parse_als_file(path: str) -> AlsProject:

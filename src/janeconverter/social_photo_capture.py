@@ -334,7 +334,8 @@ def download_social_photo_manifest(
                     extension = IMAGE_EXTENSIONS.get(image.format or "")
                     if not extension or image.width < 1 or image.height < 1 or image.width * image.height > 100_000_000:
                         raise RuntimeError(f"{platform} returned an unsupported image format for photo {index}.")
-                    image.verify()
+                    if str(target_format or "source").lower().strip() in ("", "source", "original"):
+                        image.verify()
             except (OSError, ValueError) as error:
                 raise RuntimeError(f"{platform} returned a non-image response for photo {index}.") from error
             image_path = os.path.join(staging_dir, f"{title}_{index:03d}{extension}")
@@ -1617,27 +1618,32 @@ def fetch_twitter_manifest(
     if found_browser and jar:
         report(0.06, f"Connected to X/Twitter session via {found_browser.title()}. Requesting post metadata...")
         requests = _get_requests()
-        session = requests.Session()
-        session.cookies.update(jar)
-        session.headers.update({
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                "(KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36"
-            ),
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
-            "Accept-Language": "en-US,en;q=0.9",
-        })
-        try:
-            resp = session.get(url, timeout=15)
-            if resp.status_code == 200:
-                manifest = _parse_twitter_html(resp.text, url)
-                if manifest:
-                    manifest["browser"] = found_browser
-                    if report and manifest.get("photos"):
-                        report(0.08, f"Found {len(manifest['photos'])} photos in '{manifest['title']}'. Starting download...")
-                    return manifest
-        except Exception:
-            pass
+        with requests.Session() as session:
+            session.cookies.update(jar)
+            session.headers.update({
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                    "(KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36"
+                ),
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+                "Accept-Language": "en-US,en;q=0.9",
+            })
+            resp = None
+            try:
+                resp = session.get(url, timeout=15)
+                if resp.status_code == 200:
+                    manifest = _parse_twitter_html(resp.text, url)
+                    if manifest:
+                        manifest["browser"] = found_browser
+                        if report and manifest.get("photos"):
+                            report(0.08, f"Found {len(manifest['photos'])} photos in '{manifest['title']}'. Starting download...")
+                        return manifest
+            except Exception:
+                pass
+            finally:
+                close_resp = getattr(resp, "close", None)
+                if callable(close_resp):
+                    close_resp()
 
     if preferred:
         manifest = _fetch_public_twitter_post(url, report=report)

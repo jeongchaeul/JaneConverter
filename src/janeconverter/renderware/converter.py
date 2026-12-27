@@ -54,6 +54,7 @@ from .constants import (
 from .dff_writer import estimate_dff_size_bytes, write_dff_with_budget
 from .mesh_parsers import MeshParseError, parse_3d_file_native
 from .models import MeshData, MeshMaterial, RwConvertResult
+from .dxt import _meaningful_alpha
 from .txd_writer import estimate_txd_size_bytes, sanitize_rw_name, write_txd_with_budget
 from .verifier import verify_rw_pair
 
@@ -1256,10 +1257,15 @@ def _plan_txd_reserve(
     # mesh, which is what makes a tiny budget still emit a usable pair.
     ceiling = max(0, budget_bytes - MIN_SIZE_BYTES // 2)
     share = int(budget_bytes * TXD_BUDGET_SHARE)
+    has_alpha_flags = [_meaningful_alpha(image) for _raw_name, image in textures]
 
     def _estimate(dim: int, mipmaps: bool) -> int:
         return estimate_txd_size_bytes(
-            textures, max_dim=dim, compress=True, generate_mipmaps=mipmaps
+            textures,
+            max_dim=dim,
+            compress=True,
+            generate_mipmaps=mipmaps,
+            has_alpha_flags=has_alpha_flags,
         )
 
     def _highest_fitting(limit: int) -> Optional[tuple[int, int, bool]]:
@@ -1766,12 +1772,15 @@ def convert_3d_to_renderware(
                 mesh, dff_path, dff_cap, rw_version, rigged=rigged
             )
         )
+        mesh = None
         warnings.extend(dff_warnings)
 
+        texture_count = len(textures)
         txd_cap = max(MIN_SIZE_BYTES // 2, budget_bytes - dff_size)
         txd_size, texture_ladder_dim, txd_warnings = write_txd_with_budget(
             textures, txd_path, txd_cap, rw_version, platform_id, device_id
         )
+        textures.clear()
         warnings.extend(txd_warnings)
 
         verdict = verify_rw_pair(
@@ -1808,7 +1817,7 @@ def convert_3d_to_renderware(
             within_size_budget=within_budget,
             vertex_count=vertex_count,
             triangle_count=triangle_count,
-            texture_count=len(textures),
+            texture_count=texture_count,
             decimation_ratio=float(decimation_ratio),
             texture_max_dim=int(texture_max_dim),
             backend_used=backend,

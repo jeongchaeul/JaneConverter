@@ -41,9 +41,12 @@ fn trim_if_large(path: &PathBuf) {
     let _ = fs::write(path, trimmed);
 }
 
-/// Appends one line to the native log. Never panics and never propagates an
-/// error: a logging failure must not take down the app it is meant to diagnose.
-pub fn write(line: &str) {
+/// Appends multiple lines to the native log in a single open-write-close cycle.
+/// Never panics and never propagates an error.
+pub fn write_lines(lines: &[String]) {
+    if lines.is_empty() {
+        return;
+    }
     let directory = log_directory();
     if fs::create_dir_all(&directory).is_err() {
         return;
@@ -54,7 +57,9 @@ pub fn write(line: &str) {
         return;
     };
     let stamp = paths::now_stamp();
-    let _ = writeln!(file, "[{stamp}] {line}");
+    for line in lines {
+        let _ = writeln!(file, "[{stamp}] {line}");
+    }
 }
 
 fn platform_label() -> &'static str {
@@ -69,8 +74,7 @@ fn platform_label() -> &'static str {
     }
 }
 
-/// The diagnostic payload printed by `--self-check` and written at startup.
-pub fn self_check_report() -> String {
+fn build_self_check_report() -> (String, bool, bool) {
     let root = paths::project_root();
     let executable = std::env::current_exe()
         .map(|value| value.display().to_string())
@@ -79,10 +83,12 @@ pub fn self_check_report() -> String {
     let engine = paths::find_python();
     let ffmpeg = paths::find_ffmpeg();
     let (gpu_available, gpu_label) = paths::detect_gpu();
+    let python_ready = engine_ready(&engine);
+    let ffmpeg_ready = paths::is_ffmpeg_ready(&ffmpeg);
     let runtime_root_env =
         std::env::var("JANECONVERTER_RUNTIME_ROOT").unwrap_or_else(|_| "unset".to_owned());
 
-    format!(
+    let report = format!(
         concat!(
             "platform={platform}\n",
             "executable={executable}\n",
@@ -104,28 +110,39 @@ pub fn self_check_report() -> String {
         project_root = root.display(),
         data_root = paths::data_root().display(),
         python_path = engine.display(),
-        python_ready = engine_ready(&engine),
+        python_ready = python_ready,
         ffmpeg_path = ffmpeg.display(),
-        ffmpeg_ready = paths::command_available(ffmpeg.to_str().unwrap_or("ffmpeg")),
+        ffmpeg_ready = ffmpeg_ready,
         gpu_available = gpu_available,
         gpu_label = gpu_label,
-    )
+    );
+    (report, python_ready, ffmpeg_ready)
+}
+
+/// The diagnostic payload printed by `--self-check` and written at startup.
+pub fn self_check_report() -> String {
+    build_self_check_report().0
 }
 
 /// Writes the startup banner. Called once from the Tauri setup hook.
 pub fn log_startup() {
-    write(&format!(
+    let (report, _, _) = build_self_check_report();
+    let mut lines = Vec::with_capacity(16);
+    lines.push(format!(
         "launch janeconverter-desktop {} ({})",
         env!("CARGO_PKG_VERSION"),
         platform_label()
     ));
-    for line in self_check_report().lines() {
-        write(&format!("  {line}"));
+    for line in report.lines() {
+        lines.push(format!("  {line}"));
     }
     let root = paths::project_root();
     if !paths::is_runtime_root_public(&root) {
-        write("  warning: resolved project root does not contain an engine or bundled ffmpeg");
+        lines.push(
+            "  warning: resolved project root does not contain an engine or bundled ffmpeg".into(),
+        );
     }
+    write_lines(&lines);
 }
 
 /// Whether the engine can actually be launched. `find_python` returns a bare
@@ -137,8 +154,6 @@ fn engine_ready(engine: &std::path::Path) -> bool {
 
 /// Returns the report and whether the runtime looks usable.
 pub fn self_check() -> (String, bool) {
-    let engine = paths::find_python();
-    let ffmpeg = paths::find_ffmpeg();
-    let ffmpeg_ok = paths::command_available(ffmpeg.to_str().unwrap_or("ffmpeg"));
-    (self_check_report(), engine_ready(&engine) && ffmpeg_ok)
+    let (report, python_ok, ffmpeg_ok) = build_self_check_report();
+    (report, python_ok && ffmpeg_ok)
 }

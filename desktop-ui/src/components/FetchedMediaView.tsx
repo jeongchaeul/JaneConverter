@@ -34,9 +34,18 @@ export function FetchedMediaView({ access, settings, onSettings, onSelect, onDis
   const [accessNoticeTone, setAccessNoticeTone] = useState<"info" | "success" | "error">("info");
   const [showGuide, setShowGuide] = useState(false);
   const [copiedPath, setCopiedPath] = useState(false);
+  const copiedPathTimerRef = useRef<number | null>(null);
   const refreshInFlight = useRef(false);
   const mountedRef = useRef(true);
   const thumbnailPaths = useRef(new Set<string>());
+
+  useEffect(() => {
+    return () => {
+      if (copiedPathTimerRef.current !== null) {
+        window.clearTimeout(copiedPathTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!pendingMove) return;
@@ -54,14 +63,46 @@ export function FetchedMediaView({ access, settings, onSettings, onSelect, onDis
     try {
       const next = await bridge.fetchedMedia();
       if (!mountedRef.current) return;
-      setItems(next);
-      setThumbnails((current) => Object.fromEntries(
-        Object.entries(current).filter(([path]) => next.some((item) => item.path === path)),
-      ));
+      setItems((current) => {
+        if (
+          current.length === next.length &&
+          current.every((item, idx) => {
+            const other = next[idx];
+            return (
+              item.path === other.path &&
+              item.size === other.size &&
+              item.name === other.name &&
+              item.title === other.title &&
+              item.mediaKind === other.mediaKind &&
+              item.captureMode === other.captureMode &&
+              item.captureMethod === other.captureMethod
+            );
+          })
+        ) {
+          return current;
+        }
+        return next;
+      });
+      const validPaths = new Set(next.map((item) => item.path));
+      setThumbnails((current) => {
+        const keys = Object.keys(current);
+        let pruned = false;
+        for (const key of keys) {
+          if (!validPaths.has(key)) {
+            pruned = true;
+            break;
+          }
+        }
+        if (!pruned) return current;
+        return Object.fromEntries(
+          Object.entries(current).filter(([path]) => validPaths.has(path)),
+        );
+      });
       for (const path of Array.from(thumbnailPaths.current)) {
-        if (!next.some((item) => item.path === path)) thumbnailPaths.current.delete(path);
+        if (!validPaths.has(path)) thumbnailPaths.current.delete(path);
       }
       const pending = next.filter((item) => !thumbnailPaths.current.has(item.path));
+      if (pending.length === 0) return;
       const previews: Array<readonly [string, string | null]> = [];
       let cursor = 0;
       const workerCount = Math.min(3, pending.length);
@@ -81,12 +122,16 @@ export function FetchedMediaView({ access, settings, onSettings, onSelect, onDis
       );
       if (mountedRef.current) {
         setThumbnails((current) => {
+          let changed = false;
           const updated = { ...current };
           for (const [path, preview] of previews) {
             thumbnailPaths.current.add(path);
-            if (preview) updated[path] = preview;
+            if (preview && updated[path] !== preview) {
+              updated[path] = preview;
+              changed = true;
+            }
           }
-          return updated;
+          return changed ? updated : current;
         });
       }
     } catch (error) {
@@ -107,7 +152,7 @@ export function FetchedMediaView({ access, settings, onSettings, onSelect, onDis
     }
     const timer = window.setInterval(() => {
       if (!document.hidden) void refresh();
-    }, 1000);
+    }, 2000);
     const onVisibilityChange = () => {
       if (!document.hidden) void refresh();
     };
@@ -426,7 +471,13 @@ export function FetchedMediaView({ access, settings, onSettings, onSelect, onDis
                       try {
                         await navigator.clipboard.writeText("browser-extension");
                         setCopiedPath(true);
-                        setTimeout(() => setCopiedPath(false), 2000);
+                        if (copiedPathTimerRef.current !== null) {
+                          window.clearTimeout(copiedPathTimerRef.current);
+                        }
+                        copiedPathTimerRef.current = window.setTimeout(() => {
+                          setCopiedPath(false);
+                          copiedPathTimerRef.current = null;
+                        }, 2000);
                         onStatus("Copied 'browser-extension' folder name to clipboard.");
                       } catch {}
                     }}

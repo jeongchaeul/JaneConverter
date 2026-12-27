@@ -8,20 +8,24 @@ use std::path::{Path, PathBuf};
 use tauri::State;
 
 #[tauri::command]
-pub fn conversion_history(
+pub async fn conversion_history(
     legacy: Vec<serde_json::Value>,
     entry: Option<serde_json::Value>,
     remove: Option<String>,
     clear: bool,
 ) -> Result<serde_json::Value, String> {
-    let result = catalog::history(
-        &data_root().join("catalog.json"),
-        legacy,
-        entry,
-        remove.as_deref(),
-        clear,
-    )?;
-    Ok(serde_json::json!({"history":result.history,"warning":result.warning}))
+    tauri::async_runtime::spawn_blocking(move || {
+        let result = catalog::history(
+            &data_root().join("catalog.json"),
+            legacy,
+            entry,
+            remove.as_deref(),
+            clear,
+        )?;
+        Ok(serde_json::json!({"history":result.history,"warning":result.warning}))
+    })
+    .await
+    .map_err(|e| format!("Task execution error: {e}"))?
 }
 
 fn resolve_configured_root(raw: &str) -> PathBuf {
@@ -58,15 +62,19 @@ fn is_allowed_library_or_history_path(candidate: &str) -> Result<bool, String> {
     }
     #[cfg(test)]
     allowed_roots.push(std::env::temp_dir());
-    for export_path in catalog::load_history_paths(&data_root().join("catalog.json")) {
-        if !export_path.trim().is_empty() {
-            allowed_roots.push(resolve_configured_root(&export_path));
-        }
-    }
-
     if allowed_roots
         .iter()
         .any(|root| library::is_library_path(root, &canonical_target))
+    {
+        return Ok(true);
+    }
+
+    if catalog::load_history_paths(&data_root().join("catalog.json"))
+        .into_iter()
+        .filter(|export_path| !export_path.trim().is_empty())
+        .any(|export_path| {
+            library::is_library_path(&resolve_configured_root(&export_path), &canonical_target)
+        })
     {
         return Ok(true);
     }

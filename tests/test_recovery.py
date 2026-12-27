@@ -749,6 +749,29 @@ def test_rule_of_7_stress_context_7_cpu_transcode_cascade_universal_fallback():
     assert recovery_webm.next_method(FailureCategory.CONTAINER) == "universal-transcode"
 
 
+def test_audio_transcode_does_not_recurse_on_mp3_or_flac():
+    for target in ("mp3", "flac"):
+        for category in (FailureCategory.ENCODER, FailureCategory.CONTAINER):
+            recovery = RecoveryCoordinator(OutputIntent(
+                target_format=target, quality="320k", sample_rate=48000,
+                resolution="original", normalize_audio=False, fps=None,
+                cover_required=False, gpu_allowed=False,
+                expected_category="Music",
+            ))
+            recovery.start("cpu-transcode")
+            assert recovery.next_method(category) is None
+
+    for target in ("ogg", "wav"):
+        recovery = RecoveryCoordinator(OutputIntent(
+            target_format=target, quality="best", sample_rate=48000,
+            resolution="original", normalize_audio=False, fps=None,
+            cover_required=False, gpu_allowed=False,
+            expected_category="Music",
+        ))
+        recovery.start("cpu-transcode")
+        assert recovery.next_method(FailureCategory.ENCODER) == "audio-transcode"
+
+
 def test_windows_reserved_and_illegal_filename_sanitization(tmp_path):
     """Verifies that Windows reserved names and illegal path characters are safely sanitized."""
     from janeconverter.paths import sanitize_filename

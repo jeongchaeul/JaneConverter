@@ -1,3 +1,4 @@
+import { memo } from "react";
 import { Clock, Film, Image as ImageIcon, Music } from "lucide-react";
 import { formatElapsedMs } from "../../options";
 import { ItemActionButtons } from "./ItemActionButtons";
@@ -20,7 +21,7 @@ interface ItemCardProps {
   onRetry?: (item: InProgressItem) => void;
 }
 
-export function ItemCard({
+export const ItemCard = memo(function ItemCard({
   item,
   layoutMode,
   preview,
@@ -41,7 +42,7 @@ export function ItemCard({
     return (
       <div
         onContextMenu={(e) => onContextMenu(e, item)}
-        className={`group relative flex flex-col justify-between overflow-hidden rounded-2xl border bg-white/[0.025] hover:bg-white/[0.04] p-3.5 transition-all select-none ${
+        className={`cv-auto group relative flex flex-col justify-between overflow-hidden rounded-2xl border bg-white/[0.025] hover:bg-white/[0.04] p-3.5 transition-all select-none ${
           isActive
             ? "border-fuchsia-500/40 shadow-[0_0_24px_rgba(197,43,104,.18)]"
             : item.status === "ready"
@@ -59,6 +60,8 @@ export function ItemCard({
             <img
               src={preview}
               alt=""
+              loading="lazy"
+              decoding="async"
               referrerPolicy="no-referrer"
               onError={() => onImageError(preview)}
               className="size-full object-cover transition-transform duration-300 group-hover:scale-105"
@@ -77,7 +80,7 @@ export function ItemCard({
           )}
 
           {/* Corner format chip */}
-          <div className="absolute right-2 top-2 rounded bg-black/70 px-1.5 py-0.5 font-mono text-[9px] uppercase tracking-wider text-zinc-300 backdrop-blur-md">
+          <div className="absolute right-2 top-2 rounded bg-black/75 px-1.5 py-0.5 font-mono text-[9px] uppercase tracking-wider text-zinc-300">
             {item.mediaKind}
           </div>
 
@@ -149,7 +152,7 @@ export function ItemCard({
   return (
     <div
       onContextMenu={(e) => onContextMenu(e, item)}
-      className={`flex flex-wrap items-center gap-3.5 px-4 py-3 transition-colors select-none ${
+      className={`cv-auto flex flex-wrap items-center gap-3.5 px-4 py-3 transition-colors select-none ${
         isActive ? "bg-fuchsia-500/[0.04]" : "hover:bg-white/[0.02]"
       }`}
     >
@@ -160,6 +163,8 @@ export function ItemCard({
           <img
             src={preview}
             alt=""
+            loading="lazy"
+            decoding="async"
             referrerPolicy="no-referrer"
             onError={() => onImageError(preview)}
             className="size-full object-cover transition-transform duration-300 hover:scale-105"
@@ -231,4 +236,4 @@ export function ItemCard({
       />
     </div>
   );
-}
+});

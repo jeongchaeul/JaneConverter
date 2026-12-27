@@ -317,56 +317,67 @@ pub fn native_log_path() -> String {
 }
 
 #[tauri::command]
-pub fn runtime_self_check() -> serde_json::Value {
-    let (report, healthy) = crate::native_log::self_check();
-    serde_json::json!({
-        "healthy": healthy,
-        "logPath": crate::native_log::log_path().display().to_string(),
-        "report": report,
+pub async fn runtime_self_check() -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let (report, healthy) = crate::native_log::self_check();
+        serde_json::json!({
+            "healthy": healthy,
+            "logPath": crate::native_log::log_path().display().to_string(),
+            "report": report,
+        })
     })
+    .await
+    .map_err(|e| format!("Task execution error: {e}"))
 }
 
 #[tauri::command]
-pub fn settings_save(
+pub async fn settings_save(
     state: State<'_, AppState>,
     settings: model::ConverterSettings,
 ) -> Result<(), String> {
-    let _storage_guard = state
-        .storage_operation
-        .try_lock()
-        .map_err(|error| match error {
+    let storage_operation = std::sync::Arc::clone(&state.storage_operation);
+    tauri::async_runtime::spawn_blocking(move || {
+        let _storage_guard = storage_operation.try_lock().map_err(|error| match error {
             std::sync::TryLockError::WouldBlock => "A library move is already running.",
             std::sync::TryLockError::Poisoned(_) => {
                 "The storage operation registry is unavailable."
             }
         })?;
-    write_settings(&settings).map_err(|error| format!("Could not save settings: {error}"))
+        write_settings(&settings).map_err(|error| format!("Could not save settings: {error}"))
+    })
+    .await
+    .map_err(|e| format!("Task execution error: {e}"))?
 }
 
 #[tauri::command]
-pub fn set_data_root_path(state: State<'_, AppState>, path: String) -> Result<String, String> {
-    let _storage_guard = state
-        .storage_operation
-        .try_lock()
-        .map_err(|error| match error {
+pub async fn set_data_root_path(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<String, String> {
+    let storage_operation = std::sync::Arc::clone(&state.storage_operation);
+    let active_job = std::sync::Arc::clone(&state.active_job);
+    tauri::async_runtime::spawn_blocking(move || {
+        let _storage_guard = storage_operation.try_lock().map_err(|error| match error {
             std::sync::TryLockError::WouldBlock => "Another storage operation is already running.",
             std::sync::TryLockError::Poisoned(_) => {
                 "The storage operation registry is unavailable."
             }
         })?;
-    if state
-        .active_job
-        .lock()
-        .map_err(|_| "The conversion registry is unavailable.")?
-        .is_some()
-    {
-        return Err(
-            "Wait for the active conversion to finish before changing the data root.".into(),
-        );
-    }
-    set_data_root(PathBuf::from(path.trim()).as_path())
-        .map(|value| value.display().to_string())
-        .map_err(|error| format!("Could not change the data root: {error}"))
+        if active_job
+            .lock()
+            .map_err(|_| "The conversion registry is unavailable.")?
+            .is_some()
+        {
+            return Err(
+                "Wait for the active conversion to finish before changing the data root.".into(),
+            );
+        }
+        set_data_root(PathBuf::from(path.trim()).as_path())
+            .map(|value| value.display().to_string())
+            .map_err(|error| format!("Could not change the data root: {error}"))
+    })
+    .await
+    .map_err(|e| format!("Task execution error: {e}"))?
 }
 
 #[tauri::command]
@@ -430,9 +441,6 @@ pub async fn check_updates(
         command.arg("--check-updates");
     }
     command.current_dir(project_root());
-    // The engine needs the bundled ffmpeg/ffprobe on PATH and the same data
-    // root as a conversion, otherwise the update check reports a false negative.
-    prepare_command(&mut command);
     let output_res = tauri::async_runtime::spawn_blocking(move || {
         let cancel = std::sync::atomic::AtomicBool::new(false);
         crate::process::bounded_output(&mut command, Duration::from_secs(12), &cancel)

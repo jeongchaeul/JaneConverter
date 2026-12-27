@@ -194,6 +194,25 @@ if ($engineCacheDir -and (Test-Path -LiteralPath (Join-Path $engineCacheDir "Jan
             --collect-submodules janeconverter.als `
             --collect-submodules janeconverter.renderware `
             --hidden-import urllib.request `
+            --exclude-module=tkinter `
+            --exclude-module=_tkinter `
+            --exclude-module=PIL.ImageTk `
+            --exclude-module=PIL.ImageQt `
+            --exclude-module=PIL.ImageShow `
+            --exclude-module=idlelib `
+            --exclude-module=turtle `
+            --exclude-module=turtledemo `
+            --exclude-module=lib2to3 `
+            --exclude-module=pydoc `
+            --exclude-module=doctest `
+            --exclude-module=test `
+            --exclude-module=pytest `
+            --exclude-module=pyflakes `
+            --exclude-module=ensurepip `
+            --exclude-module=venv `
+            --exclude-module=pip `
+            --exclude-module=setuptools `
+            --exclude-module=pkg_resources `
             --name JaneConverterEngine `
             --paths (Join-Path $repoRoot "src") `
             --distpath $engineDist `

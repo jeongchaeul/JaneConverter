@@ -7,16 +7,22 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 struct TimingsCache {
     path: PathBuf,
     modified: Option<SystemTime>,
-    timings: HashMap<String, u64>,
+    timings: Arc<HashMap<String, u64>>,
 }
 
 static TIMINGS_LOCK: Mutex<Option<TimingsCache>> = Mutex::new(None);
+
+pub fn clear_timings_cache() {
+    if let Ok(mut guard) = TIMINGS_LOCK.lock() {
+        *guard = None;
+    }
+}
 
 pub fn clean_windows_path(value: &str) -> String {
     let trimmed = value.trim();
@@ -46,12 +52,12 @@ fn timings_modified(path: &Path) -> Option<SystemTime> {
         .and_then(|metadata| metadata.modified().ok())
 }
 
-fn read_timings_file(path: &Path) -> (Option<SystemTime>, HashMap<String, u64>) {
+fn read_timings_file(path: &Path) -> (Option<SystemTime>, Arc<HashMap<String, u64>>) {
     let Ok(bytes) = fs::read(path) else {
-        return (None, HashMap::new());
+        return (None, Arc::new(HashMap::new()));
     };
     let modified = timings_modified(path);
-    let timings = serde_json::from_slice(&bytes).unwrap_or_default();
+    let timings = Arc::new(serde_json::from_slice(&bytes).unwrap_or_default());
     (modified, timings)
 }
 
@@ -70,15 +76,15 @@ fn ensure_timings_cache(cache: &mut Option<TimingsCache>, path: &Path) {
     }
 }
 
-fn cached_timings(cache: &mut Option<TimingsCache>, path: &Path) -> HashMap<String, u64> {
+fn cached_timings(cache: &mut Option<TimingsCache>, path: &Path) -> Arc<HashMap<String, u64>> {
     ensure_timings_cache(cache, path);
     cache
         .as_ref()
-        .map(|entry| entry.timings.clone())
-        .unwrap_or_default()
+        .map(|entry| Arc::clone(&entry.timings))
+        .unwrap_or_else(|| Arc::new(HashMap::new()))
 }
 
-fn load_conversion_timings() -> HashMap<String, u64> {
+fn load_conversion_timings() -> Arc<HashMap<String, u64>> {
     let path = timings_file();
     let mut guard = match TIMINGS_LOCK.lock() {
         Ok(guard) => guard,
@@ -97,25 +103,26 @@ fn record_timing_with_cache(
     let Some(entry) = cache.as_mut() else {
         return;
     };
-    entry.timings.insert(timing_key(path), elapsed_ms);
+    let timings = Arc::make_mut(&mut entry.timings);
+    timings.insert(timing_key(path), elapsed_ms);
     if path.is_dir() {
         if let Ok(entries) = fs::read_dir(path) {
             for child_entry in entries.flatten() {
                 let child = child_entry.path();
                 if child.is_file() && library_file_extension(&child) && !is_metadata_path(&child) {
-                    entry.timings.insert(timing_key(&child), elapsed_ms);
+                    timings.insert(timing_key(&child), elapsed_ms);
                 }
             }
         }
     }
-    if entry.timings.len() > 2000 {
-        let mut sorted_keys: Vec<String> = entry.timings.keys().cloned().collect();
+    if timings.len() > 2000 {
+        let mut sorted_keys: Vec<String> = timings.keys().cloned().collect();
         sorted_keys.sort();
-        for key in sorted_keys.into_iter().take(entry.timings.len() - 2000) {
-            entry.timings.remove(&key);
+        for key in sorted_keys.into_iter().take(timings.len() - 2000) {
+            timings.remove(&key);
         }
     }
-    if let Ok(serialized) = serde_json::to_vec(&entry.timings) {
+    if let Ok(serialized) = serde_json::to_vec(&*timings) {
         if let Some(parent) = target.parent() {
             let _ = fs::create_dir_all(parent);
         }
@@ -152,17 +159,12 @@ pub fn clear_conversion_timings() -> Result<(), String> {
     clear_timings_with_cache(&mut guard, &target)
 }
 
-fn take_digit_run(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
-    let mut run = String::new();
-    while let Some(next) = chars.peek().copied() {
-        if next.is_ascii_digit() {
-            run.push(next);
-            chars.next();
-        } else {
-            break;
-        }
-    }
-    run
+fn take_digit_run(input: &str) -> (&str, &str) {
+    let end = input
+        .bytes()
+        .position(|byte| !byte.is_ascii_digit())
+        .unwrap_or(input.len());
+    (&input[..end], &input[end..])
 }
 
 fn compare_digit_runs(left: &str, right: &str) -> std::cmp::Ordering {
@@ -179,23 +181,24 @@ fn compare_digit_runs(left: &str, right: &str) -> std::cmp::Ordering {
 pub fn natural_cmp(left: &str, right: &str) -> std::cmp::Ordering {
     use std::cmp::Ordering;
 
-    let mut left_chars = left.chars().peekable();
-    let mut right_chars = right.chars().peekable();
+    let mut left_rest = left;
+    let mut right_rest = right;
     loop {
-        match (left_chars.peek().copied(), right_chars.peek().copied()) {
+        match (left_rest.chars().next(), right_rest.chars().next()) {
             (None, None) => break,
             (None, Some(_)) => return Ordering::Less,
             (Some(_), None) => return Ordering::Greater,
             (Some(left_char), Some(right_char))
                 if left_char.is_ascii_digit() && right_char.is_ascii_digit() =>
             {
-                let ordering = compare_digit_runs(
-                    &take_digit_run(&mut left_chars),
-                    &take_digit_run(&mut right_chars),
-                );
+                let (left_run, next_left) = take_digit_run(left_rest);
+                let (right_run, next_right) = take_digit_run(right_rest);
+                let ordering = compare_digit_runs(left_run, right_run);
                 if ordering != Ordering::Equal {
                     return ordering;
                 }
+                left_rest = next_left;
+                right_rest = next_right;
             }
             (Some(left_char), Some(right_char))
                 if left_char.is_ascii_digit() != right_char.is_ascii_digit() =>
@@ -218,8 +221,8 @@ pub fn natural_cmp(left: &str, right: &str) -> std::cmp::Ordering {
                 if ordering != Ordering::Equal {
                     return ordering;
                 }
-                left_chars.next();
-                right_chars.next();
+                left_rest = &left_rest[left_char.len_utf8()..];
+                right_rest = &right_rest[right_char.len_utf8()..];
             }
             (Some(left_char), Some(right_char)) => {
                 let ordering = left_char
@@ -228,13 +231,14 @@ pub fn natural_cmp(left: &str, right: &str) -> std::cmp::Ordering {
                 if ordering != Ordering::Equal {
                     return ordering;
                 }
-                left_chars.next();
-                right_chars.next();
+                left_rest = &left_rest[left_char.len_utf8()..];
+                right_rest = &right_rest[right_char.len_utf8()..];
             }
         }
     }
-    left.to_lowercase()
-        .cmp(&right.to_lowercase())
+    left.chars()
+        .flat_map(|c| c.to_lowercase())
+        .cmp(right.chars().flat_map(|c| c.to_lowercase()))
         .then_with(|| left.cmp(right))
 }
 
@@ -511,8 +515,7 @@ const MAX_RECENT_LIMIT: usize = 5_000;
 fn collect_recent(
     path: &Path,
     depth: usize,
-    timings: &HashMap<String, u64>,
-    result: &mut Vec<(SystemTime, LibraryEntry)>,
+    result: &mut Vec<(SystemTime, PathBuf, u64)>,
 ) -> Result<(), String> {
     if depth > MAX_RECENT_DEPTH {
         return Ok(());
@@ -527,15 +530,11 @@ fn collect_recent(
             continue;
         }
         if kind.is_dir() {
-            collect_recent(&child, depth + 1, timings, result)?;
+            collect_recent(&child, depth + 1, result)?;
         } else if kind.is_file() && library_file_extension(&child) && !is_metadata_path(&child) {
             let metadata = entry.metadata().map_err(|error| error.to_string())?;
             let modified = metadata.modified().unwrap_or(UNIX_EPOCH);
-            let conversion_ms = timings.get(&timing_key(&child)).copied();
-            result.push((
-                modified,
-                media_file_entry(&child, metadata.len(), conversion_ms),
-            ));
+            result.push((modified, child, metadata.len()));
         }
     }
     Ok(())
@@ -552,24 +551,33 @@ pub fn recent(path: &str, limit: usize) -> Result<Vec<LibraryEntry>, String> {
         return Err("The converted library path is not a folder.".into());
     }
 
-    let timings = load_conversion_timings();
     let mut candidates = Vec::new();
-    collect_recent(&root, 0, &timings, &mut candidates)?;
-    candidates.sort_by(|left, right| {
-        right
-            .0
-            .cmp(&left.0)
-            .then_with(|| natural_cmp(&left.1.name, &right.1.name))
-    });
+    collect_recent(&root, 0, &mut candidates)?;
+    let cmp_candidate = |left: &(SystemTime, PathBuf, u64), right: &(SystemTime, PathBuf, u64)| {
+        right.0.cmp(&left.0).then_with(|| {
+            natural_cmp(
+                &left.1.file_name().unwrap_or_default().to_string_lossy(),
+                &right.1.file_name().unwrap_or_default().to_string_lossy(),
+            )
+        })
+    };
     let take = if limit == 0 {
         MAX_RECENT_LIMIT
     } else {
         limit.clamp(1, MAX_RECENT_LIMIT)
     };
+    if candidates.len() > take {
+        candidates.select_nth_unstable_by(take - 1, cmp_candidate);
+        candidates.truncate(take);
+    }
+    candidates.sort_by(cmp_candidate);
+    let timings = load_conversion_timings();
     Ok(candidates
         .into_iter()
-        .take(take)
-        .map(|(_, entry)| entry)
+        .map(|(_, child, len)| {
+            let conversion_ms = timings.get(&timing_key(&child)).copied();
+            media_file_entry(&child, len, conversion_ms)
+        })
         .collect())
 }
 

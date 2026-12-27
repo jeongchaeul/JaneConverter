@@ -1,3 +1,4 @@
+import { memo } from "react";
 import { RefreshCw, Sparkles, X } from "lucide-react";
 import type { UpdateCheckResult } from "../bridge";
 
@@ -48,7 +49,7 @@ interface UpdatePromptHeaderProps {
   onUpdateEngine?: () => void;
 }
 
-export function UpdatePromptHeader({
+export const UpdatePromptHeader = memo(function UpdatePromptHeader({
   updateResult,
   dismissed,
   onOpenChanges,
@@ -93,16 +94,13 @@ export function UpdatePromptHeader({
       }}
     >
       <div className="flex items-center gap-3 min-w-0">
-        <span className="relative flex size-2 shrink-0">
-          <span
-            className="absolute inline-flex size-full animate-ping rounded-full opacity-75"
-            style={{ backgroundColor: "var(--accent-color, #c52b68)" }}
-          />
-          <span
-            className="relative inline-flex size-2 rounded-full"
-            style={{ backgroundColor: "var(--accent-color, #c52b68)" }}
-          />
-        </span>
+        <span
+          className="inline-flex size-2 shrink-0 rounded-full"
+          style={{
+            backgroundColor: "var(--accent-color, #c52b68)",
+            boxShadow: "0 0 8px var(--accent-glow, rgba(197, 43, 104, 0.7))",
+          }}
+        />
         <div className="flex flex-wrap items-center gap-2 truncate text-xs text-white">
           <span className="font-medium">Update available:</span>
           <span
@@ -184,4 +182,4 @@ export function UpdatePromptHeader({
       </div>
     </div>
   );
-}
+});

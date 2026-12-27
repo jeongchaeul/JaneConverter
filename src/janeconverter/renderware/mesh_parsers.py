@@ -10,12 +10,26 @@ RenderWare stream.
 
 from __future__ import annotations
 
+from array import array
 import math
 import os
 import struct
+import sys
 import unicodedata
 
 from .models import MeshData, MeshMaterial
+
+_U16_STRUCT = struct.Struct("<H")
+_U32_STRUCT = struct.Struct("<I")
+_I8_STRUCT = struct.Struct("<b")
+_I16_STRUCT = struct.Struct("<h")
+_I32_STRUCT = struct.Struct("<i")
+_F32_STRUCT = struct.Struct("<f")
+_F32_2_STRUCT = struct.Struct("<2f")
+_F32_3_STRUCT = struct.Struct("<3f")
+_F32_4_STRUCT = struct.Struct("<4f")
+_STL_TRI_STRUCT = struct.Struct("<12fH")
+_PMD_VERT_STRUCT = struct.Struct("<8fHHBB")
 
 
 class MeshParseError(ValueError):
@@ -111,22 +125,71 @@ class _Cursor:
         self.pos += size
 
     def u8(self) -> int:
-        return self.read(1)[0]
+        if self.pos + 1 > self.end:
+            raise MeshParseError(
+                f"unexpected end of data at byte {self.pos} (needed 1, "
+                f"{self.remaining()} available)"
+            )
+        val = self.data[self.pos]
+        self.pos += 1
+        return val
 
     def u16(self) -> int:
-        return struct.unpack("<H", self.read(2))[0]
+        if self.pos + 2 > self.end:
+            raise MeshParseError(
+                f"unexpected end of data at byte {self.pos} (needed 2, "
+                f"{self.remaining()} available)"
+            )
+        val = _U16_STRUCT.unpack_from(self.data, self.pos)[0]
+        self.pos += 2
+        return val
 
     def u32(self) -> int:
-        return struct.unpack("<I", self.read(4))[0]
+        if self.pos + 4 > self.end:
+            raise MeshParseError(
+                f"unexpected end of data at byte {self.pos} (needed 4, "
+                f"{self.remaining()} available)"
+            )
+        val = _U32_STRUCT.unpack_from(self.data, self.pos)[0]
+        self.pos += 4
+        return val
 
     def i32(self) -> int:
-        return struct.unpack("<i", self.read(4))[0]
+        if self.pos + 4 > self.end:
+            raise MeshParseError(
+                f"unexpected end of data at byte {self.pos} (needed 4, "
+                f"{self.remaining()} available)"
+            )
+        val = _I32_STRUCT.unpack_from(self.data, self.pos)[0]
+        self.pos += 4
+        return val
 
     def f32(self) -> float:
-        return struct.unpack("<f", self.read(4))[0]
+        if self.pos + 4 > self.end:
+            raise MeshParseError(
+                f"unexpected end of data at byte {self.pos} (needed 4, "
+                f"{self.remaining()} available)"
+            )
+        val = _F32_STRUCT.unpack_from(self.data, self.pos)[0]
+        self.pos += 4
+        return val
 
     def f32s(self, count: int) -> tuple[float, ...]:
-        return struct.unpack(f"<{count}f", self.read(4 * count))
+        need = 4 * count
+        if count < 0 or self.pos + need > self.end:
+            raise MeshParseError(
+                f"unexpected end of data at byte {self.pos} (needed {need}, "
+                f"{self.remaining()} available)"
+            )
+        pos = self.pos
+        self.pos = pos + need
+        if count == 2:
+            return _F32_2_STRUCT.unpack_from(self.data, pos)
+        if count == 3:
+            return _F32_3_STRUCT.unpack_from(self.data, pos)
+        if count == 4:
+            return _F32_4_STRUCT.unpack_from(self.data, pos)
+        return struct.unpack_from(f"<{count}f", self.data, pos)
 
     def index(self, size: int) -> int:
         if size == 1:
@@ -139,9 +202,23 @@ class _Cursor:
 
     def signed_index(self, size: int) -> int:
         if size == 1:
-            return struct.unpack("<b", self.read(1))[0]
+            if self.pos + 1 > self.end:
+                raise MeshParseError(
+                    f"unexpected end of data at byte {self.pos} (needed 1, "
+                    f"{self.remaining()} available)"
+                )
+            val = _I8_STRUCT.unpack_from(self.data, self.pos)[0]
+            self.pos += 1
+            return val
         if size == 2:
-            return struct.unpack("<h", self.read(2))[0]
+            if self.pos + 2 > self.end:
+                raise MeshParseError(
+                    f"unexpected end of data at byte {self.pos} (needed 2, "
+                    f"{self.remaining()} available)"
+                )
+            val = _I16_STRUCT.unpack_from(self.data, self.pos)[0]
+            self.pos += 2
+            return val
         if size == 4:
             return self.i32()
         raise MeshParseError(f"unsupported index width {size}")
@@ -163,6 +240,8 @@ def _strip_inline_comment(line: str) -> str:
     only opens a comment at the head of the line or after whitespace, and
     never while a single or double quote is still open.
     """
+    if "#" not in line:
+        return line
     quote = ""
     for index, char in enumerate(line):
         if quote:
@@ -465,6 +544,7 @@ def parse_obj_file(path: str) -> MeshData:
         tuple[tuple[int, int, int], tuple[int, int, int], tuple[int, int, int], str]
     ] = []
     used_materials: list[str] = []
+    used_materials_set: set[str] = set()
     current_material = ""
     mtl_libraries: list[str] = []
     base_dir = os.path.dirname(os.path.abspath(path))
@@ -503,7 +583,8 @@ def parse_obj_file(path: str) -> MeshData:
                 corners.append((position_index, uv_index, normal_index))
             if len(corners) < 3:
                 continue
-            if current_material not in used_materials:
+            if current_material not in used_materials_set:
+                used_materials_set.add(current_material)
                 used_materials.append(current_material)
             for k in range(1, len(corners) - 1):
                 a = corners[0]
@@ -512,7 +593,8 @@ def parse_obj_file(path: str) -> MeshData:
                 raw_faces.append((a, b, c, current_material))  # type: ignore[arg-type]
         elif keyword == "usemtl":
             current_material = _strip_quotes(" ".join(parts[1:])).strip()
-            if current_material and current_material not in used_materials:
+            if current_material and current_material not in used_materials_set:
+                used_materials_set.add(current_material)
                 used_materials.append(current_material)
         elif keyword == "mtllib" and len(parts) >= 2:
             mtl_libraries.append(_strip_quotes(" ".join(parts[1:])))
@@ -677,14 +759,13 @@ def parse_stl_file(path: str) -> MeshData:
     is_binary = len(data) == 84 + triangle_count * 50 and triangle_count > 0
 
     if is_binary:
-        cursor = _Cursor(data, 84)
-        for _ in range(triangle_count):
-            cursor.f32s(3)  # stored facet normal, recomputed from winding instead
-            corners = [cursor.f32s(3) for _ in range(3)]
-            cursor.skip(2)  # attribute byte count
-            indices = [add_vertex(corner) for corner in corners]
-            if len(set(indices)) == 3:
-                faces.append((indices[0], indices[1], indices[2], 0))
+        view = memoryview(data)[84:]
+        for tri in _STL_TRI_STRUCT.iter_unpack(view):
+            i0 = add_vertex((tri[3], tri[4], tri[5]))
+            i1 = add_vertex((tri[6], tri[7], tri[8]))
+            i2 = add_vertex((tri[9], tri[10], tri[11]))
+            if i0 != i1 and i1 != i2 and i0 != i2:
+                faces.append((i0, i1, i2, 0))
     else:
         text = data.decode("utf-8", "replace")
         pending: list[tuple[float, float, float]] = []
@@ -899,7 +980,27 @@ def parse_pmx_bytes(data: bytes, name: str = "pmx") -> MeshData:
     surface_count = cursor.i32()
     if surface_count < 0:
         raise MeshParseError("negative PMX surface count")
-    indices = [cursor.index(vertex_index_size) for _ in range(surface_count)]
+    index_bytes = surface_count * vertex_index_size
+    if cursor.pos + index_bytes > cursor.end:
+        raise MeshParseError(
+            f"unexpected end of data at byte {cursor.pos} (needed {index_bytes}, "
+            f"{cursor.remaining()} available)"
+        )
+    idx_start = cursor.pos
+    cursor.pos = idx_start + index_bytes
+    if vertex_index_size == 1:
+        indices = array("B")
+        indices.frombytes(memoryview(data)[idx_start : idx_start + index_bytes])
+    elif vertex_index_size == 2:
+        indices = array("H")
+        indices.frombytes(memoryview(data)[idx_start : idx_start + index_bytes])
+        if sys.byteorder != "little":
+            indices.byteswap()
+    else:
+        indices = array("I")
+        indices.frombytes(memoryview(data)[idx_start : idx_start + index_bytes])
+        if sys.byteorder != "little":
+            indices.byteswap()
 
     texture_count = cursor.i32()
     if texture_count < 0:
@@ -1121,28 +1222,46 @@ def parse_pmd_file(path: str) -> MeshData:
     vertex_count = cursor.u32()
     if vertex_count > cursor.remaining() // 38 + 1:
         raise MeshParseError(f"PMD vertex count {vertex_count} exceeds the file size")
+    vert_bytes = vertex_count * 38
+    if cursor.pos + vert_bytes > cursor.end:
+        raise MeshParseError(
+            f"unexpected end of data at byte {cursor.pos} (needed {vert_bytes}, "
+            f"{cursor.remaining()} available)"
+        )
+    v_start = cursor.pos
+    cursor.pos = v_start + vert_bytes
     vertices: list[tuple[float, float, float]] = []
     normals: list[tuple[float, float, float]] = []
     uvs: list[tuple[float, float]] = []
     vertex_bone_indices: list[tuple[int, int, int, int]] = []
     vertex_bone_weights: list[tuple[float, float, float, float]] = []
-    for _ in range(vertex_count):
-        position = cursor.f32s(3)
-        normal = cursor.f32s(3)
-        uv = cursor.f32s(2)
-        bone0 = cursor.u16()
-        bone1 = cursor.u16()
-        weight_byte = cursor.u8()
-        cursor.skip(1)  # edge flag
-        vertices.append((position[0], position[1], position[2]))
-        normals.append((normal[0], normal[1], normal[2]))
-        uvs.append((uv[0], 1.0 - uv[1]))
-        weight0 = min(max(int(weight_byte), 0), 100) / 100.0
-        vertex_bone_indices.append((bone0, bone1, 0, 0))
-        vertex_bone_weights.append((weight0, 1.0 - weight0, 0.0, 0.0))
+    append_v = vertices.append
+    append_n = normals.append
+    append_uv = uvs.append
+    append_bi = vertex_bone_indices.append
+    append_bw = vertex_bone_weights.append
+    for row in _PMD_VERT_STRUCT.iter_unpack(memoryview(data)[v_start : v_start + vert_bytes]):
+        append_v((row[0], row[1], row[2]))
+        append_n((row[3], row[4], row[5]))
+        append_uv((row[6], 1.0 - row[7]))
+        weight_byte = row[10]
+        weight0 = (0 if weight_byte < 0 else (100 if weight_byte > 100 else weight_byte)) / 100.0
+        append_bi((row[8], row[9], 0, 0))
+        append_bw((weight0, 1.0 - weight0, 0.0, 0.0))
 
     face_index_count = cursor.u32()
-    indices = [cursor.u16() for _ in range(face_index_count)]
+    idx_bytes = face_index_count * 2
+    if cursor.pos + idx_bytes > cursor.end:
+        raise MeshParseError(
+            f"unexpected end of data at byte {cursor.pos} (needed {idx_bytes}, "
+            f"{cursor.remaining()} available)"
+        )
+    idx_start = cursor.pos
+    cursor.pos = idx_start + idx_bytes
+    indices = array("H")
+    indices.frombytes(memoryview(data)[idx_start : idx_start + idx_bytes])
+    if sys.byteorder != "little":
+        indices.byteswap()
 
     material_count = cursor.u32()
     materials: list[MeshMaterial] = []

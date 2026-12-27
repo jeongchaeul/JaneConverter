@@ -474,7 +474,7 @@ def validate_image_intent(input_path: str, output_path: str, target_format: str)
     """Reject a staged image that loses frames, dimensions, or supported alpha."""
     if target_format not in SUPPORTED_IMAGE_FORMATS:
         return
-    from PIL import Image, ImageOps
+    from PIL import Image
 
     try:
         source = Image.open(input_path)
@@ -485,7 +485,13 @@ def validate_image_intent(input_path: str, output_path: str, target_format: str)
         output_frames = getattr(output, "n_frames", 1)
         if source_frames > 1 and output_frames != source_frames:
             raise RuntimeError("ValidationFailed: the requested image format would discard animation frames.")
-        if target_format != "ico" and ImageOps.exif_transpose(source.copy()).size != output.size:
+        expected_size = source.size
+        try:
+            if source.getexif().get(274) in (5, 6, 7, 8):
+                expected_size = (source.height, source.width)
+        except Exception:
+            pass
+        if target_format != "ico" and expected_size != output.size:
             raise RuntimeError("ValidationFailed: the output image dimensions changed.")
         has_source_alpha = "A" in source.getbands() or "transparency" in source.info
         target_supports_alpha = target_format in {"png", "webp", "tif", "tiff", "gif", "ico"}

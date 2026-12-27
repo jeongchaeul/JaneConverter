@@ -40,6 +40,7 @@ import struct
 import sys
 import tempfile
 from array import array
+from itertools import chain
 
 from .constants import (
     MAX_VERTICES_PER_GEOMETRY,
@@ -80,6 +81,7 @@ from .ped_rig import (
     PedRig,
     SaSkeleton,
     compute_ped_rig,
+    count_used_sa_bones,
     serialize_inverse_bind_matrix,
 )
 from .txd_writer import sanitize_rw_name
@@ -384,12 +386,7 @@ def _build_geometry(mesh: MeshData, rw_version: int) -> bytes:
         body += _pack_colors(colors)
 
     # RenderWare stores V from the top left, the mesh side is OpenGL style.
-    flat_uvs: list[float] = []
-    append_uv = flat_uvs.append
-    for u, v in uvs:
-        append_uv(u)
-        append_uv(1.0 - v)
-    body += _pack_floats(flat_uvs)
+    body += _pack_floats(chain.from_iterable((u, 1.0 - v) for u, v in uvs))
 
     corners = [0] * (len(triangles) * 4)
     offset = 0
@@ -405,22 +402,8 @@ def _build_geometry(mesh: MeshData, rw_version: int) -> bytes:
     # Morph target 0: bounding sphere, presence flags, then the vertex data.
     body += struct.pack("<ffff", cx, cy, cz, radius)
     body += struct.pack("<II", 1, 1)  # has_vertices, has_normals
-
-    flat_positions: list[float] = []
-    append_position = flat_positions.append
-    for x, y, z in positions:
-        append_position(x)
-        append_position(y)
-        append_position(z)
-    body += _pack_floats(flat_positions)
-
-    flat_normals: list[float] = []
-    append_normal = flat_normals.append
-    for nx, ny, nz in normals:
-        append_normal(nx)
-        append_normal(ny)
-        append_normal(nz)
-    body += _pack_floats(flat_normals)
+    body += _pack_floats(chain.from_iterable(positions))
+    body += _pack_floats(chain.from_iterable(normals))
 
     parts = [
         _chunk(RW_STRUCT, bytes(body), rw_version),
@@ -523,12 +506,17 @@ def _build_skin_plg(rig: PedRig, rw_version: int) -> bytes:
         0,
     )
     payload += bytes(used_bones)
-    for indices_row in rig.bone_indices:
-        payload += bytes(int(bone) & 0xFF for bone in indices_row)
-    for weights_row in rig.bone_weights:
-        payload += _pack_floats(weights_row)
-    for matrix in rig.inverse_bind_matrices:
-        payload += _pack_floats(serialize_inverse_bind_matrix(matrix))
+    try:
+        payload += bytes(chain.from_iterable(rig.bone_indices))
+    except ValueError:
+        payload += bytes(int(bone) & 0xFF for bone in chain.from_iterable(rig.bone_indices))
+    payload += _pack_floats(chain.from_iterable(rig.bone_weights))
+    payload += _pack_floats(
+        chain.from_iterable(
+            serialize_inverse_bind_matrix(matrix)
+            for matrix in rig.inverse_bind_matrices
+        )
+    )
     payload += struct.pack("<III", 0, 0, 0)  # boneLimit, numMeshes, rleSize
     return _raw_chunk(RW_SKIN_PLG, bytes(payload), rw_version)
 
@@ -659,12 +647,7 @@ def _build_rigged_geometry(mesh: MeshData, rw_version: int, rig: PedRig) -> byte
         body += struct.pack("<fff", 1.0, 0.0, 1.0)
     # Rigged ped geometry carries no prelit colour block.
 
-    flat_uvs: list[float] = []
-    append_uv = flat_uvs.append
-    for u, v in uvs:
-        append_uv(u)
-        append_uv(1.0 - v)
-    body += _pack_floats(flat_uvs)
+    body += _pack_floats(chain.from_iterable((u, 1.0 - v) for u, v in uvs))
 
     corners = [0] * (len(triangles) * 4)
     offset = 0
@@ -678,22 +661,8 @@ def _build_rigged_geometry(mesh: MeshData, rw_version: int, rig: PedRig) -> byte
 
     body += struct.pack("<ffff", cx, cy, cz, radius)
     body += struct.pack("<II", 1, 1)
-
-    flat_positions: list[float] = []
-    append_position = flat_positions.append
-    for x, y, z in positions:
-        append_position(x)
-        append_position(y)
-        append_position(z)
-    body += _pack_floats(flat_positions)
-
-    flat_normals: list[float] = []
-    append_normal = flat_normals.append
-    for nx, ny, nz in normals:
-        append_normal(nx)
-        append_normal(ny)
-        append_normal(nz)
-    body += _pack_floats(flat_normals)
+    body += _pack_floats(chain.from_iterable(positions))
+    body += _pack_floats(chain.from_iterable(normals))
 
     extension = (
         _build_bin_mesh_plg(triangles, rw_version, library=rw_version)
@@ -881,8 +850,7 @@ def estimate_dff_size_bytes(
         material_list += _material_total_size(material)
 
     if rigged:
-        rig = compute_ped_rig(mesh)
-        used_count = len(rig.used_bone_indices)
+        used_count = count_used_sa_bones(mesh)
         # Rigged Geometry struct: header + surface props (legacy only) +
         # UVs + triangles + sphere + morph flags + positions + normals.
         # No prelit block, so vertices cost 32 bytes (UV + pos + normal).
@@ -1062,72 +1030,99 @@ def decimate_mesh_simple(mesh: MeshData, ratio: float) -> MeshData:
     # meets the target. The finest rung resolves UVs stored at MMD's 1/1024
     # precision and saturates at the distinct ``(position, uv)`` pairs, which is
     # as much detail as a vertex weld can preserve.
-    def _cluster_at(resolution: float):
-        cell = extent / resolution
-        inv_cell = 1.0 / cell
-        clusters: dict[tuple, int] = {}
+    def _count_clusters(resolution: float, limit: int) -> int:
+        inv_cell = resolution / extent
+        seen: set = set()
+        add = seen.add
+        if source_uvs is not None:
+            uv_scale = float(resolution)
+            for position, uv in zip(verts, source_uvs):
+                qx = floor((position[0] - min_x) * inv_cell)
+                qy = floor((position[1] - min_y) * inv_cell)
+                qz = floor((position[2] - min_z) * inv_cell)
+                key = (
+                    floor(uv[0] * uv_scale),
+                    floor(uv[1] * uv_scale),
+                    (qx << 28) | (qy << 14) | qz,
+                )
+                if key not in seen:
+                    add(key)
+                    if len(seen) > limit:
+                        return len(seen)
+            return len(seen)
+        for position in verts:
+            qx = floor((position[0] - min_x) * inv_cell)
+            qy = floor((position[1] - min_y) * inv_cell)
+            qz = floor((position[2] - min_z) * inv_cell)
+            key = (qx << 28) | (qy << 14) | qz
+            if key not in seen:
+                add(key)
+                if len(seen) > limit:
+                    return len(seen)
+        return len(seen)
+
+    def _build_clusters(resolution: float):
+        inv_cell = resolution / extent
+        clusters: dict = {}
         indices: list[int] = []
         append = indices.append
         get = clusters.get
         if source_uvs is not None:
             uv_scale = float(resolution)
             for position, uv in zip(verts, source_uvs):
+                qx = floor((position[0] - min_x) * inv_cell)
+                qy = floor((position[1] - min_y) * inv_cell)
+                qz = floor((position[2] - min_z) * inv_cell)
                 key = (
                     floor(uv[0] * uv_scale),
                     floor(uv[1] * uv_scale),
-                    floor((position[0] - min_x) * inv_cell),
-                    floor((position[1] - min_y) * inv_cell),
-                    floor((position[2] - min_z) * inv_cell),
+                    (qx << 28) | (qy << 14) | qz,
                 )
                 index = get(key)
                 if index is None:
                     index = len(clusters)
                     clusters[key] = index
                 append(index)
-            return len(clusters), clusters, indices
+            return clusters, indices
         for position in verts:
-            key = (
-                floor((position[0] - min_x) * inv_cell),
-                floor((position[1] - min_y) * inv_cell),
-                floor((position[2] - min_z) * inv_cell),
-            )
+            qx = floor((position[0] - min_x) * inv_cell)
+            qy = floor((position[1] - min_y) * inv_cell)
+            qz = floor((position[2] - min_z) * inv_cell)
+            key = (qx << 28) | (qy << 14) | qz
             index = get(key)
             if index is None:
                 index = len(clusters)
                 clusters[key] = index
             append(index)
-        return len(clusters), clusters, indices
+        return clusters, indices
 
-    coarsest = _cluster_at(1)
-    if coarsest[0] > target:
+    coarsest_count = _count_clusters(1.0, target)
+    if coarsest_count > target:
         # A single cell holds the whole mesh, so this can only happen with a
         # three vertex target and it is already the coarsest lattice there is.
-        best = coarsest
+        best_res = 1.0
+    elif _count_clusters(_MAX_DECIMATION_RESOLUTION, target) <= target:
+        best_res = _MAX_DECIMATION_RESOLUTION
     else:
-        best = coarsest
-        finest = _cluster_at(_MAX_DECIMATION_RESOLUTION)
-        if finest[0] <= target:
-            best = finest
-        else:
-            # The count only rises as the lattice refines, so bisect the
-            # resolution for the finest one that still meets the target. The
-            # bracket closes on a ratio, not an integer step, so the delivered
-            # count tracks the request closely instead of snapping to whichever
-            # power of two happens to straddle it.
-            low = 1.0  # coarsest resolution, known to fit the target
-            high = _MAX_DECIMATION_RESOLUTION  # finest, known to miss
-            for _attempt in range(24):
-                if high <= low * 1.01:
-                    break
-                middle = (low + high) * 0.5
-                count, clusters, indices = _cluster_at(middle)
-                if count <= target:
-                    low = middle
-                    best = (count, clusters, indices)
-                else:
-                    high = middle
+        # The count only rises as the lattice refines, so bisect the
+        # resolution for the finest one that still meets the target. The
+        # bracket closes on a ratio, not an integer step, so the delivered
+        # count tracks the request closely instead of snapping to whichever
+        # power of two happens to straddle it.
+        best_res = 1.0
+        low = 1.0  # coarsest resolution, known to fit the target
+        high = _MAX_DECIMATION_RESOLUTION  # finest, known to miss
+        for _attempt in range(24):
+            if high <= low * 1.01:
+                break
+            middle = (low + high) * 0.5
+            if _count_clusters(middle, target) <= target:
+                low = middle
+                best_res = middle
+            else:
+                high = middle
 
-    clusters, new_indices = best[1], best[2]
+    clusters, new_indices = _build_clusters(best_res)
     new_count = len(clusters)
     if new_count >= len(verts):
         return mesh

@@ -80,6 +80,28 @@ button { cursor: pointer; }
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
 }
+
+/* Over a flat solid background, backdrop-filter blur produces no visible gain
+   while keeping large offscreen compositor textures alive on the GPU. */
+[data-bg-mode="color"] header,
+[data-bg-mode="color"] aside,
+[data-bg-mode="color"] [role="status"][aria-label="Update notification"] {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+/* Pause all CSS animations when the window is hidden or minimized to stop 60Hz wakeups. */
+[data-window-hidden="true"] *,
+[data-window-hidden="true"] *::before,
+[data-window-hidden="true"] *::after {
+  animation-play-state: paused !important;
+}
+
+/* Defer offscreen layout/paint for long card/row lists. */
+.cv-auto {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 76px;
+}
 .panel { border: 1px solid rgba(255,255,255,.075); background: rgba(255,255,255,.028); border-radius: 18px; }
 .field { border: 1px solid rgba(255,255,255,.09); background: rgba(0,0,0,.24); color: #ededed; border-radius: 10px; }
 .field:focus,

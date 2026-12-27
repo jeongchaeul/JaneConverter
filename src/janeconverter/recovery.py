@@ -210,6 +210,8 @@ class RecoveryCoordinator:
             ):
                 continue
             if candidate == "audio-transcode":
+                if self.intent.target_format in {"mp3", "flac"}:
+                    continue
                 is_audio = bool(
                     (self.intent.expected_category and self.intent.expected_category.lower() in ("audio", "music"))
                     or self.intent.target_format in {"mp3", "flac", "wav", "aac", "ogg", "opus", "m4a", "aiff", "alac", "ac3", "wma", "caf", "au"}

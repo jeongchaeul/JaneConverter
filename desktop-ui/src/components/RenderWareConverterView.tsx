@@ -19,7 +19,6 @@ import {
   Wand2,
   X,
 } from "lucide-react";
-import { motion, AnimatePresence } from "framer-motion";
 import type { RwAddonSetupResult, RwBlenderInfo, RwConvertResult, RwInspectResult } from "../bridge";
 import { bridge } from "../bridge";
 import {
@@ -208,12 +207,16 @@ export function RenderWareConverterView({ onStatus, initialFilePath }: RenderWar
   const rwInputRef = useRef<HTMLInputElement>(null);
 
   const [copiedPath, setCopiedPath] = useState<string>("");
+  const copiedTimerRef = useRef<number | null>(null);
 
   const isMountedRef = useRef<boolean>(true);
   useEffect(() => {
     isMountedRef.current = true;
     return () => {
       isMountedRef.current = false;
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+      }
     };
   }, []);
 
@@ -776,7 +779,13 @@ export function RenderWareConverterView({ onStatus, initialFilePath }: RenderWar
   function handleCopyPath(path: string) {
     void navigator.clipboard.writeText(path);
     setCopiedPath(path);
-    setTimeout(() => setCopiedPath(""), 2000);
+    if (copiedTimerRef.current !== null) {
+      window.clearTimeout(copiedTimerRef.current);
+    }
+    copiedTimerRef.current = window.setTimeout(() => {
+      setCopiedPath("");
+      copiedTimerRef.current = null;
+    }, 2000);
     onStatus("Copied path to clipboard.");
   }
 
@@ -1452,18 +1461,14 @@ export function RenderWareConverterView({ onStatus, initialFilePath }: RenderWar
           )}
 
           {/* Conversion outcome */}
-          <AnimatePresence>
-            {convertResult && (
-              <motion.div
-                initial={{ opacity: 0, scale: 0.98 }}
-                animate={{ opacity: 1, scale: 1 }}
-                exit={{ opacity: 0, scale: 0.98 }}
-                className={`panel p-5 ${
-                  convertResult.success
-                    ? "border-emerald-500/25 bg-emerald-500/[0.04]"
-                    : "border-rose-500/25 bg-rose-500/[0.04]"
-                }`}
-              >
+          {convertResult && (
+            <div
+              className={`animate-fade-in panel p-5 ${
+                convertResult.success
+                  ? "border-emerald-500/25 bg-emerald-500/[0.04]"
+                  : "border-rose-500/25 bg-rose-500/[0.04]"
+              }`}
+            >
                 <div className="flex flex-wrap items-start justify-between gap-3 border-b border-white/[0.06] pb-3">
                   <div className="flex items-start gap-3">
                     <div
@@ -1684,9 +1689,8 @@ export function RenderWareConverterView({ onStatus, initialFilePath }: RenderWar
                     <span className="break-all">{convertResult.error}</span>
                   </div>
                 )}
-              </motion.div>
-            )}
-          </AnimatePresence>
+            </div>
+          )}
         </div>
       ) : (
         <div className="space-y-4">
@@ -1757,14 +1761,10 @@ export function RenderWareConverterView({ onStatus, initialFilePath }: RenderWar
             </div>
           )}
 
-          <AnimatePresence>
-            {inspectResult && (
-              <motion.div
-                initial={{ opacity: 0, y: 10 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0, y: -10 }}
-                className="panel space-y-4 p-5"
-              >
+          {inspectResult && (
+            <div
+              className="animate-fade-in panel space-y-4 p-5"
+            >
                 <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.06] pb-4">
                   <div className="min-w-0">
                     <div className="mono-label">RenderWare inspection</div>
@@ -1931,9 +1931,8 @@ export function RenderWareConverterView({ onStatus, initialFilePath }: RenderWar
                     Open file
                   </button>
                 </div>
-              </motion.div>
-            )}
-          </AnimatePresence>
+            </div>
+          )}
         </div>
       )}
     </div>

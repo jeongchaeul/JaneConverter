@@ -343,52 +343,23 @@ def _parse_clump(
             findings.atomic_count = max(findings.atomic_count, 1)
 
 
-def inspect_rw_file(path: str) -> RwInspectResult:
-    """Inspect a .dff or .txd file and report its structure.
-
-    Never raises for malformed input: problems land in ``errors`` and
-    recoverable oddities in ``warnings``.
-    """
+def _inspect_rw_bytes(
+    data: bytes, path: str, size_bytes: int | None = None
+) -> RwInspectResult:
+    """Inspect already-loaded .dff or .txd bytes and report their structure."""
     errors: list[str] = []
     warnings: list[str] = []
     findings = _Findings()
     extension = os.path.splitext(str(path))[1].lower()
     file_type = {".dff": "dff", ".txd": "txd"}.get(extension, "unknown")
-
-    size_bytes = 0
-    try:
-        size_bytes = os.path.getsize(path)
-        with open(path, "rb") as handle:
-            data = handle.read()
-    except OSError as exc:
-        errors.append(f"cannot read file: {exc}")
-        return RwInspectResult(
-            path=str(path),
-            file_type=file_type,
-            size_bytes=size_bytes,
-            rw_version_hex="0x00000000",
-            rw_version_label="unknown",
-            is_gtasa_compatible=False,
-            platform_id=None,
-            clump_count=0,
-            frame_count=0,
-            geometry_count=0,
-            atomic_count=0,
-            vertex_count=0,
-            triangle_count=0,
-            material_names=[],
-            texture_names=[],
-            textures=[],
-            warnings=warnings,
-            errors=errors,
-        )
+    actual_size = len(data) if size_bytes is None else size_bytes
 
     if len(data) < 12:
         errors.append(f"file is {len(data)} bytes, too short for a RenderWare chunk header")
         return RwInspectResult(
             path=str(path),
             file_type=file_type,
-            size_bytes=size_bytes,
+            size_bytes=actual_size,
             rw_version_hex="0x00000000",
             rw_version_label="unknown",
             is_gtasa_compatible=False,
@@ -448,9 +419,9 @@ def inspect_rw_file(path: str) -> RwInspectResult:
             f"native texture platform id is {findings.platform_id}, expected "
             f"{RW_PLATFORM_D3D8} (D3D8) or {RW_PLATFORM_D3D9} (D3D9)"
         )
-    if size_bytes > DEFAULT_MAX_SIZE_BYTES:
+    if actual_size > DEFAULT_MAX_SIZE_BYTES:
         warnings.append(
-            f"file is {size_bytes} bytes, above the {DEFAULT_MAX_SIZE_BYTES} byte SA budget"
+            f"file is {actual_size} bytes, above the {DEFAULT_MAX_SIZE_BYTES} byte SA budget"
         )
     for texture in findings.textures:
         if not texture.is_power_of_two:
@@ -468,7 +439,7 @@ def inspect_rw_file(path: str) -> RwInspectResult:
     return RwInspectResult(
         path=str(path),
         file_type=file_type,
-        size_bytes=size_bytes,
+        size_bytes=actual_size,
         rw_version_hex=rw_version_hex,
         rw_version_label=rw_version_label(root_version),
         is_gtasa_compatible=is_gtasa_compatible,
@@ -485,3 +456,42 @@ def inspect_rw_file(path: str) -> RwInspectResult:
         warnings=warnings,
         errors=errors,
     )
+
+
+def inspect_rw_file(path: str) -> RwInspectResult:
+    """Inspect a .dff or .txd file and report its structure.
+
+    Never raises for malformed input: problems land in ``errors`` and
+    recoverable oddities in ``warnings``.
+    """
+    extension = os.path.splitext(str(path))[1].lower()
+    file_type = {".dff": "dff", ".txd": "txd"}.get(extension, "unknown")
+
+    size_bytes = 0
+    try:
+        size_bytes = os.path.getsize(path)
+        with open(path, "rb") as handle:
+            data = handle.read()
+    except OSError as exc:
+        return RwInspectResult(
+            path=str(path),
+            file_type=file_type,
+            size_bytes=size_bytes,
+            rw_version_hex="0x00000000",
+            rw_version_label="unknown",
+            is_gtasa_compatible=False,
+            platform_id=None,
+            clump_count=0,
+            frame_count=0,
+            geometry_count=0,
+            atomic_count=0,
+            vertex_count=0,
+            triangle_count=0,
+            material_names=[],
+            texture_names=[],
+            textures=[],
+            warnings=[],
+            errors=[f"cannot read file: {exc}"],
+        )
+
+    return _inspect_rw_bytes(data, str(path), size_bytes=size_bytes)

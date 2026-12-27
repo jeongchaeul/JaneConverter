@@ -23,6 +23,7 @@ from PIL import Image
 
 _BLOCK_STRUCT = struct.Struct("<HHI")
 _ALPHA_HEAD_STRUCT = struct.Struct("<BB")
+_U64_STRUCT = struct.Struct("<Q")
 
 # 5/6 bit to 8 bit expansion, exactly as D3D does it.
 _EXPAND5 = tuple((v << 3) | (v >> 2) for v in range(32))
@@ -30,6 +31,11 @@ _EXPAND6 = tuple((v << 2) | (v >> 4) for v in range(64))
 # 8 bit to 5/6 bit quantisation with rounding.
 _TO5 = tuple((v * 31 + 127) // 255 for v in range(256))
 _TO6 = tuple((v * 63 + 127) // 255 for v in range(256))
+_TO5_SHIFT = tuple(v << 11 for v in _TO5)
+_TO6_SHIFT = tuple(v << 5 for v in _TO6)
+_LUMA_R = tuple(v * 77 for v in range(256))
+_LUMA_G = tuple(v * 150 for v in range(256))
+_LUMA_B = tuple(v * 29 for v in range(256))
 
 # Projection bucket -> DXT1 index. Bucket 0 is the low endpoint (index 1),
 # bucket 3 the high endpoint (index 0), buckets 1/2 the 1/3 and 2/3 blends
@@ -41,10 +47,12 @@ _COLOR_INDEX = (1, 3, 2, 0)
 # buckets 1..6 land on the blends counted back from a1 (indices 7..2).
 _ALPHA_INDEX = (1, 7, 6, 5, 4, 3, 2, 0)
 # Constant alpha block: a0 == a1 keeps the exact value at index 0.
+_FLAT_ALPHA_U64 = tuple(value | (value << 8) for value in range(256))
 _FLAT_ALPHA_BLOCK = tuple(
     _ALPHA_HEAD_STRUCT.pack(value, value) + b"\x00\x00\x00\x00\x00\x00"
     for value in range(256)
 )
+_BLOCK_CACHE_LIMIT = 4096
 
 
 def nearest_power_of_two(val: int, max_dim: int = 1024, min_dim: int = 16) -> int:
@@ -128,11 +136,119 @@ def _pad_to_multiple_of_four(rgba: bytes, width: int, height: int) -> tuple[byte
     for y in range(padded_h):
         src_y = (y if y < height else height - 1) * src_stride
         row = rgba[src_y : src_y + src_stride]
-        if padded_w != width:
-            row = row + row[-4:] * (padded_w - width)
         base = y * dst_stride
-        buf[base : base + dst_stride] = row
+        buf[base : base + src_stride] = row
+        if padded_w != width:
+            buf[base + src_stride : base + dst_stride] = row[-4:] * (padded_w - width)
     return bytes(buf), padded_w, padded_h
+
+
+def _color_block_values(
+    rs: bytes,
+    gs: bytes,
+    bs: bytes,
+    _to5=_TO5,
+    _to5_shift=_TO5_SHIFT,
+    _to6_shift=_TO6_SHIFT,
+    _expand5=_EXPAND5,
+    _expand6=_EXPAND6,
+    _luma_r=_LUMA_R,
+    _luma_g=_LUMA_G,
+    _luma_b=_LUMA_B,
+    _color_index=_COLOR_INDEX,
+) -> tuple[int, int, int]:
+    """Return ``(c0, c1, bits)`` for one 4x4 block in exact integer math."""
+    r0_val = rs[0]
+    g0_val = gs[0]
+    b0_val = bs[0]
+    if (
+        rs == bytes((r0_val,)) * 16
+        and gs == bytes((g0_val,)) * 16
+        and bs == bytes((b0_val,)) * 16
+    ):
+        c = _to5_shift[r0_val] | _to6_shift[g0_val] | _to5[b0_val]
+        return c, c, 0
+
+    first = 0
+    brightest = _luma_r[r0_val] + _luma_g[g0_val] + _luma_b[b0_val]
+    for i in range(1, 16):
+        luma = _luma_r[rs[i]] + _luma_g[gs[i]] + _luma_b[bs[i]]
+        if luma > brightest:
+            brightest = luma
+            first = i
+    far_r = rs[first]
+    far_g = gs[first]
+    far_b = bs[first]
+    second = first
+    spread = -1
+    for i in range(16):
+        delta_r = rs[i] - far_r
+        delta_g = gs[i] - far_g
+        delta_b = bs[i] - far_b
+        distance = delta_r * delta_r + delta_g * delta_g + delta_b * delta_b
+        if distance > spread:
+            spread = distance
+            second = i
+
+    c0 = _to5_shift[far_r] | _to6_shift[far_g] | _to5[far_b]
+    c1 = _to5_shift[rs[second]] | _to6_shift[gs[second]] | _to5[bs[second]]
+    if c0 < c1:
+        c0, c1 = c1, c0
+    elif c0 == c1:
+        return c0, c1, 0
+
+    er0 = _expand5[c0 >> 11]
+    eg0 = _expand6[(c0 >> 5) & 0x3F]
+    eb0 = _expand5[c0 & 0x1F]
+    er1 = _expand5[c1 >> 11]
+    eg1 = _expand6[(c1 >> 5) & 0x3F]
+    eb1 = _expand5[c1 & 0x1F]
+
+    dr = er0 - er1
+    dg = eg0 - eg1
+    db = eb0 - eb1
+    denom = dr * dr + dg * dg + db * db
+    half = denom >> 1
+    bias = er1 * dr + eg1 * dg + eb1 * db
+    bits = 0
+    for i in range(16):
+        dot = rs[i] * dr + gs[i] * dg + bs[i] * db - bias
+        if dot <= 0:
+            t = 0
+        elif dot >= denom:
+            t = 3
+        else:
+            t = (3 * dot + half) // denom
+        bits |= _color_index[t] << (i << 1)
+    return c0, c1, bits
+
+
+def _alpha_block_u64(
+    a: bytes,
+    _alpha_index=_ALPHA_INDEX,
+    _flat_alpha_u64=_FLAT_ALPHA_U64,
+) -> int:
+    """Return the little-endian 64-bit representation of one DXT5 alpha block."""
+    a0_val = a[0]
+    if a == bytes((a0_val,)) * 16:
+        return _flat_alpha_u64[a0_val]
+    amax = max(a)
+    amin = min(a)
+    if amax == amin:
+        return _flat_alpha_u64[amax]
+
+    scale = (7 << 16) // (amax - amin)
+    bits = 0
+    shift = 0
+    for value in a:
+        q = (((value - amin) * scale) + 0x8000) >> 16
+        if q > 7:
+            q = 7
+        elif q < 0:
+            q = 0
+        bits |= _alpha_index[q] << shift
+        shift += 3
+    return amax | (amin << 8) | (bits << 16)
 
 
 def _color_block(
@@ -151,77 +267,20 @@ def _color_block(
     if r0 == r1 == r2 == r3:
         pixel = r0[:4]
         if r0 == pixel * 4:
-            # Uniform block: every pixel is the same colour, so c0 == c1
-            # selects the exact colour at index 0 without the channel work.
             c = (_to5[pixel[0]] << 11) | (_to6[pixel[1]] << 5) | _to5[pixel[2]]
             return _pack(c, c, 0)
-    # Gather each channel into a contiguous 16 byte strand: 4 rows x 4 pixels.
     rs = r0[0::4] + r1[0::4] + r2[0::4] + r3[0::4]
     gs = r0[1::4] + r1[1::4] + r2[1::4] + r3[1::4]
     bs = r0[2::4] + r1[2::4] + r2[2::4] + r3[2::4]
-
-    # Endpoints are two real block pixels. A channel bounding box picks the
-    # corners of the box instead: a red|blue block gets magenta and black, an
-    # axis neither colour lies on, so both collapse onto the black endpoint.
-    # Start at the brightest pixel and jump to the pixel furthest from it: that
-    # pair always spans the colour spread the block actually contains.
-    luma = [rs[i] * 77 + gs[i] * 150 + bs[i] * 29 for i in range(16)]
-    first = 0
-    brightest = luma[0]
-    for i in range(1, 16):
-        if luma[i] > brightest:
-            brightest = luma[i]
-            first = i
-    far_r = rs[first]
-    far_g = gs[first]
-    far_b = bs[first]
-    second = first
-    spread = -1
-    for i in range(16):
-        delta_r = rs[i] - far_r
-        delta_g = gs[i] - far_g
-        delta_b = bs[i] - far_b
-        distance = delta_r * delta_r + delta_g * delta_g + delta_b * delta_b
-        if distance > spread:
-            spread = distance
-            second = i
-
-    c0 = (_to5[far_r] << 11) | (_to6[far_g] << 5) | _to5[far_b]
-    c1 = (_to5[rs[second]] << 11) | (_to6[gs[second]] << 5) | _to5[bs[second]]
-    if c0 < c1:
-        c0, c1 = c1, c0
-    elif c0 == c1:
-        # Flat block: c0 == c1 selects RenderWare's 3 colour mode, where index 0
-        # is c0 exactly. Every index stays 0, so no pixel can land on the
-        # transparent index 3 and the block decodes to the precise colour.
-        return _pack(c0, c1, 0)
-
-    er0 = _expand5[c0 >> 11]
-    eg0 = _expand6[(c0 >> 5) & 0x3F]
-    eb0 = _expand5[c0 & 0x1F]
-    er1 = _expand5[c1 >> 11]
-    eg1 = _expand6[(c1 >> 5) & 0x3F]
-    eb1 = _expand5[c1 & 0x1F]
-
-    dr = er0 - er1
-    dg = eg0 - eg1
-    db = eb0 - eb1
-    denom = dr * dr + dg * dg + db * db
-    half = denom >> 1
-    bits = 0
-    # A distinct c0/c1 pair always expands to a non-zero axis, so denom > 0.
-    # t = round(3 * dot(p - c1, d) / |d|^2) in exact integers: a truncated
-    # 16.16 scale used to lose whole buckets on wide blocks (a red|blue pair
-    # has |d|^2 = 130050, where the old scale collapsed to 1).
-    for i in range(16):
-        dot = (rs[i] - er1) * dr + (gs[i] - eg1) * dg + (bs[i] - eb1) * db
-        if dot <= 0:
-            t = 0
-        elif dot >= denom:
-            t = 3
-        else:
-            t = (3 * dot + half) // denom
-        bits |= _color_index[t] << (i << 1)
+    c0, c1, bits = _color_block_values(
+        rs,
+        gs,
+        bs,
+        _to5=_to5,
+        _expand5=_expand5,
+        _expand6=_expand6,
+        _color_index=_color_index,
+    )
     return _pack(c0, c1, bits)
 
 
@@ -240,24 +299,8 @@ def _alpha_block(
         if r0 == pixel * 4:
             return _flat_alpha[pixel[3]]
     a = r0[3::4] + r1[3::4] + r2[3::4] + r3[3::4]
-    amax = max(a)
-    amin = min(a)
-    if amax == amin:
-        # Single alpha value: a0 == a1 keeps the exact value at index 0.
-        return _flat_alpha[amax]
-
-    scale = (7 << 16) // (amax - amin)
-    bits = 0
-    shift = 0
-    for value in a:
-        q = (((value - amin) * scale) + 0x8000) >> 16
-        if q > 7:
-            q = 7
-        elif q < 0:
-            q = 0
-        bits |= _alpha_index[q] << shift
-        shift += 3
-    return _pack_head(amax, amin) + bits.to_bytes(6, "little")
+    val = _alpha_block_u64(a, _alpha_index=_alpha_index)
+    return _U64_STRUCT.pack(val)
 
 
 def _validate(rgba: bytes, width: int, height: int) -> int:
@@ -283,27 +326,61 @@ def encode_dxt1_rgba(rgba_bytes: bytes, width: int, height: int) -> bytes:
         raw = bytes(rgba_bytes[:need])
     data, pw, ph = _pad_to_multiple_of_four(raw, width, height)
 
-    color_block = _color_block
+    # De-interleave channel planes once per mip level so each block gathers
+    # contiguous 4-byte slices instead of strided slices per row.
+    r_plane = data[0::4]
+    g_plane = data[1::4]
+    b_plane = data[2::4]
+
     blocks_w = pw >> 2
-    stride = pw * 4
-    out = bytearray()
-    append = out.extend
-    for by in range(ph >> 2):
-        base = by * 4 * stride
-        b0 = base
-        b1 = base + stride
-        b2 = base + 2 * stride
-        b3 = base + 3 * stride
+    blocks_h = ph >> 2
+    out = bytearray(blocks_w * blocks_h * 8)
+    pack_into = _BLOCK_STRUCT.pack_into
+    color_block_values = _color_block_values
+    color_cache: dict[bytes, tuple[int, int, int]] = {}
+    cache_limit = _BLOCK_CACHE_LIMIT
+    prev_ckey: bytes | None = None
+    prev_cval = (0, 0, 0)
+    out_off = 0
+    row_span = pw * 4
+
+    for by in range(blocks_h):
+        p0 = by * row_span
+        p1 = p0 + pw
+        p2 = p1 + pw
+        p3 = p2 + pw
+        rr0 = r_plane[p0 : p0 + pw]
+        rr1 = r_plane[p1 : p1 + pw]
+        rr2 = r_plane[p2 : p2 + pw]
+        rr3 = r_plane[p3 : p3 + pw]
+        gr0 = g_plane[p0 : p0 + pw]
+        gr1 = g_plane[p1 : p1 + pw]
+        gr2 = g_plane[p2 : p2 + pw]
+        gr3 = g_plane[p3 : p3 + pw]
+        br0 = b_plane[p0 : p0 + pw]
+        br1 = b_plane[p1 : p1 + pw]
+        br2 = b_plane[p2 : p2 + pw]
+        br3 = b_plane[p3 : p3 + pw]
         for bx in range(blocks_w):
-            off = bx << 4
-            append(
-                color_block(
-                    data[b0 + off : b0 + off + 16],
-                    data[b1 + off : b1 + off + 16],
-                    data[b2 + off : b2 + off + 16],
-                    data[b3 + off : b3 + off + 16],
-                )
-            )
+            off = bx << 2
+            end = off + 4
+            rs = rr0[off:end] + rr1[off:end] + rr2[off:end] + rr3[off:end]
+            gs = gr0[off:end] + gr1[off:end] + gr2[off:end] + gr3[off:end]
+            bs = br0[off:end] + br1[off:end] + br2[off:end] + br3[off:end]
+            ckey = rs + gs + bs
+            if ckey == prev_ckey:
+                c0, c1, bits = prev_cval
+            else:
+                cached = color_cache.get(ckey)
+                if cached is None:
+                    cached = color_block_values(rs, gs, bs)
+                    if len(color_cache) < cache_limit:
+                        color_cache[ckey] = cached
+                prev_ckey = ckey
+                prev_cval = cached
+                c0, c1, bits = cached
+            pack_into(out, out_off, c0, c1, bits)
+            out_off += 8
     return bytes(out)
 
 
@@ -320,26 +397,82 @@ def encode_dxt5_rgba(rgba_bytes: bytes, width: int, height: int) -> bytes:
         raw = bytes(rgba_bytes[:need])
     data, pw, ph = _pad_to_multiple_of_four(raw, width, height)
 
-    alpha_block = _alpha_block
-    color_block = _color_block
+    r_plane = data[0::4]
+    g_plane = data[1::4]
+    b_plane = data[2::4]
+    a_plane = data[3::4]
+
     blocks_w = pw >> 2
-    stride = pw * 4
-    out = bytearray()
-    append = out.extend
-    for by in range(ph >> 2):
-        base = by * 4 * stride
-        b0 = base
-        b1 = base + stride
-        b2 = base + 2 * stride
-        b3 = base + 3 * stride
+    blocks_h = ph >> 2
+    out = bytearray(blocks_w * blocks_h * 16)
+    pack_block_into = _BLOCK_STRUCT.pack_into
+    pack_u64_into = _U64_STRUCT.pack_into
+    color_block_values = _color_block_values
+    alpha_block_u64 = _alpha_block_u64
+    color_cache: dict[bytes, tuple[int, int, int]] = {}
+    alpha_cache: dict[bytes, int] = {}
+    cache_limit = _BLOCK_CACHE_LIMIT
+    prev_ckey: bytes | None = None
+    prev_cval = (0, 0, 0)
+    prev_akey: bytes | None = None
+    prev_aval = 0
+    out_off = 0
+    row_span = pw * 4
+
+    for by in range(blocks_h):
+        p0 = by * row_span
+        p1 = p0 + pw
+        p2 = p1 + pw
+        p3 = p2 + pw
+        rr0 = r_plane[p0 : p0 + pw]
+        rr1 = r_plane[p1 : p1 + pw]
+        rr2 = r_plane[p2 : p2 + pw]
+        rr3 = r_plane[p3 : p3 + pw]
+        gr0 = g_plane[p0 : p0 + pw]
+        gr1 = g_plane[p1 : p1 + pw]
+        gr2 = g_plane[p2 : p2 + pw]
+        gr3 = g_plane[p3 : p3 + pw]
+        br0 = b_plane[p0 : p0 + pw]
+        br1 = b_plane[p1 : p1 + pw]
+        br2 = b_plane[p2 : p2 + pw]
+        br3 = b_plane[p3 : p3 + pw]
+        ar0 = a_plane[p0 : p0 + pw]
+        ar1 = a_plane[p1 : p1 + pw]
+        ar2 = a_plane[p2 : p2 + pw]
+        ar3 = a_plane[p3 : p3 + pw]
         for bx in range(blocks_w):
-            off = bx << 4
-            r0 = data[b0 + off : b0 + off + 16]
-            r1 = data[b1 + off : b1 + off + 16]
-            r2 = data[b2 + off : b2 + off + 16]
-            r3 = data[b3 + off : b3 + off + 16]
-            append(alpha_block(r0, r1, r2, r3))
-            append(color_block(r0, r1, r2, r3))
+            off = bx << 2
+            end = off + 4
+            ab = ar0[off:end] + ar1[off:end] + ar2[off:end] + ar3[off:end]
+            if ab == prev_akey:
+                alpha_val = prev_aval
+            else:
+                alpha_cached = alpha_cache.get(ab)
+                if alpha_cached is None:
+                    alpha_cached = alpha_block_u64(ab)
+                    if len(alpha_cache) < cache_limit:
+                        alpha_cache[ab] = alpha_cached
+                prev_akey = ab
+                prev_aval = alpha_cached
+                alpha_val = alpha_cached
+            rs = rr0[off:end] + rr1[off:end] + rr2[off:end] + rr3[off:end]
+            gs = gr0[off:end] + gr1[off:end] + gr2[off:end] + gr3[off:end]
+            bs = br0[off:end] + br1[off:end] + br2[off:end] + br3[off:end]
+            ckey = rs + gs + bs
+            if ckey == prev_ckey:
+                c0, c1, bits = prev_cval
+            else:
+                cached = color_cache.get(ckey)
+                if cached is None:
+                    cached = color_block_values(rs, gs, bs)
+                    if len(color_cache) < cache_limit:
+                        color_cache[ckey] = cached
+                prev_ckey = ckey
+                prev_cval = cached
+                c0, c1, bits = cached
+            pack_u64_into(out, out_off, alpha_val)
+            pack_block_into(out, out_off + 8, c0, c1, bits)
+            out_off += 16
     return bytes(out)
 
 
@@ -383,12 +516,19 @@ def prepare_texture_mipmaps(
         converted = image.convert("RGBA")
     target_w, target_h = compute_target_dimensions(converted.width, converted.height, max_dim)
     if (target_w, target_h) != converted.size:
-        converted = converted.resize((target_w, target_h), Image.LANCZOS)
-    if deferred_rgba:
-        converted = converted.convert("RGBA")
+        resized = converted.resize((target_w, target_h), Image.LANCZOS)
+        if converted is not image:
+            converted.close()
+        converted = resized
 
-    has_alpha = _meaningful_alpha(converted)
-    levels = [converted.tobytes()]
+    if deferred_rgba:
+        has_alpha = False
+        level0_img = converted.convert("RGBA")
+        levels = [level0_img.tobytes()]
+        level0_img.close()
+    else:
+        has_alpha = _meaningful_alpha(converted)
+        levels = [converted.tobytes()]
 
     if generate_mipmaps:
         width, height = target_w, target_h
@@ -396,7 +536,19 @@ def prepare_texture_mipmaps(
         while width > 1 or height > 1:
             width = max(width >> 1, 1)
             height = max(height >> 1, 1)
-            current = current.resize((width, height), Image.LANCZOS)
-            levels.append(current.tobytes())
+            next_img = current.resize((width, height), Image.LANCZOS)
+            if current is not image and current is not converted:
+                current.close()
+            current = next_img
+            if deferred_rgba:
+                rgba_mip = current.convert("RGBA")
+                levels.append(rgba_mip.tobytes())
+                rgba_mip.close()
+            else:
+                levels.append(current.tobytes())
+        if current is not image and current is not converted:
+            current.close()
+    if converted is not image:
+        converted.close()
 
     return target_w, target_h, has_alpha, levels

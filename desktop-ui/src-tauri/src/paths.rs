@@ -4,7 +4,8 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -314,6 +315,7 @@ pub fn set_data_root(path: &Path) -> io::Result<PathBuf> {
         fs::create_dir_all(parent)?;
     }
     fs::write(data_root_override_path(), cleaned.as_bytes())?;
+    invalidate_kv_cache();
     Ok(target)
 }
 
@@ -354,8 +356,9 @@ pub fn now_stamp() -> u128 {
 
 pub fn prepare_command(command: &mut Command) {
     let runtime_bins = runtime_bin_candidates()
-        .into_iter()
+        .iter()
         .filter(|path| path.is_dir())
+        .cloned()
         .collect::<Vec<_>>();
     if !runtime_bins.is_empty() {
         let mut paths = runtime_bins;
@@ -382,22 +385,25 @@ pub fn prepare_command(command: &mut Command) {
     command.creation_flags(CREATE_NO_WINDOW);
 }
 
-fn runtime_bin_candidates() -> Vec<PathBuf> {
-    let mut candidates = Vec::with_capacity(8);
-    candidates.push(project_root().join("bin"));
-    if let Ok(executable) = std::env::current_exe() {
-        if let Some(directory) = executable.parent() {
-            candidates.extend(
-                project_root_candidates(directory)
-                    .into_iter()
-                    .map(|root| root.join("bin")),
-            );
-            if let Some(runtime) = macos_bundle_runtime(directory) {
-                candidates.push(runtime.join("bin"));
+fn runtime_bin_candidates() -> &'static [PathBuf] {
+    static CANDIDATES: OnceLock<Vec<PathBuf>> = OnceLock::new();
+    CANDIDATES.get_or_init(|| {
+        let mut candidates = Vec::with_capacity(8);
+        candidates.push(project_root().join("bin"));
+        if let Ok(executable) = std::env::current_exe() {
+            if let Some(directory) = executable.parent() {
+                candidates.extend(
+                    project_root_candidates(directory)
+                        .into_iter()
+                        .map(|root| root.join("bin")),
+                );
+                if let Some(runtime) = macos_bundle_runtime(directory) {
+                    candidates.push(runtime.join("bin"));
+                }
             }
         }
-    }
-    candidates
+        candidates
+    })
 }
 
 pub(crate) fn executable_candidates(name: &str) -> Vec<String> {
@@ -461,33 +467,38 @@ pub fn command_available(program: &str) -> bool {
 }
 
 pub fn find_ffmpeg() -> PathBuf {
-    let root = project_root();
-    let mut candidates = vec![
-        root.join("bin").join(ffmpeg_name()),
-        root.join(ffmpeg_name()),
-    ];
-    if let Ok(executable) = std::env::current_exe() {
-        if let Some(directory) = executable.parent() {
-            candidates.push(directory.join(ffmpeg_name()));
-            candidates.extend(
-                project_root_candidates(directory)
-                    .into_iter()
-                    .map(|root| root.join("bin").join(ffmpeg_name())),
-            );
-            if let Some(runtime) = macos_bundle_runtime(directory) {
-                candidates.push(runtime.join("bin").join(ffmpeg_name()));
+    static FFMPEG: OnceLock<PathBuf> = OnceLock::new();
+    FFMPEG
+        .get_or_init(|| {
+            let root = project_root();
+            let mut candidates = vec![
+                root.join("bin").join(ffmpeg_name()),
+                root.join(ffmpeg_name()),
+            ];
+            if let Ok(executable) = std::env::current_exe() {
+                if let Some(directory) = executable.parent() {
+                    candidates.push(directory.join(ffmpeg_name()));
+                    candidates.extend(
+                        project_root_candidates(directory)
+                            .into_iter()
+                            .map(|root| root.join("bin").join(ffmpeg_name())),
+                    );
+                    if let Some(runtime) = macos_bundle_runtime(directory) {
+                        candidates.push(runtime.join("bin").join(ffmpeg_name()));
+                    }
+                }
             }
-        }
-    }
-    for candidate in candidates {
-        if candidate.is_file() {
-            return candidate;
-        }
-    }
-    if let Some(candidate) = find_executable_in_path(ffmpeg_name()) {
-        return candidate;
-    }
-    PathBuf::from(ffmpeg_name())
+            for candidate in candidates {
+                if candidate.is_file() {
+                    return candidate;
+                }
+            }
+            if let Some(candidate) = find_executable_in_path(ffmpeg_name()) {
+                return candidate;
+            }
+            PathBuf::from(ffmpeg_name())
+        })
+        .clone()
 }
 
 pub fn find_python() -> PathBuf {
@@ -523,22 +534,86 @@ fn parse_kv_str(content: &str) -> HashMap<String, String> {
     values
 }
 
-pub fn read_kv() -> HashMap<String, String> {
-    if let Ok(content) = fs::read_to_string(settings_path()) {
-        let values = parse_kv_str(&content);
-        if !values.is_empty() {
-            return values;
-        }
+struct CachedKv {
+    path: PathBuf,
+    modified: Option<SystemTime>,
+    len: u64,
+    values: HashMap<String, String>,
+}
+
+static KV_CACHE: OnceLock<Mutex<Option<CachedKv>>> = OnceLock::new();
+
+fn kv_cache() -> &'static Mutex<Option<CachedKv>> {
+    KV_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn invalidate_kv_cache() {
+    if let Ok(mut guard) = kv_cache().lock() {
+        *guard = None;
     }
-    if let Some(backup) = settings_backup_path() {
-        if let Ok(content) = fs::read_to_string(backup) {
+}
+
+fn kv_metadata(path: &Path) -> Option<(Option<SystemTime>, u64)> {
+    let metadata = fs::metadata(path).ok()?;
+    Some((metadata.modified().ok(), metadata.len()))
+}
+
+pub fn read_kv() -> HashMap<String, String> {
+    let primary = settings_path();
+    let primary_meta = kv_metadata(&primary);
+    if let Some((modified, len)) = primary_meta {
+        if let Ok(guard) = kv_cache().lock() {
+            if let Some(cached) = guard.as_ref() {
+                if cached.path == primary && cached.modified == modified && cached.len == len {
+                    return cached.values.clone();
+                }
+            }
+        }
+        if let Ok(content) = fs::read_to_string(&primary) {
             let values = parse_kv_str(&content);
             if !values.is_empty() {
+                if let Ok(mut guard) = kv_cache().lock() {
+                    *guard = Some(CachedKv {
+                        path: primary,
+                        modified,
+                        len,
+                        values: values.clone(),
+                    });
+                }
                 return values;
             }
         }
     }
+    if let Some(backup) = settings_backup_path() {
+        if let Some((modified, len)) = kv_metadata(&backup) {
+            if let Ok(guard) = kv_cache().lock() {
+                if let Some(cached) = guard.as_ref() {
+                    if cached.path == backup && cached.modified == modified && cached.len == len {
+                        return cached.values.clone();
+                    }
+                }
+            }
+            if let Ok(content) = fs::read_to_string(&backup) {
+                let values = parse_kv_str(&content);
+                if !values.is_empty() {
+                    if let Ok(mut guard) = kv_cache().lock() {
+                        *guard = Some(CachedKv {
+                            path: backup,
+                            modified,
+                            len,
+                            values: values.clone(),
+                        });
+                    }
+                    return values;
+                }
+            }
+        }
+    }
     HashMap::new()
+}
+
+pub fn performance_monitor_enabled_setting() -> bool {
+    parse_bool(&read_kv(), "enable_performance_monitor", false)
 }
 
 fn parse_bool(values: &HashMap<String, String>, key: &str, default: bool) -> bool {
@@ -548,7 +623,7 @@ fn parse_bool(values: &HashMap<String, String>, key: &str, default: bool) -> boo
         .unwrap_or(default)
 }
 
-static GPU_CACHE: std::sync::OnceLock<(bool, String)> = std::sync::OnceLock::new();
+static GPU_CACHE: std::sync::OnceLock<(bool, String, bool)> = std::sync::OnceLock::new();
 
 /// `ffmpeg -encoders` reports every encoder the binary was compiled with, so an
 /// encoder name alone is not proof the host has the hardware. The static Linux
@@ -569,51 +644,65 @@ fn vaapi_device_available() -> bool {
     })
 }
 
+fn gpu_cache_entry() -> &'static (bool, String, bool) {
+    GPU_CACHE.get_or_init(|| {
+        let ffmpeg = find_ffmpeg();
+        let output = run_command(
+            ffmpeg.to_str().unwrap_or("ffmpeg"),
+            &["-hide_banner", "-encoders"],
+        );
+        let ffmpeg_ready = output
+            .as_ref()
+            .map(|value| value.status.success())
+            .unwrap_or(false);
+        let text = output
+            .ok()
+            .map(|value| String::from_utf8_lossy(&value.stdout).to_ascii_lowercase())
+            .unwrap_or_default();
+
+        // Windows and macOS expose one encoder per vendor driver, so the
+        // encoder name is a reliable signal there.
+        #[cfg(not(target_os = "linux"))]
+        {
+            if text.contains("h264_nvenc") {
+                return (true, "NVIDIA NVENC".into(), ffmpeg_ready);
+            }
+            if text.contains("h264_amf") {
+                return (true, "AMD AMF".into(), ffmpeg_ready);
+            }
+            if text.contains("h264_qsv") {
+                return (true, "Intel Quick Sync".into(), ffmpeg_ready);
+            }
+            if text.contains("h264_videotoolbox") {
+                return (true, "Apple VideoToolbox".into(), ffmpeg_ready);
+            }
+            return (false, "CPU mode".into(), ffmpeg_ready);
+        }
+
+        // On Linux every vendor path (NVIDIA, AMD, Intel) runs through
+        // VAAPI, and the bundled static FFmpeg advertises all the vendor
+        // encoders on every machine. A render node is the only honest test,
+        // so the label is deliberately vendor-neutral.
+        #[cfg(target_os = "linux")]
+        {
+            if text.contains("h264_vaapi") && vaapi_device_available() {
+                return (true, "VAAPI".into(), ffmpeg_ready);
+            }
+            return (false, "CPU mode".into(), ffmpeg_ready);
+        }
+    })
+}
+
 pub fn detect_gpu() -> (bool, String) {
-    GPU_CACHE
-        .get_or_init(|| {
-            let ffmpeg = find_ffmpeg();
-            let output = run_command(
-                ffmpeg.to_str().unwrap_or("ffmpeg"),
-                &["-hide_banner", "-encoders"],
-            );
-            let text = output
-                .ok()
-                .map(|value| String::from_utf8_lossy(&value.stdout).to_ascii_lowercase())
-                .unwrap_or_default();
+    let entry = gpu_cache_entry();
+    (entry.0, entry.1.clone())
+}
 
-            // Windows and macOS expose one encoder per vendor driver, so the
-            // encoder name is a reliable signal there.
-            #[cfg(not(target_os = "linux"))]
-            {
-                if text.contains("h264_nvenc") {
-                    return (true, "NVIDIA NVENC".into());
-                }
-                if text.contains("h264_amf") {
-                    return (true, "AMD AMF".into());
-                }
-                if text.contains("h264_qsv") {
-                    return (true, "Intel Quick Sync".into());
-                }
-                if text.contains("h264_videotoolbox") {
-                    return (true, "Apple VideoToolbox".into());
-                }
-                return (false, "CPU mode".into());
-            }
-
-            // On Linux every vendor path (NVIDIA, AMD, Intel) runs through
-            // VAAPI, and the bundled static FFmpeg advertises all the vendor
-            // encoders on every machine. A render node is the only honest test,
-            // so the label is deliberately vendor-neutral.
-            #[cfg(target_os = "linux")]
-            {
-                if text.contains("h264_vaapi") && vaapi_device_available() {
-                    return (true, "VAAPI".into());
-                }
-                return (false, "CPU mode".into());
-            }
-        })
-        .clone()
+pub fn is_ffmpeg_ready(ffmpeg: &Path) -> bool {
+    if GPU_CACHE.get().is_some_and(|entry| entry.2) {
+        return true;
+    }
+    command_available(ffmpeg.to_str().unwrap_or("ffmpeg"))
 }
 
 pub fn settings_get_internal() -> ConverterSettings {
@@ -874,6 +963,7 @@ pub fn write_settings(settings: &ConverterSettings) -> io::Result<()> {
     if let Some(backup) = settings_backup_path() {
         let _ = write_atomic(&backup, &body);
     }
+    invalidate_kv_cache();
     Ok(())
 }
 

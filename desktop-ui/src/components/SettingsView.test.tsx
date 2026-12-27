@@ -886,16 +886,17 @@ describe("Settings updates", () => {
     expect(generate).toBeDefined();
     await act(async () => {
       generate?.click();
-      await Promise.resolve();
-      await Promise.resolve();
+      await new Promise((resolve) => setTimeout(resolve, 0));
     });
 
-    expect(matugenExtract.run).toHaveBeenCalledWith(
-      "data:image/svg+xml;utf8,<svg></svg>",
-      "vibrant",
-      "dark",
-    );
-    expect(onAccentColorChange).toHaveBeenCalledWith("#00d4ea");
+    await vi.waitFor(() => {
+      expect(matugenExtract.run).toHaveBeenCalledWith(
+        "data:image/svg+xml;utf8,<svg></svg>",
+        "vibrant",
+        "dark",
+      );
+      expect(onAccentColorChange).toHaveBeenCalledWith("#00d4ea");
+    });
     expect(onBgColorChange).toHaveBeenCalledWith("#081318");
     expect(onWallpaperMaskColorChange).toHaveBeenCalledWith("#04090d");
     expect(onSidebarColorChange).toHaveBeenCalledWith("#0d1c22");
@@ -910,9 +911,11 @@ describe("Settings updates", () => {
     onAccentColorChange.mockClear();
     await act(async () => {
       candidateDots[1]?.click();
-      await Promise.resolve();
+      await new Promise((resolve) => setTimeout(resolve, 0));
     });
-    expect(onAccentColorChange).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => {
+      expect(onAccentColorChange).toHaveBeenCalledTimes(1);
+    });
     expect(onAccentColorChange).toHaveBeenCalledWith(expect.stringMatching(/^#[0-9a-f]{6}$/));
 
     matugenExtract.run.mockClear();
@@ -922,10 +925,11 @@ describe("Settings updates", () => {
     expect(preset).toBeDefined();
     await act(async () => {
       preset?.click();
-      await Promise.resolve();
-      await Promise.resolve();
+      await new Promise((resolve) => setTimeout(resolve, 0));
     });
-    expect(matugenExtract.run).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => {
+      expect(matugenExtract.run).toHaveBeenCalledTimes(1);
+    });
     expect(matugenExtract.run.mock.calls[0][0]).toContain("data:image/svg+xml");
     expect(matugenExtract.run.mock.calls[0][1]).toBe("vibrant");
     expect(matugenExtract.run.mock.calls[0][2]).toBe("dark");

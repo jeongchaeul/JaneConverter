@@ -14,37 +14,31 @@ import xml.etree.ElementTree as ET
 from typing import Any, Dict, Optional, Tuple
 
 from .models import TARGET_PROFILES, normalize_als_target_key
-from .parser import AlsParseError, MAX_ALS_FILE_SIZE, parse_als
+from .parser import AlsParseError, MAX_ALS_FILE_SIZE, parse_als_with_root
 
 
 def migrate_als_bytes(data: bytes, target_version: str) -> Tuple[bytes, Dict[str, Any]]:
     """Migrate in-memory ALS project bytes to target Ableton Live version."""
-    project = parse_als(data)
-
     target_key = normalize_als_target_key(target_version)
     profile = TARGET_PROFILES.get(target_key)
     if not profile:
         supported = ", ".join(f"Live {k}" for k in TARGET_PROFILES)
         raise ValueError(f"Unsupported target Ableton Live version '{target_version}'. Supported targets: {supported}.")
 
-    # Parse and modify XML tree
-    root = ET.fromstring(project.raw_xml)
+    project, root = parse_als_with_root(data, keep_raw_xml=False)
     if root.tag != "Ableton":
         raise ValueError("Root element is not <Ableton>.")
 
-    # Retarget root version attributes
+    # Retarget root version attributes in place and stream straight into gzip
     root.attrib["Creator"] = profile["creator"]
     root.attrib["MinorVersion"] = profile["minor"]
     root.attrib["SchemaChangeCount"] = profile["schema"]
 
     out_io = io.BytesIO()
-    # Write standard XML declaration and formatted tree
     tree = ET.ElementTree(root)
-    tree.write(out_io, encoding="utf-8", xml_declaration=True)
-    xml_payload = out_io.getvalue()
-
-    # Re-compress with gzip
-    compressed_bytes = gzip.compress(xml_payload, compresslevel=6)
+    with gzip.GzipFile(fileobj=out_io, mode="wb", compresslevel=6) as gz_file:
+        tree.write(gz_file, encoding="utf-8", xml_declaration=True)
+    compressed_bytes = out_io.getvalue()
 
     summary = {
         "success": True,

@@ -1,8 +1,8 @@
-import { useEffect, useState } from "react";
+import { memo, useEffect, useState } from "react";
 import { CircleHelp, Copy, Cpu, HardDrive, Minus, Square, X } from "lucide-react";
 import { bridge, type RuntimeInfo } from "../bridge";
 
-export function Topbar({ runtime }: { runtime: RuntimeInfo | null }) {
+export const Topbar = memo(function Topbar({ runtime }: { runtime: RuntimeInfo | null }) {
   const [helpOpen, setHelpOpen] = useState(false);
   const [isMaximized, setIsMaximized] = useState(false);
 
@@ -188,4 +188,4 @@ export function Topbar({ runtime }: { runtime: RuntimeInfo | null }) {
       )}
     </>
   );
-}
+});

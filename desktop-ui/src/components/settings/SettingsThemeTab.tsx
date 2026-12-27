@@ -16,14 +16,39 @@ import {
   Zap,
 } from "lucide-react";
 import { isColorLight } from "../../utils/appearanceStorage";
-import {
-  MATUGEN_SCHEMES,
-  extractMatugenPaletteFromImage,
-  generateMatugenPalette,
-  type MatugenPalette,
-  type MatugenScheme,
-  type MatugenTone,
-} from "../../utils/matugen";
+import type { MatugenPalette, MatugenScheme, MatugenTone } from "../../utils/matugen";
+
+const MATUGEN_SCHEMES: Array<{
+  id: MatugenScheme;
+  label: string;
+  description: string;
+}> = [
+  {
+    id: "tonal-spot",
+    label: "Tonal Spot",
+    description: "Balanced Material You default with soft tonal accents.",
+  },
+  {
+    id: "vibrant",
+    label: "Vibrant",
+    description: "Saturated, energetic accents pulled toward the seed hue.",
+  },
+  {
+    id: "expressive",
+    label: "Expressive",
+    description: "Playful hue shifts across secondary and tertiary roles.",
+  },
+  {
+    id: "neutral",
+    label: "Neutral",
+    description: "Muted, low-chroma surfaces with a gentle accent.",
+  },
+  {
+    id: "monochrome",
+    label: "Mono",
+    description: "Grayscale surfaces with a high-contrast tonal accent.",
+  },
+];
 
 export const ACCENT_PRESETS = [
   { name: "Hot Pink (Default)", hex: "#c52b68" },
@@ -303,6 +328,7 @@ export function SettingsThemeTab({
     const requestId = ++matugenRequestRef.current;
     setMatugenLoading(true);
     try {
+      const { extractMatugenPaletteFromImage } = await import("../../utils/matugen");
       const result = await extractMatugenPaletteFromImage(url, matugenScheme, matugenTone);
       if (requestId !== matugenRequestRef.current) return;
       setMatugenCandidates(result.candidates);
@@ -318,10 +344,17 @@ export function SettingsThemeTab({
     }
   }
 
-  function applyMatugenSeed(seedHex: string) {
-    matugenRequestRef.current += 1;
+  async function applyMatugenSeed(seedHex: string) {
+    const requestId = ++matugenRequestRef.current;
     setMatugenLoading(false);
-    applyMatugenPalette(generateMatugenPalette(seedHex, matugenScheme, matugenTone));
+    try {
+      const { generateMatugenPalette } = await import("../../utils/matugen");
+      if (requestId !== matugenRequestRef.current) return;
+      applyMatugenPalette(generateMatugenPalette(seedHex, matugenScheme, matugenTone));
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : "unknown error";
+      onStatus(`Matugen could not generate palette (${detail}).`);
+    }
   }
 
   function maybeAutoSyncPalette(url: string) {
