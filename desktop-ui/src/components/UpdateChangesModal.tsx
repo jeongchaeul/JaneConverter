@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Check, ExternalLink, GitCommit, Loader2, RefreshCw, Sparkles, X, Zap } from "lucide-react";
+import { Check, ChevronDown, ExternalLink, GitCommit, Loader2, RefreshCw, Sparkles, X, Zap } from "lucide-react";
 import type { UpdateCheckResult } from "../bridge";
 import { bridge } from "../bridge";
 import {
@@ -19,14 +19,91 @@ interface UpdateChangesModalProps {
   theme?: string;
 }
 
-function parseCommitLine(line: string): { hash?: string; message: string } {
-  const trimmed = line.trim();
-  // Match lines like "4328840 fix(desktop-ui): message" or "4328840 - message"
-  const match = trimmed.match(/^([0-9a-f]{7,40})\s+[-:]?\s*(.+)$/i);
-  if (match) {
-    return { hash: match[1], message: match[2] };
+export interface CommitSummary {
+  hash?: string;
+  scope?: string;
+  summary: string;
+}
+
+const CONVENTIONAL_SCOPE_LABELS: Record<string, string> = {
+  fix: "Fix",
+  fixup: "Fix",
+  hotfix: "Fix",
+  feat: "Feature",
+  feature: "Feature",
+  ci: "CI",
+  docs: "Docs",
+  doc: "Docs",
+  chore: "Chore",
+  refactor: "Refactor",
+  perf: "Performance",
+  test: "Tests",
+  tests: "Tests",
+  style: "Style",
+  build: "Build",
+  release: "Release",
+  revert: "Revert",
+};
+
+function inferScope(summary: string): string | undefined {
+  const lower = summary.toLowerCase();
+  if (/\b(fix|fixed|fixes|prevent|prevented|avoid|repair|resolve|resolved|correct|bug)\b/.test(lower)) {
+    return "Fix";
   }
-  return { message: trimmed };
+  if (/\b(optimi[sz]e|optimi[sz]ed|faster|speed|perf|performance)\b/.test(lower)) {
+    return "Performance";
+  }
+  if (/\b(ci|workflow|workflows|github actions|pipeline|pipelines)\b/.test(lower)) {
+    return "CI";
+  }
+  if (/\b(doc|docs|readme|document|documented|documentation)\b/.test(lower)) {
+    return "Docs";
+  }
+  if (/\b(build|bump|bumped|release|package|packaging)\b/.test(lower)) {
+    return "Build";
+  }
+  if (/\b(refactor|cleanup|clean up|simplify)\b/.test(lower)) {
+    return "Refactor";
+  }
+  if (/\b(add|added|introduce|introduced|support|implement|enable)\b/.test(lower)) {
+    return "Feature";
+  }
+  return undefined;
+}
+
+function cleanSummary(message: string): string {
+  // Keep the original casing intact so commit text stays verbatim and readable.
+  return message.replace(/\s+/g, " ").trim().replace(/[.!?]+$/, "");
+}
+
+export function summarizeCommit(line: string): CommitSummary {
+  const trimmed = line.replace(/\s+/g, " ").trim();
+  let hash: string | undefined;
+  let rest = trimmed;
+
+  // Match lines like "4328840 fix(desktop-ui): message" or "4328840 - message"
+  const hashMatch = trimmed.match(/^([0-9a-f]{7,40})\s+[-:]?\s*(.+)$/i);
+  if (hashMatch) {
+    hash = hashMatch[1].slice(0, 7);
+    rest = hashMatch[2].trim();
+  }
+
+  let scope: string | undefined;
+  const conventional = rest.match(/^([a-zA-Z]+)(?:\([^)]+\))?!?:\s*(.+)$/);
+  if (conventional) {
+    const label = CONVENTIONAL_SCOPE_LABELS[conventional[1].toLowerCase()];
+    if (label) {
+      scope = label;
+      rest = conventional[2];
+    }
+  }
+
+  const summary = cleanSummary(rest);
+  if (!scope) {
+    scope = inferScope(summary);
+  }
+
+  return { hash, scope, summary };
 }
 
 export function UpdateChangesModal({
@@ -42,6 +119,7 @@ export function UpdateChangesModal({
   const closeButtonRef = useRef<HTMLButtonElement>(null);
   const [remoteCommits, setRemoteCommits] = useState<string[]>([]);
   const [loadingRemote, setLoadingRemote] = useState(false);
+  const [showInstalledHistory, setShowInstalledHistory] = useState(false);
 
   const repo = updateResult?.repo;
   const engine = updateResult?.engine;
@@ -55,6 +133,12 @@ export function UpdateChangesModal({
   const meaningfulRaw = rawCommits.filter(
     (c) => !/full changelog/i.test(c) && !c.trim().startsWith("http")
   );
+
+  useEffect(() => {
+    if (!open) {
+      setShowInstalledHistory(false);
+    }
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -102,6 +186,22 @@ export function UpdateChangesModal({
   const commits = meaningfulRaw.length > 0 ? meaningfulRaw : remoteCommits;
   const latestRev = repo?.latest_commit?.slice(0, 7) || repo?.latest_version;
   const currentRev = repo?.current_commit?.slice(0, 7) || repo?.current_version;
+
+  const parsedCommits = commits.map(summarizeCommit);
+  const currentIdx = currentRev
+    ? parsedCommits.findIndex(
+        (c) => c.hash && c.hash.toLowerCase().startsWith(currentRev.toLowerCase())
+      )
+    : -1;
+  const splitInstalled = isAppUpdate && currentIdx > 0;
+  const newCommits = splitInstalled ? parsedCommits.slice(0, currentIdx) : parsedCommits;
+  const earlierCommits = splitInstalled ? parsedCommits.slice(currentIdx) : [];
+  const featured = newCommits[0];
+  const restNew = newCommits.slice(1);
+  const effectiveBehind =
+    isAppUpdate && newCommits.length > 0
+      ? Math.max(repo?.commits_behind ?? 0, currentIdx > 0 ? newCommits.length : 0)
+      : repo?.commits_behind ?? 0;
 
   return (
     <div
@@ -164,9 +264,9 @@ export function UpdateChangesModal({
             >
               <span className="text-zinc-400">Latest:</span> {latestRev || "new build"}
             </span>
-            {repo?.commits_behind && repo.commits_behind > 0 ? (
+            {effectiveBehind > 0 ? (
               <span className="rounded-md border border-white/[0.08] bg-white/[0.03] px-2 py-1 text-[11px] text-zinc-400">
-                {repo.commits_behind} {repo.commits_behind === 1 ? "commit" : "commits"} behind
+                {effectiveBehind} {effectiveBehind === 1 ? "commit" : "commits"} behind
               </span>
             ) : null}
           </div>
@@ -212,53 +312,169 @@ export function UpdateChangesModal({
           <div className="text-xs font-medium uppercase tracking-wider text-zinc-400 mb-2">
             {isAppUpdate ? "Summary of Changes" : "Recent Build Changes"}
           </div>
-          <div className="max-h-56 overflow-y-auto rounded-xl border border-white/[0.08] bg-white/[0.02] p-3 space-y-2">
+          <div className="max-h-64 overflow-y-auto space-y-2 pr-0.5">
             {loadingRemote && commits.length === 0 ? (
-              <div className="flex items-center gap-2 text-xs text-zinc-400 py-3 justify-center">
-                <Loader2 className="size-3.5 animate-spin text-zinc-400" />
-                <span>Fetching recent changelog...</span>
+              <div className="rounded-xl border border-white/[0.08] bg-white/[0.02] p-3">
+                <div className="flex items-center gap-2 text-xs text-zinc-400 py-3 justify-center">
+                  <Loader2 className="size-3.5 animate-spin text-zinc-400" />
+                  <span>Fetching recent changelog...</span>
+                </div>
               </div>
-            ) : commits.length > 0 ? (
-              commits.map((line, idx) => {
-                const { hash, message } = parseCommitLine(line);
-                return (
-                  <div key={idx} className="flex items-start gap-2.5 text-xs leading-relaxed text-zinc-300">
+            ) : featured ? (
+              <>
+                {/* Featured latest update card */}
+                <div
+                  className="rounded-xl border p-3.5"
+                  style={{
+                    borderColor: "var(--accent-glow, rgba(197, 43, 104, 0.4))",
+                    backgroundColor: "var(--accent-subtle, rgba(197, 43, 104, 0.12))",
+                  }}
+                >
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span
+                      className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-white"
+                      style={{ backgroundColor: "var(--accent-color, #c52b68)" }}
+                    >
+                      {isAppUpdate ? (
+                        <Sparkles className="size-2.5" />
+                      ) : (
+                        <Check className="size-2.5" />
+                      )}
+                      <span>{isAppUpdate ? "Latest update" : "Installed build"}</span>
+                    </span>
+                    {featured.scope ? (
+                      <span className="rounded-md border border-white/[0.12] bg-white/[0.06] px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide text-zinc-200">
+                        {featured.scope}
+                      </span>
+                    ) : null}
+                    {featured.hash ? (
+                      <span className="ml-auto font-mono text-[11px] font-semibold text-zinc-200 bg-white/[0.08] px-1.5 py-0.5 rounded">
+                        {featured.hash}
+                      </span>
+                    ) : null}
+                  </div>
+                  <div className="mt-2.5 flex items-start gap-2 text-sm font-medium text-white leading-snug">
                     <GitCommit
-                      className="size-3.5 shrink-0 mt-0.5"
+                      className="size-4 shrink-0 mt-0.5"
                       style={{ color: "var(--accent-color, #c52b68)" }}
                     />
-                    <div className="min-w-0 flex-1">
-                      {hash && (
-                        <span className="mr-2 font-mono text-[11px] font-semibold text-zinc-400 bg-white/[0.06] px-1.5 py-0.5 rounded">
-                          {hash}
-                        </span>
-                      )}
-                      <span>{message}</span>
+                    <span>{featured.summary}</span>
+                  </div>
+                  {isAppUpdate ? (
+                    <p className="mt-2 pl-6 text-xs text-zinc-400 leading-relaxed">
+                      {restNew.length > 0
+                        ? `Includes ${restNew.length} additional ${restNew.length === 1 ? "change" : "changes"} since ${currentRev || "your installed build"}.`
+                        : "This is the only change included in this update."}
+                    </p>
+                  ) : null}
+                </div>
+
+                {/* Additional new commits in this update */}
+                {restNew.length > 0 && (
+                  <div className="rounded-xl border border-white/[0.08] bg-white/[0.02] p-3">
+                    <div className="mb-2 text-[11px] font-medium uppercase tracking-wider text-zinc-500">
+                      {isAppUpdate ? "Also included in this update" : "Previous builds"}
+                    </div>
+                    <div className="space-y-1.5">
+                      {restNew.map((commit, idx) => (
+                        <div
+                          key={idx}
+                          className="flex items-start gap-2.5 text-xs leading-relaxed text-zinc-300"
+                        >
+                          <GitCommit className="size-3.5 shrink-0 mt-0.5 text-zinc-500" />
+                          <div className="min-w-0 flex-1">
+                            {commit.hash && (
+                              <span className="mr-2 font-mono text-[11px] font-semibold text-zinc-400 bg-white/[0.06] px-1.5 py-0.5 rounded">
+                                {commit.hash}
+                              </span>
+                            )}
+                            {commit.scope && (
+                              <span className="mr-1.5 text-[10px] font-medium uppercase tracking-wide text-zinc-500">
+                                {commit.scope}
+                              </span>
+                            )}
+                            <span>{commit.summary}</span>
+                          </div>
+                        </div>
+                      ))}
                     </div>
                   </div>
-                );
-              })
-            ) : repo?.notes && !/^\s*(?:\*\*)?full changelog/i.test(repo.notes) ? (
-              <div className="whitespace-pre-wrap text-xs text-zinc-300 font-sans leading-relaxed">
-                {repo.notes}
-              </div>
+                )}
+
+                {/* Already-installed commits on this machine */}
+                {isAppUpdate && earlierCommits.length > 0 && (
+                  <div className="rounded-xl border border-white/[0.06] bg-white/[0.015] p-2">
+                    <button
+                      type="button"
+                      aria-expanded={showInstalledHistory}
+                      onClick={() => setShowInstalledHistory((v) => !v)}
+                      className="flex w-full items-center justify-between gap-2 rounded-lg px-1.5 py-1 text-[11px] font-medium text-zinc-400 hover:text-zinc-200 transition-colors"
+                    >
+                      <span>Show earlier installed history ({earlierCommits.length})</span>
+                      <ChevronDown
+                        className={`size-3.5 transition-transform ${showInstalledHistory ? "rotate-180" : ""}`}
+                      />
+                    </button>
+                    {showInstalledHistory && (
+                      <div className="mt-1.5 space-y-1.5 border-t border-white/[0.06] pt-2">
+                        {earlierCommits.map((commit, idx) => {
+                          const isInstalled = Boolean(
+                            commit.hash &&
+                              currentRev &&
+                              commit.hash.toLowerCase().startsWith(currentRev.toLowerCase())
+                          );
+                          return (
+                            <div
+                              key={idx}
+                              className="flex items-start gap-2.5 text-xs leading-relaxed text-zinc-400 opacity-60"
+                            >
+                              <Check className="size-3.5 shrink-0 mt-0.5 text-zinc-500" />
+                              <div className="min-w-0 flex-1">
+                                {commit.hash && (
+                                  <span className="mr-2 font-mono text-[11px] font-semibold text-zinc-500 bg-white/[0.06] px-1.5 py-0.5 rounded">
+                                    {commit.hash}
+                                  </span>
+                                )}
+                                <span>{commit.summary}</span>
+                                {isInstalled && (
+                                  <span className="ml-2 rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300">
+                                    Installed
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </>
             ) : (
-              <div className="space-y-2 py-1 text-xs text-zinc-400 leading-relaxed">
-                <p>
-                  This release contains the latest media conversion fixes, extractor engine updates, and stability improvements.
-                </p>
-                {repo?.release_url ? (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (repo.release_url) void bridge.openUrl(repo.release_url);
-                    }}
-                    className="inline-flex items-center gap-1.5 text-xs text-zinc-300 hover:text-white underline underline-offset-2"
-                  >
-                    <span>View full release notes on GitHub</span>
-                    <ExternalLink className="size-3" />
-                  </button>
-                ) : null}
+              <div className="rounded-xl border border-white/[0.08] bg-white/[0.02] p-3">
+                {repo?.notes && !/^\s*(?:\*\*)?full changelog/i.test(repo.notes) ? (
+                  <div className="whitespace-pre-wrap text-xs text-zinc-300 font-sans leading-relaxed">
+                    {repo.notes}
+                  </div>
+                ) : (
+                  <div className="space-y-2 py-1 text-xs text-zinc-400 leading-relaxed">
+                    <p>
+                      This release contains the latest media conversion fixes, extractor engine updates, and stability improvements.
+                    </p>
+                    {repo?.release_url ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (repo.release_url) void bridge.openUrl(repo.release_url);
+                        }}
+                        className="inline-flex items-center gap-1.5 text-xs text-zinc-300 hover:text-white underline underline-offset-2"
+                      >
+                        <span>View full release notes on GitHub</span>
+                        <ExternalLink className="size-3" />
+                      </button>
+                    ) : null}
+                  </div>
+                )}
               </div>
             )}
           </div>

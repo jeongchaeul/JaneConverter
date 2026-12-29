@@ -174,4 +174,113 @@ describe("UpdateChangesModal", () => {
     await act(async () => { root.unmount(); });
     container.remove();
   });
+
+  it("highlights the newest commit in a Latest update card and lists additional changes below it", async () => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    const mockResult: UpdateCheckResult = {
+      message: "Update available",
+      repo: {
+        has_update: true,
+        current_commit: "9999999",
+        latest_commit: "aaa1111",
+        commits_behind: 1,
+        installer_available: true,
+        commits: [
+          "aaa1111 feat(desktop-ui): new accent highlight card",
+          "bbb2222 fix(engine): repair audio probe",
+        ],
+      },
+    };
+
+    await act(async () => {
+      root.render(
+        <UpdateChangesModal open={true} onClose={vi.fn()} updateResult={mockResult} />
+      );
+    });
+
+    const dialog = container.querySelector('[role="dialog"]');
+    expect(dialog).not.toBeNull();
+    const text = dialog?.textContent ?? "";
+
+    expect(text).toContain("Latest update");
+    expect(text).toContain("aaa1111");
+    expect(text).toContain("new accent highlight card");
+    expect(text).toContain("Also included in this update");
+    expect(text).toContain("bbb2222");
+    expect(text).toContain("repair audio probe");
+    expect(text).toContain("Includes 1 additional change since 9999999.");
+    expect(text).not.toContain("Show earlier installed history");
+    expect(text).not.toContain("Installed");
+
+    await act(async () => { root.unmount(); });
+    container.remove();
+  });
+
+  it("separates already-installed commits into a collapsed toggle and shows the true commits-behind count", async () => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    const mockResult: UpdateCheckResult = {
+      message: "Update available",
+      repo: {
+        has_update: true,
+        current_commit: "2222222",
+        latest_commit: "1111111",
+        // Deliberately stale count from the checker; UI must show the real new-commit count.
+        commits_behind: 1,
+        installer_available: true,
+        commits: [
+          "1111111 feat(theme): add accent glow",
+          "aaaaaaa fix(ui): repair card spacing",
+          "2222222 docs: update readme",
+          "3333333 chore: old installed change",
+        ],
+      },
+    };
+
+    await act(async () => {
+      root.render(
+        <UpdateChangesModal open={true} onClose={vi.fn()} updateResult={mockResult} />
+      );
+    });
+
+    const dialog = container.querySelector('[role="dialog"]');
+    expect(dialog).not.toBeNull();
+
+    expect(dialog?.textContent).toContain("Latest update");
+    expect(dialog?.textContent).toContain("1111111");
+    expect(dialog?.textContent).toContain("add accent glow");
+    expect(dialog?.textContent).toContain("Also included in this update");
+    expect(dialog?.textContent).toContain("aaaaaaa");
+    expect(dialog?.textContent).toContain("repair card spacing");
+    expect(dialog?.textContent).toContain("2 commits behind");
+
+    // Earlier installed commits are collapsed by default and do not clutter the modal.
+    expect(dialog?.textContent).not.toContain("update readme");
+    expect(dialog?.textContent).not.toContain("old installed change");
+    expect(dialog?.textContent).not.toContain("3333333");
+
+    const historyBtn = Array.from(dialog?.querySelectorAll("button") ?? []).find((b) =>
+      b.textContent?.includes("Show earlier installed history (2)")
+    );
+    expect(historyBtn).toBeDefined();
+    expect(historyBtn?.getAttribute("aria-expanded")).toBe("false");
+
+    await act(async () => {
+      historyBtn?.click();
+    });
+
+    expect(historyBtn?.getAttribute("aria-expanded")).toBe("true");
+    expect(dialog?.textContent).toContain("update readme");
+    expect(dialog?.textContent).toContain("old installed change");
+    expect(dialog?.textContent).toContain("3333333");
+    expect(dialog?.textContent).toContain("Installed");
+
+    await act(async () => { root.unmount(); });
+    container.remove();
+  });
 });
