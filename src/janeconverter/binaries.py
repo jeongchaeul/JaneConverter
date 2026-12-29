@@ -18,13 +18,42 @@ from .paths import BASE_DIR as PROJECT_ROOT
 
 ENGINE_DIR = os.path.dirname(os.path.abspath(__file__))
 
+FFMPEG_ENV_VAR = "JANECONVERTER_FFMPEG_PATH"
+FFPROBE_ENV_VAR = "JANECONVERTER_FFPROBE_PATH"
+
+
+def _env_binary_path(env_var: str) -> Optional[str]:
+    """Return the absolute path from an explicit binary override env var, if valid."""
+    configured = os.environ.get(env_var, "").strip()
+    if configured and os.path.isfile(configured):
+        return os.path.abspath(configured)
+    return None
+
+
+def _sibling_executable_candidates(exe_name: str) -> list[str]:
+    """Bundled executable candidates relative to ``sys.executable``."""
+    exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+    parent_dir = os.path.dirname(exe_dir)
+    return [
+        os.path.join(exe_dir, exe_name),
+        os.path.join(exe_dir, "bin", exe_name),
+        os.path.join(parent_dir, "bin", exe_name),
+    ]
+
+
 @functools.lru_cache(maxsize=1)
 def get_ffmpeg_binary() -> str:
     """
-    Finds FFmpeg executable in local application root, bin folder, or system PATH.
+    Finds FFmpeg executable from an explicit override, bundled runtime paths,
+    the application root/bin folder, or system PATH.
     """
+    env_path = _env_binary_path(FFMPEG_ENV_VAR)
+    if env_path:
+        return env_path
+
     exe_name = "ffmpeg" + (".exe" if os.name == "nt" else "")
     candidates = [
+        *_sibling_executable_candidates(exe_name),
         os.path.join(PROJECT_ROOT, exe_name),
         os.path.join(PROJECT_ROOT, "bin", exe_name),
         os.path.join(ENGINE_DIR, exe_name),
@@ -39,19 +68,26 @@ def get_ffmpeg_binary() -> str:
 
     return "ffmpeg"
 
+
 @functools.lru_cache(maxsize=1)
 def get_ffprobe_binary() -> str:
     """
-    Finds FFprobe next to the selected FFmpeg binary or on system PATH.
+    Finds FFprobe from an explicit override, next to the selected FFmpeg binary,
+    bundled runtime paths, or system PATH.
     """
+    env_path = _env_binary_path(FFPROBE_ENV_VAR)
+    if env_path:
+        return env_path
+
+    probe_name = "ffprobe" + (".exe" if os.name == "nt" else "")
     ffmpeg_bin = get_ffmpeg_binary()
     if ffmpeg_bin and os.path.isabs(ffmpeg_bin):
-        sibling = os.path.join(
-            os.path.dirname(ffmpeg_bin),
-            "ffprobe" + (".exe" if os.name == "nt" else "")
-        )
+        sibling = os.path.join(os.path.dirname(ffmpeg_bin), probe_name)
         if os.path.isfile(sibling):
             return os.path.abspath(sibling)
+    for candidate in _sibling_executable_candidates(probe_name):
+        if os.path.isfile(candidate):
+            return os.path.abspath(candidate)
     which_path = shutil.which("ffprobe")
     if which_path:
         return which_path

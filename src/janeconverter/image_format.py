@@ -7,6 +7,7 @@ import functools
 import os
 import re
 import shutil
+import sys
 import tempfile
 from typing import TYPE_CHECKING
 
@@ -221,6 +222,13 @@ def _probe_optional_module(name: str) -> bool:
         return False
 
 
+def _unavailable_error(format_label: str, detail: str) -> ValueError:
+    """Return the missing-codec error without pip hints inside frozen builds."""
+    if getattr(sys, "frozen", False):
+        return ValueError(f"{format_label} is unavailable in this build.")
+    return ValueError(detail)
+
+
 def _find_resvg() -> str:
     try:
         return shutil.which("resvg") or ""
@@ -356,6 +364,7 @@ def _detect_image_capabilities_cached() -> dict:
     ffmpeg = _probe_ffmpeg_capabilities()
     rawpy_available = _probe_optional_module("rawpy")
     cairosvg_available = _probe_optional_module("cairosvg")
+    resvg_py_available = _probe_optional_module("resvg_py")
     resvg_path = _find_resvg()
     backends = {
         "pillow_avif": bool(pillow_avif),
@@ -371,6 +380,7 @@ def _detect_image_capabilities_cached() -> dict:
         "ffmpeg_svg": bool(ffmpeg.get("svg")),
         "rawpy": bool(rawpy_available),
         "cairosvg": bool(cairosvg_available),
+        "resvg_py": bool(resvg_py_available),
         "resvg": str(resvg_path or ""),
     }
     return {
@@ -378,7 +388,9 @@ def _detect_image_capabilities_cached() -> dict:
         "heic": bool(pillow_heif),
         "jxl": bool(pillow_jxl),
         "pdf": True,
-        "svg": bool(cairosvg_available or resvg_path or ffmpeg.get("svg")),
+        "svg": bool(
+            resvg_py_available or cairosvg_available or resvg_path or ffmpeg.get("svg")
+        ),
         "raw": bool(rawpy_available or ffmpeg.get("available")),
         "backends": backends,
     }
@@ -451,13 +463,98 @@ def _decode_raw_to_png(image_path: str, dest_png: str) -> str:
             pass
     if _run_ffmpeg_frame_decode(image_path, dest_png):
         return dest_png
-    raise ValueError(
+    raise _unavailable_error(
+        "Camera RAW decoding",
         "Camera RAW input requires the optional 'rawpy' package or FFmpeg. "
-        "Install rawpy (pip install rawpy) or make FFmpeg available to decode RAW files."
+        "Install rawpy (pip install rawpy) or make FFmpeg available to decode RAW files.",
     )
 
 
+def _rasterize_svg_with_resvg_py(image_path: str, dest_png: str) -> str:
+    """Rasterize SVG to PNG through the zero-DLL resvg_py extension."""
+    try:
+        import resvg_py
+    except Exception:
+        return ""
+    try:
+        png_bytes = resvg_py.svg_to_bytes(svg_path=image_path)
+        if not isinstance(png_bytes, (bytes, bytearray)):
+            return ""
+        png_bytes = bytes(png_bytes)
+        if not png_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+            return ""
+        with open(dest_png, "wb") as handle:
+            handle.write(png_bytes)
+        if os.path.isfile(dest_png) and os.path.getsize(dest_png) > 0:
+            return dest_png
+    except Exception:
+        return ""
+    return ""
+
+
+def _register_svg_pillow_opener() -> None:
+    """Teach Pillow to identify SVG inputs through the bundled resvg_py rasterizer.
+
+    The converter sniffs local image sources with ``PIL.Image.open`` before it
+    routes them to :func:`convert_image_format`. Registering an SVG opener keeps
+    vector sources on the still-image path instead of asking FFmpeg to decode a
+    format its build usually cannot read.
+    """
+    if not _probe_optional_module("resvg_py"):
+        return
+    try:
+        from PIL import Image
+    except Exception:
+        return
+    if "SVG" in getattr(Image, "OPEN", {}):
+        return
+
+    def _accept(prefix: bytes) -> bool:
+        marker = bytes(prefix[:64]).lstrip(b"\xef\xbb\xbf \t\r\n").lower()
+        return (
+            marker.startswith(b"<svg")
+            or marker.startswith(b"<?xml")
+            or marker.startswith(b"<!doctype svg")
+        )
+
+    def _open(fp, filename):
+        try:
+            import io
+
+            import resvg_py
+
+            payload = fp.read()
+            text = (
+                payload.decode("utf-8", errors="replace")
+                if isinstance(payload, (bytes, bytearray))
+                else str(payload)
+            )
+            png_bytes = resvg_py.svg_to_bytes(svg_string=text)
+            if not isinstance(png_bytes, (bytes, bytearray)):
+                raise SyntaxError("SVG rasterization returned no PNG bytes.")
+            png_bytes = bytes(png_bytes)
+            if not png_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+                raise SyntaxError("SVG rasterization did not produce PNG output.")
+            image = Image.open(io.BytesIO(png_bytes))
+            image.format = "SVG"
+            return image
+        except SyntaxError:
+            raise
+        except Exception as exc:
+            raise SyntaxError(f"Unsupported SVG input: {exc}") from exc
+
+    try:
+        Image.register_open("SVG", _open, _accept)
+        Image.register_extension("SVG", ".svg")
+    except Exception:
+        pass
+
+
 def _rasterize_svg_to_png(image_path: str, dest_png: str) -> str:
+    if _probe_optional_module("resvg_py"):
+        rasterized = _rasterize_svg_with_resvg_py(image_path, dest_png)
+        if rasterized:
+            return rasterized
     if _probe_optional_module("cairosvg"):
         try:
             import cairosvg
@@ -486,9 +583,10 @@ def _rasterize_svg_to_png(image_path: str, dest_png: str) -> str:
             pass
     if _run_ffmpeg_frame_decode(image_path, dest_png):
         return dest_png
-    raise ValueError(
-        "SVG input requires the optional 'cairosvg' package, the 'resvg' CLI, or an FFmpeg "
-        "build with SVG support. Install cairosvg (pip install cairosvg) or resvg to convert SVG files."
+    raise _unavailable_error(
+        "SVG decoding",
+        "SVG input requires the optional 'resvg-py' or 'cairosvg' package, the 'resvg' CLI, "
+        "or an FFmpeg build with SVG support. Install resvg-py (pip install resvg-py) to convert SVG files.",
     )
 
 
@@ -628,6 +726,7 @@ def convert_image_format(
     """
     from PIL import Image, ImageOps
 
+    _ensure_optional_pillow_plugins()
     normalized_format = str(target_format or "source").lower().strip().lstrip(".")
     if normalized_format in ("source", "original", ""):
         return image_path
@@ -786,10 +885,11 @@ def convert_image_format(
             else:
                 encoder = _resolve_ffmpeg_avif_encoder()
                 if not encoder:
-                    raise ValueError(
+                    raise _unavailable_error(
+                        "AVIF encoding",
                         "AVIF output requires Pillow AVIF support (Pillow 11.3+ with AVIF or "
                         "pillow-avif-plugin) or FFmpeg with libaom-av1/libsvtav1. "
-                        "Install one of them to enable AVIF output."
+                        "Install one of them to enable AVIF output.",
                     )
                 _encode_avif_with_ffmpeg(
                     frames[0],
@@ -801,9 +901,10 @@ def convert_image_format(
                 )
         elif pillow_format == "HEIF":
             if not _can_save_with_pillow("HEIF"):
-                raise ValueError(
+                raise _unavailable_error(
+                    "HEIC/HEIF encoding",
                     "HEIC/HEIF output requires the optional 'pillow-heif' package. "
-                    "Install it with: pip install pillow-heif"
+                    "Install it with: pip install pillow-heif",
                 )
             save_options["quality"] = quality_value
             _save_frames(
@@ -817,9 +918,10 @@ def convert_image_format(
             )
         elif pillow_format == "JXL":
             if not _can_save_with_pillow("JXL"):
-                raise ValueError(
+                raise _unavailable_error(
+                    "JXL encoding",
                     "JXL output requires the optional 'pillow-jxl-plugin' package. "
-                    "Install it with: pip install pillow-jxl-plugin"
+                    "Install it with: pip install pillow-jxl-plugin",
                 )
             save_options["quality"] = quality_value
             if lossless:
@@ -935,3 +1037,6 @@ def images_to_pdf(
             except Exception:
                 pass
     return output_path
+
+
+_register_svg_pillow_opener()

@@ -198,6 +198,10 @@ if ($usingCachedEngine) {
     Invoke-Checked {
         & $uv run --locked pyinstaller --noconfirm --clean --onedir --contents-directory _internal `
             --collect-all yt_dlp_ejs `
+            --collect-all pillow_heif `
+            --collect-all pillow_jxl `
+            --collect-all rawpy `
+            --collect-all resvg_py `
             --collect-submodules janeconverter.flp `
             --collect-submodules janeconverter.als `
             --collect-submodules janeconverter.renderware `
@@ -240,9 +244,14 @@ if ($usingCachedEngine) {
         Copy-Item -Path (Join-Path $builtEngine "*") -Destination $engineCacheDir -Recurse -Force
     }
 }
-$ytDlpEjsDir = Join-Path $runtimeEngine "_internal\yt_dlp_ejs"
-if (Test-Path -LiteralPath $ytDlpEjsDir) {
-    Get-ChildItem -LiteralPath $ytDlpEjsDir -Recurse -Force -File -Filter "*.py" | Remove-Item -Force
+foreach ($collectedPackage in @("yt_dlp_ejs", "pillow_heif", "pillow_jxl", "rawpy", "resvg_py")) {
+    foreach ($engineRoot in @($runtimeEngine, $engineCacheDir)) {
+        if (-not $engineRoot) { continue }
+        $collectedDir = Join-Path $engineRoot "_internal\$collectedPackage"
+        if (Test-Path -LiteralPath $collectedDir) {
+            Get-ChildItem -LiteralPath $collectedDir -Recurse -Force -File -Filter "*.py" | Remove-Item -Force
+        }
+    }
 }
 # Staged after the engine is in place (built or reused from cache) so the
 # packaged runtime and the published CLI engine both carry the extractor.

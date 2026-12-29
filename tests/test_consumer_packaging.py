@@ -482,6 +482,37 @@ def test_every_build_collects_the_3d_submodules():
         assert "--collect-submodules janeconverter.mesh3d" in script
 
 
+def test_every_build_collects_the_nextgen_image_plugins():
+    for path in (
+        "packaging/build_consumer.ps1",
+        "packaging/build_linux.sh",
+        "packaging/build_macos.sh",
+    ):
+        script = read(path)
+        for module in ("pillow_heif", "pillow_jxl", "rawpy", "resvg_py"):
+            assert f"--collect-all {module}" in script, (path, module)
+
+
+def test_every_build_strips_collected_python_sources_before_the_gate():
+    windows = read("packaging/build_consumer.ps1")
+    assert '"yt_dlp_ejs", "pillow_heif", "pillow_jxl", "rawpy", "resvg_py"' in windows
+    for path in ("packaging/build_linux.sh", "packaging/build_macos.sh"):
+        script = read(path)
+        assert "for collected_package in yt_dlp_ejs pillow_heif pillow_jxl rawpy resvg_py; do" in script
+
+
+def test_packaging_notices_ship_nextgen_image_plugins_as_bundled_runtime():
+    notices = read("packaging/THIRD-PARTY-NOTICES.md")
+
+    runtime_section = notices.split("## 6.", 1)[1].split("## 7.", 1)[0]
+    for component in ("pillow-heif", "pillow-jxl-plugin", "rawpy", "resvg-py", "NumPy"):
+        assert component in runtime_section, component
+    optional_section = notices.split("## 7.", 1)[1]
+    assert "pillow-heif" not in optional_section
+    assert "pillow-jxl-plugin" not in optional_section
+    assert "rawpy" not in optional_section
+
+
 def test_packaging_records_ffmpeg_build_and_source_provenance():
     notices = read("packaging/THIRD-PARTY-NOTICES.md")
     assert "complete corresponding source" in notices

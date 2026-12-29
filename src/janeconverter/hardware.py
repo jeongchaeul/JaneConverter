@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -946,6 +947,115 @@ def _apply_video_quality_to_encoder_args(
     return args
 
 
+_FFMPEG_ENCODERS_CACHE: Dict[str, Optional[frozenset[str]]] = {}
+_FFMPEG_FILTERS_CACHE: Dict[str, Optional[frozenset[str]]] = {}
+_ffmpeg_capability_lock = threading.Lock()
+_FFMPEG_CAPABILITY_TIMEOUT_SECONDS = 8.0
+_FFMPEG_ENCODER_LINE_RE = re.compile(
+    r"^\s*[VAS\.][F\.][S\.][X\.][B\.][D\.]\s+([a-zA-Z0-9_\-]+)\b"
+)
+_FFMPEG_FILTER_LINE_RE = re.compile(
+    r"^\s*[T\.][S\.][C\.]?\s+([a-zA-Z0-9_\-]+)\b"
+)
+
+
+def _run_ffmpeg_list_query(ffmpeg_bin: str, flag: str) -> Optional[str]:
+    """Run ``ffmpeg -hide_banner <flag>`` and return stdout, or None on failure."""
+    try:
+        no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        res = subprocess.run(
+            [ffmpeg_bin, "-hide_banner", flag],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=_FFMPEG_CAPABILITY_TIMEOUT_SECONDS,
+            creationflags=no_win,
+        )
+    except Exception:
+        # Probing must fail open: a mocked or broken FFmpeg process (including
+        # tests that patch subprocess.Popen globally) yields None rather than
+        # blocking conversion with a non-capability error.
+        return None
+    if res.returncode != 0:
+        return None
+    stdout = res.stdout
+    if isinstance(stdout, (bytes, bytearray)):
+        return stdout.decode("utf-8", errors="replace")
+    return stdout or ""
+
+
+def _parse_ffmpeg_capability_names(
+    output: Optional[str], line_re: re.Pattern[str]
+) -> Optional[frozenset[str]]:
+    if output is None:
+        return None
+    names: set[str] = set()
+    for line in output.splitlines():
+        match = line_re.match(line)
+        if match:
+            names.add(match.group(1).lower())
+    return frozenset(names)
+
+
+def clear_ffmpeg_capability_caches() -> None:
+    """Clear cached FFmpeg encoder/filter probes (for tests or binary swaps)."""
+    global _zscale_supported
+    with _ffmpeg_capability_lock:
+        _FFMPEG_ENCODERS_CACHE.clear()
+        _FFMPEG_FILTERS_CACHE.clear()
+    with _zscale_lock:
+        _zscale_supported = None
+
+
+def ffmpeg_available_encoders(ffmpeg_bin: Optional[str] = None) -> Optional[frozenset[str]]:
+    """Return encoder names reported by FFmpeg, or None when it cannot be queried."""
+    resolved = str(ffmpeg_bin) if ffmpeg_bin else get_ffmpeg_binary()
+    with _ffmpeg_capability_lock:
+        if resolved in _FFMPEG_ENCODERS_CACHE:
+            return _FFMPEG_ENCODERS_CACHE[resolved]
+    encoders = _parse_ffmpeg_capability_names(
+        _run_ffmpeg_list_query(resolved, "-encoders"),
+        _FFMPEG_ENCODER_LINE_RE,
+    )
+    with _ffmpeg_capability_lock:
+        _FFMPEG_ENCODERS_CACHE[resolved] = encoders
+    return encoders
+
+
+def ffmpeg_available_filters(ffmpeg_bin: Optional[str] = None) -> Optional[frozenset[str]]:
+    """Return filter names reported by FFmpeg, or None when it cannot be queried."""
+    resolved = str(ffmpeg_bin) if ffmpeg_bin else get_ffmpeg_binary()
+    with _ffmpeg_capability_lock:
+        if resolved in _FFMPEG_FILTERS_CACHE:
+            return _FFMPEG_FILTERS_CACHE[resolved]
+    filters = _parse_ffmpeg_capability_names(
+        _run_ffmpeg_list_query(resolved, "-filters"),
+        _FFMPEG_FILTER_LINE_RE,
+    )
+    with _ffmpeg_capability_lock:
+        _FFMPEG_FILTERS_CACHE[resolved] = filters
+    return filters
+
+
+def has_ffmpeg_encoder(name: str, ffmpeg_bin: Optional[str] = None) -> Optional[bool]:
+    """Return whether FFmpeg includes an encoder, or None when it cannot be queried."""
+    encoders = ffmpeg_available_encoders(ffmpeg_bin)
+    if encoders is None:
+        return None
+    return str(name or "").strip().lower() in encoders
+
+
+def has_ffmpeg_filter(name: str, ffmpeg_bin: Optional[str] = None) -> Optional[bool]:
+    """Return whether FFmpeg includes a filter, or None when it cannot be queried."""
+    filters = ffmpeg_available_filters(ffmpeg_bin)
+    if filters is None:
+        return None
+    return str(name or "").strip().lower() in filters
+
+
 _zscale_supported: Optional[bool] = None
 _zscale_lock = threading.Lock()
 
@@ -972,19 +1082,11 @@ def has_zscale_support() -> bool:
             cache_path = None
             cache_key = None
         try:
-            no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            res = subprocess.run(
-                [ffmpeg_bin, "-hide_banner", "-filters"],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=5.0,
-                creationflags=no_win,
-            )
-            _zscale_supported = res.returncode == 0 and "zscale" in (res.stdout or "")
+            # Drop any stale memory entry so the process-level zscale probe runs
+            # fresh when its own cache was cleared (e.g. in tests).
+            with _ffmpeg_capability_lock:
+                _FFMPEG_FILTERS_CACHE.pop(str(ffmpeg_bin), None)
+            _zscale_supported = has_ffmpeg_filter("zscale", ffmpeg_bin) is True
         except Exception:
             _zscale_supported = False
         if cache_path and cache_key:
@@ -993,3 +1095,6 @@ def has_zscale_support() -> bool:
             except Exception:
                 pass
         return _zscale_supported
+
+
+has_zscale_support.cache_clear = clear_ffmpeg_capability_caches  # type: ignore[attr-defined]

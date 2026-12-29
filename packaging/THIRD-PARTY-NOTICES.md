@@ -72,6 +72,11 @@ Used within bundled FFmpeg via the `aresample` audio filter to deliver 64-bit fl
 ## 6. Python Conversion Engine & Runtime Dependencies
 
 - **Pillow:** Historical Permission Notice and Disclaimer (HPND / PIL Software License) (Copyright © Secret Labs AB, Fredrik Lundh, and contributors)
+- **pillow-heif:** BSD 3-Clause License (<https://github.com/bigcat88/pillow_heif>), bundled HEIC/HEIF and AVIF encode and decode support.
+- **pillow-jxl-plugin:** BSD 3-Clause License (<https://github.com/Isotr0py/pillow-jxl-plugin>), bundled JPEG XL encode and decode support.
+- **rawpy / LibRaw:** rawpy is MIT License (<https://github.com/letmaik/rawpy>); bundled LibRaw is LGPL-2.1 / CDDL-1.0 (<https://www.libraw.org/>). Bundled camera RAW decoding support.
+- **resvg-py:** MIT License (<https://github.com/baseplate-admin/resvg-py>), bundled SVG rasterizer built on resvg (<https://github.com/RazrFalcon/resvg>, MPL-2.0).
+- **NumPy:** BSD 3-Clause License (<https://numpy.org/>), runtime dependency of rawpy for camera RAW decoding.
 - **Requests:** Apache License 2.0 (Copyright © Kenneth Reitz and contributors)
 - **psutil:** BSD 3-Clause License (Copyright © Jay Loden, Dave Daeschler, Giampaolo Rodola)
 - **packaging:** Apache License 2.0 / BSD 2-Clause (Copyright © Donald Stufft and individual contributors)
@@ -90,6 +95,5 @@ None of the GPL or AGPL tools and optional plugins listed in this section are bu
 
 These permissive-licensed packages extend capability when installed by the user in their own environment. JaneConverter capability-probes for them at runtime and degrades cleanly when they are absent.
 
-- **pillow-heif:** BSD 3-Clause License (<https://github.com/bigcat88/pillow_heif>), HEIC/HEIF encode and decode.
-- **pillow-jxl-plugin:** BSD 3-Clause License (<https://github.com/Isotr0py/pillow-jxl-plugin>), JPEG XL encode and decode.
-- **rawpy:** MIT License (<https://github.com/letmaik/rawpy>), camera RAW decoding through LibRaw.
+- **pillow-avif-plugin:** MIT License (<https://github.com/fdintino/pillow-avif-plugin>), alternative AVIF encode and decode backend when the user installs it separately.
+- **cairosvg:** LGPL 3.0 License (<https://cairosvg.org/>), alternative SVG rasterizer when the user installs it separately.

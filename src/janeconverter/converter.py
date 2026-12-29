@@ -94,6 +94,8 @@ from .hardware import (
     probe_hardware_encoder,
     get_best_hardware_encoder,
     has_zscale_support,
+    has_ffmpeg_encoder,
+    has_ffmpeg_filter,
     _detect_best_hardware_encoder,
     _apply_video_quality_to_encoder_args,
     _encoder_cache,
@@ -144,6 +146,7 @@ __all__ = [
     "probe_hardware_encoder",
     "get_best_hardware_encoder",
     "has_zscale_support",
+    "validate_ffmpeg_capabilities",
     "_detect_best_hardware_encoder",
     "_apply_video_quality_to_encoder_args",
     "_encoder_cache",
@@ -238,6 +241,93 @@ def _active_has_zscale_support() -> bool:
         if fn is not None and fn is not _ORIGINAL_HAS_ZSCALE_SUPPORT:
             return bool(fn())
     return bool(_ORIGINAL_HAS_ZSCALE_SUPPORT())
+
+
+_GUARDED_FFMPEG_ENCODERS = frozenset({
+    "libx265",
+    "libsvtav1",
+    "libvpx-vp9",
+    "prores_ks",
+    "dnxhd",
+    "ffv1",
+    "hevc_nvenc",
+    "hevc_amf",
+    "hevc_qsv",
+    "hevc_videotoolbox",
+    "hevc_vaapi",
+    "av1_nvenc",
+    "av1_amf",
+    "av1_qsv",
+})
+_GUARDED_FFMPEG_FILTERS = frozenset({
+    "subtitles",
+    "zscale",
+    "yadif",
+    "bwdif",
+    "cropdetect",
+})
+
+
+def _extract_guarded_ffmpeg_encoders(ffmpeg_cmd: list[str]) -> list[str]:
+    """Return guarded video encoders requested via ``-c:v`` style flags."""
+    found: list[str] = []
+    for index, token in enumerate(ffmpeg_cmd[:-1]):
+        if str(token) in ("-c:v", "-codec:v", "-vcodec"):
+            value = str(ffmpeg_cmd[index + 1]).strip().lower()
+            if value in _GUARDED_FFMPEG_ENCODERS and value not in found:
+                found.append(value)
+    return found
+
+
+def _extract_guarded_ffmpeg_filters(ffmpeg_cmd: list[str]) -> list[str]:
+    """Return guarded filter names used in ``-vf``/``-filter_complex`` strings."""
+    values: list[str] = []
+    for index, token in enumerate(ffmpeg_cmd[:-1]):
+        if str(token) in ("-vf", "-filter:v", "-filter_complex", "-lavfi"):
+            values.append(str(ffmpeg_cmd[index + 1]))
+    if not values:
+        return []
+    found: list[str] = []
+    for flt in sorted(_GUARDED_FFMPEG_FILTERS):
+        pattern = rf"(?:^|[,;\[\]\s]){re.escape(flt)}(?=$|[=:,;\[\]\s'\"])"
+        for value in values:
+            if re.search(pattern, value, re.IGNORECASE):
+                found.append(flt)
+                break
+    return found
+
+
+def validate_ffmpeg_capabilities(
+    ffmpeg_cmd: list[str],
+    *,
+    ffmpeg_bin: Optional[str] = None,
+) -> None:
+    """Reject commands requesting encoders or filters missing from the active FFmpeg.
+
+    Stripped custom FFmpeg builds often omit encoders (``libx265``, ``libsvtav1``)
+    or filters (``subtitles``, ``zscale``), which otherwise surface as opaque exit
+    codes. Probing returns ``None`` when FFmpeg cannot be queried (or is mocked in
+    hermetic tests), so the guard never blocks in that case.
+    """
+    if not ffmpeg_cmd:
+        return
+    cmd_bin = str(ffmpeg_cmd[0]) if ffmpeg_cmd[0] else ""
+    probe_bin = ffmpeg_bin or (cmd_bin or None)
+    resolved = probe_bin or get_ffmpeg_binary()
+
+    for enc in _extract_guarded_ffmpeg_encoders(ffmpeg_cmd):
+        if has_ffmpeg_encoder(enc, probe_bin) is False:
+            raise RuntimeError(
+                f"The active FFmpeg binary ({resolved}) does not include the '{enc}' encoder. "
+                "Use the bundled JaneConverter FFmpeg or install a full FFmpeg build."
+            )
+
+    for flt in _extract_guarded_ffmpeg_filters(ffmpeg_cmd):
+        if has_ffmpeg_filter(flt, probe_bin) is False:
+            raise RuntimeError(
+                f"The active FFmpeg binary ({resolved}) does not include the '{flt}' filter. "
+                "Use the bundled JaneConverter FFmpeg or install a full FFmpeg build."
+            )
 
 
 _STEREO_ONLY_AUDIO_CODECS = {"libmp3lame", "mp3", "mp2", "wmav2", "wma", "amr_nb", "amr_wb"}
@@ -2227,6 +2317,7 @@ def _convert_media_impl(
     progress_thread: Optional[threading.Thread] = None
 
     try:
+        validate_ffmpeg_capabilities(cmd)
         while True:
             proc = subprocess.Popen(
                 active_cmd,

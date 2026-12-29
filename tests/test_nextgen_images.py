@@ -764,3 +764,168 @@ def test_backward_compatible_positional_call_keeps_in_place_behavior(tmp_path):
     assert result == str(tmp_path / "capture.png")
     assert not source.exists()
     assert os.path.exists(result)
+
+
+def test_detect_image_capabilities_reports_all_nextgen_formats_live():
+    image_format.detect_image_capabilities.cache_clear()
+    try:
+        caps = image_format.detect_image_capabilities()
+    finally:
+        image_format.detect_image_capabilities.cache_clear()
+    for capability in ("avif", "heic", "jxl", "pdf", "svg", "raw"):
+        assert caps[capability] is True, caps
+    assert caps["backends"]["pillow_heif_plugin"] is True
+    assert caps["backends"]["pillow_jxl_plugin"] is True
+    assert caps["backends"]["rawpy"] is True
+    assert caps["backends"]["resvg_py"] is True
+
+
+def test_png_heic_png_roundtrip_on_disk(tmp_path):
+    source = tmp_path / "source.png"
+    _noise_image((64, 48)).save(source)
+    heic = tmp_path / "converted.heic"
+    image_format.convert_image_format(
+        str(source),
+        "heic",
+        "high",
+        output_path=str(heic),
+        remove_source=False,
+    )
+    assert heic.exists() and heic.stat().st_size > 0
+    assert heic.read_bytes()[4:8] == b"ftyp"
+
+    restored = tmp_path / "restored.png"
+    image_format.convert_image_format(
+        str(heic),
+        "png",
+        "best",
+        output_path=str(restored),
+        remove_source=False,
+    )
+    with Image.open(restored) as result:
+        assert result.format == "PNG"
+        assert result.size == (64, 48)
+
+
+def test_png_jxl_png_roundtrip_on_disk(tmp_path):
+    source = tmp_path / "source.png"
+    _noise_image((64, 48)).save(source)
+    jxl = tmp_path / "converted.jxl"
+    image_format.convert_image_format(
+        str(source),
+        "jxl",
+        "high",
+        output_path=str(jxl),
+        remove_source=False,
+    )
+    assert jxl.exists() and jxl.stat().st_size > 0
+
+    restored = tmp_path / "restored.png"
+    image_format.convert_image_format(
+        str(jxl),
+        "png",
+        "best",
+        output_path=str(restored),
+        remove_source=False,
+    )
+    with Image.open(restored) as result:
+        assert result.format == "PNG"
+        assert result.size == (64, 48)
+
+
+def test_png_avif_png_roundtrip_on_disk(tmp_path):
+    source = tmp_path / "source.png"
+    _noise_image((64, 48)).save(source)
+    avif = tmp_path / "converted.avif"
+    image_format.convert_image_format(
+        str(source),
+        "avif",
+        "high",
+        output_path=str(avif),
+        remove_source=False,
+    )
+    assert avif.exists() and avif.stat().st_size > 0
+    assert avif.read_bytes()[4:8] == b"ftyp"
+
+    restored = tmp_path / "restored.png"
+    image_format.convert_image_format(
+        str(avif),
+        "png",
+        "best",
+        output_path=str(restored),
+        remove_source=False,
+    )
+    with Image.open(restored) as result:
+        assert result.format == "PNG"
+        assert result.size == (64, 48)
+
+
+def test_svg_to_png_rasterizes_through_resvg_py(tmp_path, monkeypatch):
+    svg = tmp_path / "vector.svg"
+    svg.write_text(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='32' height='24'>"
+        "<rect width='32' height='24' fill='#2a7ad4'/></svg>",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        image_format,
+        "_probe_optional_module",
+        lambda name: name == "resvg_py",
+    )
+    monkeypatch.setattr(image_format, "_find_resvg", lambda: "")
+    output = tmp_path / "raster.png"
+    result = image_format.convert_image_format(
+        str(svg),
+        "png",
+        "best",
+        output_path=str(output),
+        remove_source=False,
+    )
+    assert result == str(output)
+    assert output.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+    with Image.open(output) as raster:
+        assert raster.format == "PNG"
+        assert raster.size == (32, 24)
+
+
+def test_svg_input_is_pillow_openable_for_converter_sniffing(tmp_path):
+    svg = tmp_path / "vector.svg"
+    svg.write_text(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='32' height='24'>"
+        "<rect width='32' height='24' fill='#2a7ad4'/></svg>",
+        encoding="utf-8",
+    )
+    with Image.open(svg) as opened:
+        opened.verify()
+        assert opened.format == "SVG"
+        assert opened.size == (32, 24)
+
+
+def test_frozen_build_errors_avoid_pip_install_hints(tmp_path, monkeypatch):
+    source = tmp_path / "photo.png"
+    Image.new("RGB", (16, 16), (1, 2, 3)).save(source)
+    monkeypatch.setattr(image_format.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(image_format, "_can_save_with_pillow", lambda fmt: False)
+    for target, label in (("heic", "HEIC/HEIF"), ("jxl", "JXL")):
+        with pytest.raises(ValueError, match=f"{label} encoding is unavailable in this build"):
+            image_format.convert_image_format(
+                str(source),
+                target,
+                output_path=str(tmp_path / f"out.{target}"),
+                remove_source=False,
+            )
+    svg = tmp_path / "icon.svg"
+    svg.write_text(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10'></svg>",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(image_format, "_probe_optional_module", lambda name: False)
+    monkeypatch.setattr(image_format, "_find_resvg", lambda: "")
+    monkeypatch.setattr(image_format, "_run_ffmpeg_frame_decode", lambda *a, **k: False)
+    with pytest.raises(ValueError, match="SVG decoding is unavailable in this build"):
+        image_format.convert_image_format(
+            str(svg),
+            "png",
+            output_path=str(tmp_path / "out.png"),
+            remove_source=False,
+        )

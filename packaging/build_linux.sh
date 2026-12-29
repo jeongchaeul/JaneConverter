@@ -196,6 +196,10 @@ else
   echo "Building the frozen engine (onedir)..."
   uv run --locked pyinstaller --noconfirm --clean --onedir --strip --contents-directory _internal \
     --collect-all yt_dlp_ejs \
+    --collect-all pillow_heif \
+    --collect-all pillow_jxl \
+    --collect-all rawpy \
+    --collect-all resvg_py \
     --collect-submodules janeconverter.flp \
     --collect-submodules janeconverter.als \
     --collect-submodules janeconverter.renderware \
@@ -239,9 +243,17 @@ else
     cp -a -- "$BUILT_ENGINE/." "$ENGINE_CACHE_DIR/"
   fi
 fi
-if [[ -d "$RUNTIME_ENGINE/_internal/yt_dlp_ejs" ]]; then
-  find "$RUNTIME_ENGINE/_internal/yt_dlp_ejs" -type f -name '*.py' -delete
-fi
+# --collect-all stages the package sources as loose data files alongside the
+# compiled modules. The *.py gate below forbids Python source in the private
+# runtime, so drop those loose copies; the compiled modules in the PYZ archive
+# keep every codec working.
+for collected_package in yt_dlp_ejs pillow_heif pillow_jxl rawpy resvg_py; do
+  for engine_root in "$RUNTIME_ENGINE" "$ENGINE_CACHE_DIR"; do
+    if [[ -n "$engine_root" && -d "$engine_root/_internal/$collected_package" ]]; then
+      find "$engine_root/_internal/$collected_package" -type f -name '*.py' -delete
+    fi
+  done
+done
 # The Blender extractor is executed by Blender and never imported, so it cannot
 # ship as Python source: the *.py gate below deletes every Python file. Stage it
 # as a data file; the frozen engine materialises a .py copy inside the

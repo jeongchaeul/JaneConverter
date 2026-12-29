@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import binascii
 import gzip
 import json
 import math
@@ -13,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import wave
+import zlib
 from pathlib import Path
 
 _REPO_SRC = Path(__file__).resolve().parents[1] / "src"
@@ -33,6 +35,53 @@ def _run(command: list[str], environment: dict[str, str], working_directory: Pat
         check=False,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
+
+
+def _write_tiny_png(path: Path, width: int = 16, height: int = 16) -> None:
+    """Write a valid RGB PNG using only the standard library."""
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        crc = binascii.crc32(kind + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", crc)
+
+    row = b"\x00" + bytes((220, 40, 80)) * width
+    payload = row * height
+    path.write_bytes(
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(payload, 9))
+        + chunk(b"IEND", b"")
+    )
+
+
+def _convert_local_image(
+    engine: list[str],
+    source: Path,
+    target_format: str,
+    output_directory: Path,
+    environment: dict[str, str],
+    working_directory: Path,
+) -> None:
+    result = _run(
+        [
+            *engine,
+            "--source",
+            str(source),
+            "--format",
+            target_format,
+            "--output",
+            str(output_directory),
+            "--no-update",
+            "--no-cover-art",
+            "--no-metadata",
+            "--no-gpu",
+        ],
+        environment,
+        working_directory,
+    )
+    if result.returncode != 0:
+        detail = result.stderr.strip() or result.stdout.strip()
+        raise RuntimeError(f"Packaged engine {target_format} conversion failed: {detail}")
 
 
 def main() -> int:
@@ -226,8 +275,45 @@ def main() -> int:
                 f"Packaged engine image capability check failed: {image_caps_proc.stderr.strip() or image_caps_proc.stdout.strip()}"
             )
         image_caps = json.loads(image_caps_proc.stdout)
-        if image_caps.get("pdf") is not True:
-            raise RuntimeError(f"Packaged engine image capabilities returned invalid payload: {image_caps}")
+        for capability in ("avif", "heic", "jxl", "pdf", "svg", "raw"):
+            if image_caps.get(capability) is not True:
+                raise RuntimeError(
+                    f"Packaged engine is missing the '{capability}' image capability: {image_caps}"
+                )
+
+        # Next-generation image conversions (HEIC, JPEG XL, SVG rasterization)
+        smoke_png = temporary_directory / "smoke-image.png"
+        _write_tiny_png(smoke_png)
+
+        heic_directory = temporary_directory / "image-heic"
+        _convert_local_image(engine, smoke_png, "heic", heic_directory, environment, work_directory)
+        heic_outputs = [
+            path for path in heic_directory.rglob("*.heic") if path.is_file() and path.stat().st_size > 0
+        ]
+        if len(heic_outputs) != 1:
+            raise RuntimeError("Packaged engine did not create one non-empty HEIC output.")
+
+        jxl_directory = temporary_directory / "image-jxl"
+        _convert_local_image(engine, smoke_png, "jxl", jxl_directory, environment, work_directory)
+        jxl_outputs = [
+            path for path in jxl_directory.rglob("*.jxl") if path.is_file() and path.stat().st_size > 0
+        ]
+        if len(jxl_outputs) != 1:
+            raise RuntimeError("Packaged engine did not create one non-empty JXL output.")
+
+        smoke_svg = temporary_directory / "smoke-vector.svg"
+        smoke_svg.write_text(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='16' height='16'>"
+            "<circle cx='8' cy='8' r='7' fill='#2a7ad4'/></svg>",
+            encoding="utf-8",
+        )
+        svg_directory = temporary_directory / "image-svg"
+        _convert_local_image(engine, smoke_svg, "png", svg_directory, environment, work_directory)
+        svg_outputs = [
+            path for path in svg_directory.rglob("*.png") if path.is_file() and path.stat().st_size > 0
+        ]
+        if len(svg_outputs) != 1 or not svg_outputs[0].read_bytes().startswith(b"\x89PNG\r\n\x1a\n"):
+            raise RuntimeError("Packaged engine did not rasterize the SVG into one valid PNG output.")
 
         # General 3D interchange (.obj -> .glb) smoke test
         smoke_obj = temporary_directory / "smoke-mesh.obj"
@@ -259,6 +345,7 @@ def main() -> int:
     print(
         "Packaged engine smoke test passed: local WAV converted to a readable one-second MP3, "
         "FL Studio / Ableton Live projects parsed and migrated, image capabilities reported, "
+        "PNG converted to HEIC and JPEG XL, SVG rasterized to PNG, "
         "and 3D mesh converted to GLB."
     )
     return 0
