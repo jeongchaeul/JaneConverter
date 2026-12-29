@@ -471,7 +471,7 @@ def test_release_workflows_pin_ffmpeg_asset_digests():
         assert "checksums.sha256" not in workflow
 
 
-def test_every_build_collects_the_3d_and_universal_submodules():
+def test_every_build_collects_the_3d_submodules():
     for path in (
         "packaging/build_consumer.ps1",
         "packaging/build_linux.sh",
@@ -480,7 +480,6 @@ def test_every_build_collects_the_3d_and_universal_submodules():
         script = read(path)
         assert "--collect-submodules janeconverter.renderware" in script
         assert "--collect-submodules janeconverter.mesh3d" in script
-        assert "--collect-submodules janeconverter.universal" in script
 
 
 def test_packaging_records_ffmpeg_build_and_source_provenance():

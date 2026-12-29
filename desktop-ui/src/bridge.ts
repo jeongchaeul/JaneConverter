@@ -327,34 +327,6 @@ export interface Mesh3dConvertResult {
   error?: string | null;
 }
 
-export interface UniversalToolStatus {
-  available: boolean;
-  path: string;
-  version: string;
-}
-
-export interface UniversalCapabilities {
-  families: string[];
-  pandoc: UniversalToolStatus;
-  libreoffice: UniversalToolStatus;
-  fonttools: boolean;
-  brotli: boolean;
-  py7zr: boolean;
-  zstandard: boolean;
-}
-
-export interface UniversalConvertResult {
-  success: boolean;
-  family: string;
-  sourcePath: string;
-  outputPath: string;
-  sourceFormat: string;
-  targetFormat: string;
-  backend: string;
-  outputSizeBytes: number;
-  error?: string | null;
-}
-
 export interface AccessStatus {
   active: boolean;
   link: string;
@@ -517,9 +489,6 @@ export interface JaneBridge {
   rwConvert(source: string, outputDir?: string, maxSizeMb?: number, blenderPath?: string, verifyPreview?: boolean, preset?: string): Promise<RwConvertResult>;
   rwSetupAddons(customPath?: string): Promise<RwAddonSetupResult>;
   mesh3dConvert(source: string, targetFormat: string, outputDir?: string, decimateRatio?: number, packTextures?: boolean, blenderPath?: string): Promise<Mesh3dConvertResult>;
-  chooseUniversalFile(): Promise<string | null>;
-  universalCapabilities(): Promise<UniversalCapabilities>;
-  universalConvert(source: string, targetFormat: string, outputDir?: string): Promise<UniversalConvertResult>;
   exportLogFile(content: string, defaultFilename?: string): Promise<string | null>;
   setTaskbarProgress(progress?: number, status?: "normal" | "paused" | "error" | "none" | "indeterminate"): Promise<void>;
   pathSize(path: string): Promise<number>;
@@ -862,35 +831,6 @@ const demoBridge: JaneBridge = {
       error: null,
     };
   },
-  async chooseUniversalFile() { return null; },
-  async universalCapabilities() {
-    return {
-      families: ["documents", "data", "archives", "fonts"],
-      pandoc: { available: true, path: "C:\\Tools\\pandoc.exe", version: "3.1.9" },
-      libreoffice: { available: true, path: "C:\\Program Files\\LibreOffice\\soffice.exe", version: "24.8" },
-      fonttools: true,
-      brotli: true,
-      py7zr: true,
-      zstandard: true,
-    };
-  },
-  async universalConvert(source: string, targetFormat: string, outputDir?: string) {
-    const stems = source.replace(/^.*[\\/]/, "").replace(/\.[^.]+$/, "") || "preview_file";
-    const sourceFormat = source.replace(/^.*\./, "").toLowerCase() || "md";
-    const target = targetFormat.replace(/^\./, "").toLowerCase();
-    const folder = (outputDir && outputDir.trim()) || "Project-local/converted";
-    return {
-      success: true,
-      family: sourceFormat === "csv" || sourceFormat === "json" ? "data" : "documents",
-      sourcePath: source,
-      outputPath: `${folder}/${stems}.${target}`,
-      sourceFormat,
-      targetFormat: target,
-      backend: "native",
-      outputSizeBytes: 2048,
-      error: null,
-    };
-  },
   async exportLogFile(content: string, defaultFilename = "janeconverter-logs.txt") {
     const blob = new Blob([content], { type: "text/plain;charset=utf-8" });
     const url = URL.createObjectURL(blob);
@@ -994,14 +934,6 @@ const tauriBridge: JaneBridge = {
       decimateRatio: decimateRatio ?? null,
       packTextures: packTextures ?? null,
       blenderPath: blenderPath ?? null,
-    }),
-  chooseUniversalFile: () => invoke<string | null>("choose_universal_file"),
-  universalCapabilities: () => invoke<UniversalCapabilities>("universal_capabilities"),
-  universalConvert: (source: string, targetFormat: string, outputDir?: string) =>
-    invoke<UniversalConvertResult>("universal_convert", {
-      source,
-      targetFormat,
-      outputDir: outputDir ?? null,
     }),
   openPath: (path) => invoke<void>("open_path", { path }),
   openFile: (path) => invoke<void>("open_file", { path }),

@@ -7,7 +7,6 @@ pub mod library;
 pub mod renderware;
 pub mod social;
 pub mod system;
-pub mod universal;
 
 pub use access::*;
 pub use bug_report::*;
@@ -18,4 +17,3 @@ pub use library::*;
 pub use renderware::*;
 pub use social::*;
 pub use system::*;
-pub use universal::*;

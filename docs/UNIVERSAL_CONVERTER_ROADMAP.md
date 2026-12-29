@@ -2,7 +2,7 @@
 
 **Baseline version:** `v2.3.7`
 
-This roadmap describes the phased evolution of JaneConverter from a media download and conversion toolbox into a universal local converter for video, audio, images, camera RAW, 3D assets, documents, ebooks, data, archives, and fonts.
+This roadmap describes the phased evolution of JaneConverter from a media download and conversion toolbox into a focused local converter for video, audio, images, camera RAW, 3D assets, and DAW project utilities.
 
 Every phase is scoped to be independently shippable. Each phase lands behind its own tests, keeps the existing `v2.3.7` behavior as the default path, and must pass the full local verification matrix (Python suite, browser extension tests, desktop UI Vitest and build, Rust Tauri bridge format check and cargo tests) plus live CI on Windows x64, Ubuntu 22.04, macOS arm64, and macOS x64 before it is considered complete.
 
@@ -157,36 +157,24 @@ Exit criteria:
 
 ## Phase 5: Universal Documents, Ebooks, Data, Archives and Fonts
 
-**Status: Implemented**
+**Status: Dropped / Out of Scope**
 
-Implemented in: `src/janeconverter/universal/` (`documents.py`, `data.py`, `archives.py` with zip-slip and decompression ratio guards, `fonts.py` via optional `fontTools` and `brotli`, and `__init__.py` `convert_universal`, `batch_convert_universal`, `detect_universal_family`, `detect_universal_capabilities`), `desktop-ui/src-tauri/src/commands/universal.rs`, and `desktop-ui/src/components/UniversalFilesView.tsx` (Documents & Files tab with drag-and-drop auto-routing). Tests: `tests/test_universal.py` and `desktop-ui/src/components/UniversalFilesView.test.tsx`.
+Maintainer decision: JaneConverter stays focused on media, 3D, and DAW workflows. The non-media documents, data, archives, and fonts converter (originally implemented under `src/janeconverter/universal/`, the `Documents & Files` desktop tab, `desktop-ui/src-tauri/src/commands/universal.rs`, and the `--universal-*` CLI flags) was intentionally removed rather than maintaining external Pandoc and LibreOffice document pipelines, archive tooling, and font conversion. Removing it keeps the product scope tight and reduces the reliability surface (fewer external runtimes, fewer optional Python plugins, and smaller packaging and smoke test obligations).
 
-Goal: turn JaneConverter into a true universal converter with a dedicated non-media workflow.
+Original scope (no longer planned):
 
-Scope:
+- documents and ebooks, structured data and spreadsheets, archives, and fonts through a dedicated `Documents & Files` tab and `--universal-*` CLI flags.
+- Rust bridge module `desktop-ui/src-tauri/src/commands/universal.rs` and the `UniversalFilesView.tsx` drag-and-drop auto-routing tab.
 
-- Add `src/janeconverter/universal/` with submodules:
-  - documents and ebooks (for example PDF, DOCX, ODT, Markdown, HTML, EPUB, and related formats)
-  - structured data and spreadsheets (CSV, JSON, YAML, XLSX, ODS, and related formats)
-  - archives (extract, repack, and convert between `zip`, `tar`, `tar.gz`, `7z` where available) with strict zip-slip path traversal guards and decompression ratio guards against archive bombs
-  - fonts (TTF, OTF, WOFF, WOFF2 conversion and inspection via `fonttools` and `brotli`)
-- CLI commands for each universal conversion path.
-- Rust bridge command module `desktop-ui/src-tauri/src/commands/universal.rs` exposing the engine surface.
-- A new `Documents & Files` desktop tab with drag-and-drop auto-routing: dropped files are classified by extension and sniffed content and routed to the matching universal converter.
-
-Exit criteria:
-
-- Every submodule has hermetic tests including malicious archive fixtures for zip-slip and ratio bombs.
-- Drag-and-drop auto-routing selects the correct converter for each supported file type.
-- Font conversion covers WOFF2 compression and decompression through `fonttools` and `brotli`.
+None of the Phase 5 code, tests, CLI flags, or desktop UI remain in the codebase.
 
 ---
 
 ## Phase 6: Packaging, Licensing, CI and Verification Hardening
 
-**Status: Implemented / Verified**
+**Status: Implemented / Verified (Phase 5 scope removed)**
 
-Implemented in: `packaging/build_consumer.ps1`, `packaging/build_linux.sh`, and `packaging/build_macos.sh` now collect the `janeconverter.mesh3d` and `janeconverter.universal` submodules in PyInstaller so frozen engines bundle the Phase 4 and Phase 5 code paths. `packaging/THIRD-PARTY-NOTICES.md` gained Section 7 documenting optional external runtimes (Blender, Pandoc, LibreOffice, none bundled) and optional user-installed Python plugins (`pillow-heif`, `pillow-jxl-plugin`, `rawpy`, `fontTools`, `brotli`, `py7zr`, `zstandard`). `packaging/smoke_test_engine.py` now also verifies `--image-capabilities` reports PDF support, converts a minimal `.obj` to `.glb` through the native mesh3d fast path and checks the GLB header, and checks `--universal-detect` plus a CSV to JSON conversion through `--universal-convert`. `tests/test_consumer_packaging.py` asserts every build script collects the 3D and universal submodules.
+Implemented in: `packaging/build_consumer.ps1`, `packaging/build_linux.sh`, and `packaging/build_macos.sh` now collect the `janeconverter.mesh3d` submodule in PyInstaller so frozen engines bundle the Phase 4 code paths. `packaging/THIRD-PARTY-NOTICES.md` gained Section 7 documenting optional external runtimes (Blender, none bundled) and optional user-installed Python plugins (`pillow-heif`, `pillow-jxl-plugin`, `rawpy`). `packaging/smoke_test_engine.py` now also verifies `--image-capabilities` reports PDF support and converts a minimal `.obj` to `.glb` through the native mesh3d fast path and checks the GLB header. `tests/test_consumer_packaging.py` asserts every build script collects the 3D submodule. The Phase 5 universal submodule, its notices entries, and its smoke checks were removed alongside Phase 5 itself, leaving the packaging surface narrower and the notices limited to media, 3D, and DAW dependencies.
 
 Goal: make the expanded toolbox shippable, auditable, and reproducible.
 
@@ -223,8 +211,9 @@ Local verification results (2026-12-29):
 
 ### License boundary
 
-- Prefer permissive (MIT, BSD, Apache 2.0) bundled Python libraries inside the frozen engine, for example `typst`, `pypdf`, `python-docx`, `openpyxl`, `fonttools`, `zstandard`, and `pillow-avif-plugin`. These can be vendored and bundled without copyleft obligations.
-- Keep heavy or GPL external tools (Blender, Pandoc, LibreOffice) as auto-detected or on-demand optional runtimes. Never bundle them in the installer. Detect them on PATH and common install locations, surface their availability through capability probing, and prompt for an optional download only when a user requests a feature that needs them.
+- Prefer permissive (MIT, BSD, Apache 2.0) bundled Python libraries inside the frozen engine, for example `pypdf`, `pillow-avif-plugin`, and the optional image plugins. These can be vendored and bundled without copyleft obligations.
+- Keep heavy or GPL external tools (Blender) as auto-detected or on-demand optional runtimes. Never bundle them in the installer. Detect them on PATH and common install locations, surface their availability through capability probing, and prompt for an optional download only when a user requests a feature that needs them.
+- Phase 5 document, data, archive, and font pipelines (Pandoc, LibreOffice, `fontTools`, `brotli`, `py7zr`, `zstandard`) are out of scope and were removed so the dependency and maintenance surface stays limited to media, 3D, and DAW workflows.
 
 ### Installer size budget and clean default UI
 

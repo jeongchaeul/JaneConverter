@@ -256,52 +256,10 @@ def main() -> int:
         if not mesh_output.is_file() or mesh_output.read_bytes()[:4] != b"glTF":
             raise RuntimeError(f"Packaged engine 3D mesh conversion did not write a valid GLB file: {mesh_output}")
 
-        # Universal Documents & Files (--universal-detect + .csv -> .json) smoke test
-        universal_detect_proc = _run([*engine, "--universal-detect"], environment, work_directory)
-        if universal_detect_proc.returncode != 0:
-            raise RuntimeError(
-                f"Packaged engine universal capability check failed: {universal_detect_proc.stderr.strip() or universal_detect_proc.stdout.strip()}"
-            )
-        universal_caps = json.loads(universal_detect_proc.stdout)
-        if "data" not in universal_caps.get("families", []):
-            raise RuntimeError(f"Packaged engine universal capabilities returned invalid payload: {universal_caps}")
-
-        smoke_csv = temporary_directory / "smoke-data.csv"
-        smoke_csv.write_text("name,score\nalice,100\n", encoding="utf-8")
-        universal_proc = _run(
-            [
-                *engine,
-                "--universal-convert",
-                str(smoke_csv),
-                "--to",
-                "json",
-                "--universal-output-dir",
-                str(temporary_directory),
-            ],
-            environment,
-            work_directory,
-        )
-        if universal_proc.returncode != 0:
-            raise RuntimeError(
-                f"Packaged engine universal conversion failed: {universal_proc.stderr.strip() or universal_proc.stdout.strip()}"
-            )
-        universal_result = json.loads(universal_proc.stdout)
-        universal_output = Path(str(universal_result.get("outputPath") or ""))
-        if universal_result.get("success") is not True:
-            raise RuntimeError(f"Packaged engine universal conversion returned invalid result: {universal_result}")
-        if not universal_output.is_file():
-            raise RuntimeError(f"Packaged engine universal conversion did not write an output file: {universal_output}")
-        universal_records = json.loads(universal_output.read_text(encoding="utf-8"))
-        if universal_records not in (
-            [{"name": "alice", "score": "100"}],
-            [{"name": "alice", "score": 100}],
-        ):
-            raise RuntimeError(f"Packaged engine universal conversion produced unexpected JSON data: {universal_records}")
-
     print(
         "Packaged engine smoke test passed: local WAV converted to a readable one-second MP3, "
         "FL Studio / Ableton Live projects parsed and migrated, image capabilities reported, "
-        "3D mesh converted to GLB, and universal CSV converted to JSON."
+        "and 3D mesh converted to GLB."
     )
     return 0
 

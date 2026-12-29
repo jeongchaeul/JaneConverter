@@ -2238,11 +2238,6 @@ def main():
     parser.add_argument("--mesh-decimate", type=float, default=None, help="Optional decimation ratio for --mesh-convert (0.05-1.0)")
     parser.add_argument("--mesh-pack-textures", action="store_true", help="Pack textures alongside the converted 3D mesh")
     parser.add_argument("--mesh-blender-path", default=None, help="Explicit Blender executable or install folder for mesh conversion")
-    # Phase 5: universal documents, data, archives, fonts
-    parser.add_argument("--universal-detect", action="store_true", help="Print universal conversion capability JSON and exit")
-    parser.add_argument("--universal-convert", default=None, help="Convert a document, data, archive, or font file and print JSON result")
-    parser.add_argument("--to", dest="to", default=None, help="Target format extension for --universal-convert")
-    parser.add_argument("--universal-output-dir", default=None, help="Optional output directory for --universal-convert")
     parser.add_argument("--version", action="version", version=f"JaneConverter {__version__}")
 
     args = parser.parse_args()
@@ -2327,64 +2322,6 @@ def main():
                 "backend": "",
                 "vertexCount": 0,
                 "triangleCount": 0,
-                "outputSizeBytes": 0,
-                "error": str(error),
-            }))
-            sys.exit(1)
-        return
-    if args.universal_detect:
-        from .universal import detect_universal_capabilities
-        try:
-            raw = detect_universal_capabilities()
-            font_support = raw.get("fonttools") if isinstance(raw.get("fonttools"), dict) else {}
-            pandoc = raw.get("pandoc") if isinstance(raw.get("pandoc"), dict) else {}
-            libreoffice = raw.get("libreoffice") if isinstance(raw.get("libreoffice"), dict) else {}
-            print(json.dumps({
-                "families": ["documents", "data", "archives", "fonts"],
-                "pandoc": {
-                    "available": bool(pandoc.get("available")),
-                    "path": str(pandoc.get("path") or ""),
-                    "version": str(pandoc.get("version") or ""),
-                },
-                "libreoffice": {
-                    "available": bool(libreoffice.get("available")),
-                    "path": str(libreoffice.get("path") or ""),
-                    "version": str(libreoffice.get("version") or ""),
-                },
-                "fonttools": bool(font_support.get("fontTools")) if font_support else bool(raw.get("fonttools")),
-                "brotli": bool(font_support.get("brotli")) if font_support else bool(raw.get("brotli")),
-                "py7zr": bool(raw.get("py7zr")),
-                "zstandard": bool(raw.get("zstandard")),
-            }))
-        except Exception as error:
-            print(json.dumps({"error": str(error)}))
-            sys.exit(1)
-        return
-    if args.universal_convert:
-        from .universal import convert_universal
-        source = str(args.universal_convert).strip()
-        target = str(args.to or "").strip().lstrip(".").lower()
-        try:
-            if not source or source.startswith("-"):
-                raise ValueError(f"Source path cannot start with '-': {source}" if source else "Choose a document, data, archive or font file to convert.")
-            if not target:
-                raise ValueError("Choose a target format.")
-            if args.universal_output_dir and str(args.universal_output_dir).strip().startswith("-"):
-                raise ValueError(f"Output directory cannot start with '-': {args.universal_output_dir}")
-            result = convert_universal(source, target, output_dir=args.universal_output_dir)
-            print(json.dumps(result))
-            if not result.get("success", False):
-                sys.exit(1)
-        except Exception as error:
-            source_abs = os.path.abspath(source) if source else ""
-            print(json.dumps({
-                "success": False,
-                "family": "",
-                "sourcePath": source_abs,
-                "outputPath": "",
-                "sourceFormat": os.path.splitext(source)[1].lower().lstrip("."),
-                "targetFormat": target,
-                "backend": "",
                 "outputSizeBytes": 0,
                 "error": str(error),
             }))

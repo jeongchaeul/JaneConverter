@@ -48,16 +48,9 @@ A comprehensive guide to getting the most out of JaneConverter — the sovereign
    - [Headless Blender Setup & Add-ons](#headless-blender-setup--add-ons)
    - [General 3D Interchange](#general-3d-interchange)
    - [CLI Reference](#cli-reference)
-10. [Documents & Files (Universal Converter)](#10-documents--files-universal-converter)
-   - [Drag-and-Drop Auto-Routing](#drag-and-drop-auto-routing)
-   - [Documents & Ebooks](#documents--ebooks)
-   - [Structured Data & Spreadsheets](#structured-data--spreadsheets)
-   - [Hardened Archives](#hardened-archives)
-   - [Fonts](#fonts)
-   - [CLI Reference](#cli-reference-1)
-11. [Export Library & Storage Management](#11-export-library--storage-management)
-12. [Presets & Format Reference Cheat Sheet](#12-presets--format-reference-cheat-sheet)
-13. [Troubleshooting & Pro Tips](#13-troubleshooting--pro-tips)
+10. [Export Library & Storage Management](#10-export-library--storage-management)
+11. [Presets & Format Reference Cheat Sheet](#11-presets--format-reference-cheat-sheet)
+12. [Troubleshooting & Pro Tips](#12-troubleshooting--pro-tips)
 
 ---
 
@@ -71,7 +64,6 @@ It is an engineering-first personal workstation built to eliminate friction acro
 - **Cross-Platform Catalog Matching:** Resolve Spotify and Apple Music URLs to locate public audio masters, stamping files with authoritative ID3 tags and high-resolution cover art.
 - **DAW Project Utilities:** Downgrade newer FL Studio (`.flp`) projects for older FL Studio installations, and inspect or retarget Ableton Live (`.als`) projects across Live 12, 11, 10, and 9 to prevent collaboration lockouts.
 - **3D / RenderWare Studio:** Convert MMD, Blender, and interchange 3D meshes, `.zip` packs, and model folders into size-budgeted `.dff` models and `.txd` texture dictionaries for GTA: San Andreas, GTA: Vice City, GTA III, Generic RenderWare 3.6, and rigged GTA SA / SA-MP ped skins, plus inspect existing `.dff`/`.txd` files. The **General 3D Interchange** mode also converts between OBJ, STL, PLY, GLB, FBX, DAE, USDZ, ABC, and other 3D formats.
-- **Universal Documents & Files:** Convert documents, structured data, archives, and fonts from a dedicated `Documents & Files` tab with drag-and-drop auto-routing, or through the `--universal-convert` CLI.
 - **Adaptive Resilience Engine (Mahoraga):** Multi-tiered fallback architecture that handles layout changes, signature updates, bot challenges, CDN expirations, and GPU memory exhaustion.
 - **Archival Vault Recovery:** Scientific discovery pipeline querying Filmot, Wayback Machine (CDX), Ghostarchive, and Internet Archive collections (`archiveteam_youtube`) to index and recover deleted or unlisted media.
 
@@ -430,50 +422,7 @@ uv run janeconverter --mesh-convert "model.fbx" --mesh-format glb --mesh-decimat
 
 ---
 
-## 10. Documents & Files (Universal Converter)
-
-The **Documents & Files** tab converts non-media files and also accepts drag-and-drop, auto-routing each dropped file to the matching family by extension and content sniffing. The engine lives in `src/janeconverter/universal/` and is exposed through `--universal-convert`.
-
-### Drag-and-Drop Auto-Routing
-Drop any supported document, data, archive, or font file onto the **Documents & Files** tab. JaneConverter detects the family, selects a sensible default target format, and shows the available targets. Files outside the four families are reported as unsupported with a clear message.
-
-### Documents & Ebooks
-- **Built-in paths:** `md`, `html`, `txt`, `docx`, and `pdf`. Markdown, HTML, and plain text convert between each other and can export DOCX or PDF; DOCX converts back to text, Markdown, or HTML.
-- **Optional external runtimes:** When Pandoc or LibreOffice is installed and detected, additional conversions such as `rst`, `rtf`, `odt`, and `epub` become available. Neither tool is bundled; the tab shows whether each is detected.
-- **Safety limits:** Oversized documents and DOCX `document.xml` payloads are rejected before parsing.
-
-### Structured Data & Spreadsheets
-- **Formats:** `csv`, `tsv`, `json`, `jsonl`, `xml`, `toml`, `yaml`, `xlsx`, and `sqlite`.
-- **Backend:** Built-in Python converters cover tabular and structured data without extra dependencies. YAML support uses the optional `yaml` module when present, and XLSX support uses `openpyxl` when present; capability probing reports what is available.
-
-### Hardened Archives
-- **Formats:** `zip`, `tar`, `tar.gz`, `tar.bz2`, `tar.xz`, `tar.zst`, and `7z`. `tar.zst` needs the optional `zstandard` module and `7z` needs `py7zr`.
-- **Guards:** Every extraction checks member paths for zip-slip traversal, rejects unsafe member types, and enforces decompression ratio and size ceilings to stop archive bombs. The archive is rebuilt into the target format rather than exposing raw extracted files.
-
-### Fonts
-- **Formats:** `ttf`, `otf`, `woff`, and `woff2`.
-- **Backend:** Uses optional `fontTools` and `brotli`. WOFF2 compression and decompression require `brotli` alongside `fontTools`. The tab reports whether font support is available before conversion.
-
-### CLI Reference
-```bash
-# Inspect available universal families and optional tools
-uv run janeconverter --universal-detect
-
-# Documents
-uv run janeconverter --universal-convert "notes.md" --to pdf --universal-output-dir out
-uv run janeconverter --universal-convert "report.docx" --to md
-
-# Data
-uv run janeconverter --universal-convert "data.csv" --to json
-
-# Archives and fonts
-uv run janeconverter --universal-convert "pack.zip" --to tar.gz
-uv run janeconverter --universal-convert "font.ttf" --to woff2
-```
-
----
-
-## 11. Export Library & Storage Management
+## 10. Export Library & Storage Management
 
 Converted files are organized automatically in your **Export Library**:
 - `Music/` &rarr; Audio masters, albums, and tagged tracks (`Artist - Title.mp3`).
@@ -487,7 +436,7 @@ Converted files are organized automatically in your **Export Library**:
 
 ---
 
-## 12. Presets & Format Reference Cheat Sheet
+## 11. Presets & Format Reference Cheat Sheet
 
 | Preset | Format | Bitrate / Resolution | Mode | Recommended Application |
 | :--- | :--- | :--- | :--- | :--- |
@@ -506,7 +455,7 @@ Converted files are organized automatically in your **Export Library**:
 
 ---
 
-## 13. Troubleshooting & Pro Tips
+## 12. Troubleshooting & Pro Tips
 
 - **YouTube Bot Verification (Error 152):** Enable **Read Browser Cookies** in Settings. For Chrome or Edge, turn on **Direct Edge & Chrome Cookie Access** and ensure you are logged into YouTube in that browser.
 - **Deleted / Unavailable YouTube Videos:** Expand **Advanced settings** on the Convert screen, toggle **Search archival vaults for unavailable media** to **ON**, and re-run. JaneConverter searches Filmot, Archive.org collections, Ghostarchive, and Wayback CDX streams.
@@ -519,7 +468,6 @@ Converted files are organized automatically in your **Export Library**:
 - **ProRes, DNxHR, or FFV1 output is rejected:** check container compatibility. ProRes and DNxHR write to `.mov`, `.mkv`, or `.mxf`; FFV1 writes to `.mkv` or `.avi`. The engine validates codec/container pairs and reports the supported containers.
 - **HDR source looks washed out on an SDR display:** set `--hdr-mode tonemap-sdr` (or choose HDR to SDR in the Pro Video & HDR panel) instead of preserving HDR metadata.
 - **A custom filter chain is rejected:** `--custom-vf` and `--custom-af` only accept vetted filters from the allowlist. Remove protocols, file reads, or unlisted filters and retry.
-- **Universal file type not recognized:** the `Documents & Files` tab covers Documents, Data, Archives, and Fonts. Run `--universal-detect` to see the supported families and whether optional tools (Pandoc, LibreOffice, fontTools, brotli, py7zr, zstandard) are available.
 - **Partial Carousel / Album Downloads:** Verify link points directly to the album post. For private accounts, ensure browser session cookies are enabled.
 - **Why Stream Copy Re-encoded:** Stream Copy (`-c copy`) automatically switches to transcoding if audio normalization, video resizing, or cover art embedding is requested.
 - **Batch Processing:** Drag and drop multiple files or entire folders into the window. Each file is staged in an isolated job directory (`temp/job_<id>/`) and processed in sequence.

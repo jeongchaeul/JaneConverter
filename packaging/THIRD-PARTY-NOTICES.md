@@ -85,8 +85,6 @@ None of the GPL or AGPL tools and optional plugins listed in this section are bu
 ### Optional external runtimes (not bundled)
 
 - **Blender:** GNU General Public License (GPL) v2.0+ (<https://www.blender.org/>). Used only when an installed Blender executable is auto-detected on the machine, or when a user provides its path, for RenderWare and General 3D interchange operations that need Blender operators.
-- **Pandoc:** GNU General Public License (GPL) v2.0+ (<https://pandoc.org/>). Used only when a user-installed Pandoc executable is auto-detected for optional document and ebook conversions. Pure-Python stdlib paths cover the default document workflows without it.
-- **LibreOffice:** Mozilla Public License (MPL) v2.0 (<https://www.libreoffice.org/>). Used only when a user-installed LibreOffice executable is auto-detected for optional office document conversions.
 
 ### Optional user-installed Python plugins (not bundled)
 
@@ -95,7 +93,3 @@ These permissive-licensed packages extend capability when installed by the user 
 - **pillow-heif:** BSD 3-Clause License (<https://github.com/bigcat88/pillow_heif>), HEIC/HEIF encode and decode.
 - **pillow-jxl-plugin:** BSD 3-Clause License (<https://github.com/Isotr0py/pillow-jxl-plugin>), JPEG XL encode and decode.
 - **rawpy:** MIT License (<https://github.com/letmaik/rawpy>), camera RAW decoding through LibRaw.
-- **fontTools:** MIT License (<https://github.com/fonttools/fonttools>), font inspection and TTF/OTF/WOFF/WOFF2 handling.
-- **brotli:** MIT License (<https://github.com/google/brotli>), WOFF2 compression and decompression support alongside fontTools.
-- **py7zr:** LGPL v2.1+ (<https://github.com/miurahr/py7zr>), optional `.7z` archive support.
-- **zstandard:** BSD 3-Clause License (<https://github.com/indygreg/python-zstandard>), optional zstd-compressed tar and archive support.

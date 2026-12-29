@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <strong>Universal Media Downloader & Creator Studio Suite (Media, 3D, Documents & DAW Project Utilities)</strong>
+  <strong>Universal Media Downloader & Creator Studio Suite (Media, 3D & DAW Project Utilities)</strong>
 </p>
 
 <p align="center">
@@ -23,7 +23,7 @@
 > 
 > *For architecture, development commands, and contributor guidelines, see [AGENTS.md](AGENTS.md).*
 
-JaneConverter is an all-in-one personal creator toolbox spanning high-precision media conversion, pro video/HDR, next-gen images and camera RAW, studio audio DSP, general 3D interchange, RenderWare asset authoring (`.dff` / `.txd`), universal documents, data, archives and fonts, DAW project utilities (FL Studio `.flp` & Ableton Live `.als`), and universal media ingestion. It runs 100% locally with zero telemetry via a native desktop app (Tauri 2 + React) or the Python CLI engine.
+JaneConverter is an all-in-one personal creator toolbox spanning high-precision media conversion, pro video/HDR, next-gen images and camera RAW, studio audio DSP, general 3D interchange, RenderWare asset authoring (`.dff` / `.txd`), DAW project utilities (FL Studio `.flp` & Ableton Live `.als`), and universal media ingestion. It runs 100% locally with zero telemetry via a native desktop app (Tauri 2 + React) or the Python CLI engine.
 
 [Latest Release](https://github.com/jeongchaeul/JaneConverter/releases/latest) · [User Manual](USER_MANUAL.md) · [FAQ](FAQ.md) · [Changelog](CHANGELOG.md) · [Rebuild Guide](packaging/REBUILD.md) · [Adaptive Resilience Engine](docs/MAHORAGA_ENGINE.md)
 
@@ -40,7 +40,6 @@ JaneConverter is an all-in-one personal creator toolbox spanning high-precision 
 - **Streams, Subtitles, Surround & Transforms**: `--probe-streams` inspection, multi-track `--audio-tracks`, surround `--audio-channels` preservation, `original` and 192 kHz sample rates, subtitle copy/convert/burn/extract/strip plus standalone `srt`/`vtt`/`ass`/`ssa` conversion, `fps`, `crop`, `rotate`, `deinterlace`, `watermark`, `concat`, and allowlisted custom `-vf`/`-af` chains.
 - **Next-Gen Images, Vector & RAW**: Capability-probed AVIF, HEIC/HEIF, and JXL encode and decode, single and multi-image PDF, SVG rasterization, camera RAW inputs (`.dng`, `.cr2`, `.cr3`, `.nef`, `.arw`, `.raf`, `.orf`), real quality controls (`best`/`high`/`balanced`/`small` plus numeric 1-100), lossless WebP/AVIF/JXL, resize (`WxH[:fit|:fill|:exact]`), EXIF/GPS stripping that keeps ICC profiles, and configurable megapixel and frame ceilings.
 - **General 3D Interchange**: `General 3D Interchange` mode in 3D Studio plus `--mesh-convert` with a pure-Python OBJ/STL/PLY/GLB fast path (no Blender required) and headless Blender for FBX, DAE, USDZ, ABC, BLEND, PMX, and PMD with optional decimation and texture packing.
-- **Universal Documents & Files**: `Documents & Files` tab with drag-and-drop auto-routing plus `--universal-convert` covering documents (`MD`, `HTML`, `TXT`, `DOCX`, `PDF` built in, with auto-detected Pandoc and LibreOffice for `RST`, `RTF`, `ODT`, `EPUB`), data (`CSV`, `TSV`, `JSON`, `JSONL`, `XML`, `TOML`, `YAML`, `XLSX`, `SQLite`), hardened archives (`ZIP`, `TAR.*`, `7Z` with zip-slip and decompression-bomb guards), and fonts (`TTF`, `OTF`, `WOFF`, `WOFF2`).
 - **Studio Audio Engineering**: EBU R128 loudness normalization (`-14 LUFS`), dynamic true-peak limiting (`-1.0 dBTP`), SoX resampling, and instant stream copying (`-c copy`) when re-encoding is unnecessary.
 - **Harmonic Exciter (High-End Sparkle)**: Analog-modeled exciter (`aexciter`, 7.5–20 kHz) to synthesize perceptual air, openness, and cymbal shimmer on lossy rips.
 - **Hardware Acceleration**: Automatic GPU encoding via NVIDIA NVENC, AMD AMF, Intel QSV, Apple VideoToolbox, or Linux VAAPI (H.264 and HEVC, plus AV1 on NVENC/AMF/QSV), backed by self-healing CPU software fallback (`libx264`, `libx265`, `libsvtav1`).
@@ -132,15 +131,6 @@ JaneConverter is **not restricted to the platforms above**. Its ingestion engine
 - **Subtitles**: `.srt`, `.vtt`, `.ass`, `.ssa` (copy, convert, burn, extract, or strip during video conversion, plus standalone conversion)
 - **3D Models (RenderWare Studio)**: `.pmx`, `.pmd`, `.obj`, `.fbx`, `.gltf`, `.glb`, `.dae`, `.stl`, `.ply`, `.blend`, `.x3d`, `.zip` packs, and model folders as inputs; `.dff` and `.txd` for inspection
 - **3D Interchange (`--mesh-convert`)**: `.obj`, `.fbx`, `.glb`, `.gltf`, `.dae`, `.stl`, `.ply`, `.abc`, `.usd`, `.usda`, `.usdc`, `.usdz`, `.x3d`, `.wrl`, `.blend`, `.pmx`, `.pmd` to `.glb`, `.gltf`, `.fbx`, `.obj`, `.stl`, `.ply`, `.dae`, `.usdz`, or `.abc`
-- **Documents & Files**: Documents (`md`, `html`, `txt`, `rst`, `rtf`, `docx`, `odt`, `epub`, `pdf`), Data (`csv`, `tsv`, `json`, `jsonl`, `xml`, `toml`, `yaml`, `xlsx`, `sqlite`), Archives (`zip`, `tar`, `tar.gz`, `tar.bz2`, `tar.xz`, `tar.zst`, `7z`), Fonts (`ttf`, `otf`, `woff`, `woff2`)
-
-### Universal Documents & Files
-| Family | Formats | Backend |
-| :--- | :--- | :--- |
-| **Documents** | `md`, `html`, `txt`, `docx`, `pdf` (built in); `rst`, `rtf`, `odt`, `epub` (auto-detected Pandoc / LibreOffice) | Built-in converters plus optional Pandoc and LibreOffice |
-| **Data** | `csv`, `tsv`, `json`, `jsonl`, `xml`, `toml`, `yaml`, `xlsx`, `sqlite` | Built-in Python converters (`yaml` and `openpyxl` optional for YAML and XLSX) |
-| **Archives** | `zip`, `tar`, `tar.gz`, `tar.bz2`, `tar.xz`, `tar.zst`, `7z` | Built-in with zip-slip path traversal and decompression ratio guards; `7z` and `tar.zst` need optional `py7zr` / `zstandard` |
-| **Fonts** | `ttf`, `otf`, `woff`, `woff2` | Optional `fontTools` and `brotli` |
 
 ### RenderWare Targets
 | Preset | Target | RenderWare version / platform | Default combined `.dff` + `.txd` budget |
@@ -239,11 +229,8 @@ uv run janeconverter --source "input.mkv" --format mkv --audio-tracks all --audi
 # Next-gen images, resize and metadata stripping
 uv run janeconverter --source "photo.png" --format avif --bitrate best --image-resize 1920x1080:fit --strip-metadata
 
-# General 3D interchange and universal documents/files
+# General 3D interchange
 uv run janeconverter --mesh-convert "model.obj" --mesh-format glb --mesh-decimate 0.5
-uv run janeconverter --universal-convert "notes.md" --to pdf
-uv run janeconverter --universal-convert "data.csv" --to json
-uv run janeconverter --universal-detect
 
 # Run test suites
 uv run --locked pytest tests/ -v

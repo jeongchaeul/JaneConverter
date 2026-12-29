@@ -24,9 +24,6 @@ const bridge = vi.hoisted(() => ({
   flpInspect: vi.fn(),
   chooseFlpFile: vi.fn(),
   chooseAlsFile: vi.fn(),
-  chooseUniversalFile: vi.fn(),
-  universalCapabilities: vi.fn(),
-  universalConvert: vi.fn(),
   openFile: vi.fn(),
 }));
 
@@ -1600,92 +1597,6 @@ describe("Converter tab bar", () => {
     });
 
     expect(dawTab?.getAttribute("aria-pressed")).toBe("true");
-
-    await act(async () => { view.root.unmount(); });
-    view.container.remove();
-  });
-
-  it("renders the Documents & Files tab and switches cleanly", async () => {
-    bridge.universalCapabilities.mockResolvedValue({
-      families: ["documents", "data", "archives", "fonts"],
-      pandoc: { available: true, path: "C:\\Tools\\pandoc.exe", version: "3.1.9" },
-      libreoffice: { available: false, path: "", version: "" },
-      fonttools: true,
-      brotli: true,
-      py7zr: true,
-      zstandard: true,
-    });
-
-    const view = renderView();
-    const buttons = () => Array.from(view.container.querySelectorAll("button"));
-
-    const mediaTab = buttons().find((item) => item.textContent?.trim() === "Media & Streams");
-    const renderWareTab = buttons().find((item) => item.textContent?.includes("3D / RenderWare"));
-    const universalTab = buttons().find((item) => item.textContent?.includes("Documents & Files"));
-
-    expect(universalTab).toBeDefined();
-    expect(universalTab?.parentElement).toBe(mediaTab?.parentElement);
-    expect(universalTab?.parentElement).toBe(renderWareTab?.parentElement);
-    expect(universalTab?.getAttribute("aria-pressed")).toBe("false");
-
-    await act(async () => {
-      universalTab?.click();
-      // Let the lazily imported Documents & Files view resolve inside this act
-      // pass so its capability probe lands before the assertions.
-      for (let attempt = 0; attempt < 50; attempt += 1) {
-        if (view.container.textContent?.includes("Documents & Files Studio")) break;
-        await new Promise((resolve) => setTimeout(resolve, 10));
-      }
-    });
-
-    expect(universalTab?.getAttribute("aria-pressed")).toBe("true");
-    expect(view.container.textContent).toContain("Documents & Files Studio");
-    expect(bridge.universalCapabilities).toHaveBeenCalled();
-
-    const mediaTabAgain = buttons().find((item) => item.textContent?.trim() === "Media & Streams");
-    await act(async () => {
-      mediaTabAgain?.click();
-    });
-    expect(mediaTabAgain?.getAttribute("aria-pressed")).toBe("true");
-    expect(view.container.textContent).not.toContain("Documents & Files Studio");
-
-    await act(async () => { view.root.unmount(); });
-    view.container.remove();
-  });
-
-  it("routes a dropped .csv file from the media workspace into Documents & Files", async () => {
-    bridge.universalCapabilities.mockResolvedValue({
-      families: ["documents", "data", "archives", "fonts"],
-      pandoc: { available: false, path: "", version: "" },
-      libreoffice: { available: false, path: "", version: "" },
-      fonttools: true,
-      brotli: true,
-      py7zr: true,
-      zstandard: true,
-    });
-
-    const view = renderView();
-    const dropSection = view.container.querySelector("section");
-    expect(dropSection).not.toBeNull();
-
-    await act(async () => {
-      const dropEvent = new Event("drop", { bubbles: true, cancelable: true });
-      Object.defineProperty(dropEvent, "dataTransfer", {
-        value: {
-          files: [{ path: "D:\\Data\\sales.csv", name: "sales.csv" }],
-          getData: () => "",
-        },
-      });
-      dropSection?.dispatchEvent(dropEvent);
-      for (let attempt = 0; attempt < 50; attempt += 1) {
-        if (view.container.textContent?.includes("Documents & Files Studio")) break;
-        await new Promise((resolve) => setTimeout(resolve, 10));
-      }
-    });
-
-    expect(view.container.textContent).toContain("Documents & Files Studio");
-    expect(view.container.textContent).toContain("D:\\Data\\sales.csv");
-    expect(view.onStatus).toHaveBeenCalledWith("Opened sales.csv in Documents & Files.");
 
     await act(async () => { view.root.unmount(); });
     view.container.remove();
