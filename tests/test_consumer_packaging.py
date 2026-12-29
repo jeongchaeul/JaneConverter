@@ -177,7 +177,7 @@ def test_continuous_manifest_tolerates_a_starved_platform(tmp_path):
     # GitHub's macOS runner pool is routinely starved, and a job that never gets
     # a machine marks the whole reusable workflow failed, which would withhold a
     # Windows or Linux fix. The continuous feed therefore validates without
-    # macOS; the standalone CI run still covers it on every push.
+    # macOS; the standalone CI run still covers it on every pull request.
     assert "matrix_os" in workflow
     assert 'matrix_os: \'["windows-latest","ubuntu-latest"]\'' in workflow
     assert "needs.validate.result == 'success'" in workflow
@@ -185,9 +185,21 @@ def test_continuous_manifest_tolerates_a_starved_platform(tmp_path):
     ci = read(".github/workflows/ci.yml")
     assert "matrix_os" in ci
     assert "macos-latest" in ci
-    # The default must keep all three platforms for plain pushes and releases,
+    # The default must keep all three platforms for pull requests and releases,
     # selected by falsiness so it never depends on null-vs-empty-string equality.
     assert 'fromJSON(inputs.matrix_os ||' in ci
+    # Standalone CI must not duplicate every push to main: continuous-updates.yml
+    # and release.yml already call this workflow through workflow_call.
+    triggers = ci.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
+    assert "  pull_request:\n" in triggers
+    assert "  workflow_call:\n" in triggers
+    assert "  workflow_dispatch:\n" in triggers
+    assert "  push:\n" not in triggers
+    # Python 3.10 compatibility is still checked, but only on Linux so the
+    # matrix does not burn Windows or macOS runners for an old interpreter.
+    assert "exclude:" in ci
+    assert "- os: windows-latest\n            python-version: \"3.10\"" in ci
+    assert "- os: macos-latest\n            python-version: \"3.10\"" in ci
     release = read(".github/workflows/release.yml")
     # Tagged releases must keep validating every platform.
     assert "matrix_os" not in release
