@@ -414,14 +414,14 @@ if ((ENABLE_UPDATER)); then
     if [[ -n "$signing_private_key_password" ]]; then
       export TAURI_SIGNING_PRIVATE_KEY_PASSWORD="$signing_private_key_password"
     fi
-    ./node_modules/.bin/tauri build --features updater --config "$TAURI_CONFIG"
+    ./node_modules/.bin/tauri build --verbose --features updater --config "$TAURI_CONFIG"
   )
 else
   unset JANECONVERTER_BUILD_COMMIT
   echo "Building the Linux AppImage..."
   (
     cd -- "$REPO_ROOT/desktop-ui"
-    ./node_modules/.bin/tauri build --config "$TAURI_CONFIG"
+    ./node_modules/.bin/tauri build --verbose --config "$TAURI_CONFIG"
   )
 fi
 APPIMAGE_DIRECTORY="$TAURI_TARGET/release/bundle/appimage"
