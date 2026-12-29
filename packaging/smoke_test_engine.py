@@ -15,6 +15,10 @@ import tempfile
 import wave
 from pathlib import Path
 
+_REPO_SRC = Path(__file__).resolve().parents[1] / "src"
+if _REPO_SRC.is_dir() and str(_REPO_SRC) not in sys.path:
+    sys.path.insert(0, str(_REPO_SRC))
+
 
 def _run(command: list[str], environment: dict[str, str], working_directory: Path) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
