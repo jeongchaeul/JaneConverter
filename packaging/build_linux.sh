@@ -254,6 +254,33 @@ for collected_package in yt_dlp_ejs pillow_heif pillow_jxl rawpy resvg_py; do
     fi
   done
 done
+# PyInstaller preserves manylinux wheel layouts such as rawpy.libs, whose
+# shared libraries declare no RPATH and resolve siblings only through
+# PyInstaller's top-level symlinks plus LD_LIBRARY_PATH. Tauri dereferences
+# those symlinks when copying resources into the AppDir, leaving duplicate ELF
+# files that linuxdeploy runs ldd on individually; ldd cannot find the sibling
+# hashed libraries and fails with "Could not find dependency". Remove the
+# redundant top-level library symlinks and give bundled wheel libraries an
+# $ORIGIN search path so linuxdeploy resolves their siblings in place.
+normalize_runtime_shared_libraries() {
+  local runtime_engine="$1"
+  local link target library rpath
+  while IFS= read -r -d '' link; do
+    target="$(readlink -- "$link")"
+    if [[ "$target" == */* ]]; then
+      rm -f -- "$link"
+    fi
+  done < <(find "$runtime_engine/_internal" -maxdepth 1 -type l -print0)
+
+  require_command patchelf
+  while IFS= read -r -d '' library; do
+    rpath="$(patchelf --print-rpath "$library" 2>/dev/null || true)"
+    if [[ -z "$rpath" ]]; then
+      patchelf --set-rpath '$ORIGIN' "$library"
+    fi
+  done < <(find "$runtime_engine/_internal" -type f -path '*/*.libs/*' \( -name '*.so' -o -name '*.so.*' \) -print0)
+}
+normalize_runtime_shared_libraries "$RUNTIME_ENGINE"
 # The Blender extractor is executed by Blender and never imported, so it cannot
 # ship as Python source: the *.py gate below deletes every Python file. Stage it
 # as a data file; the frozen engine materialises a .py copy inside the
