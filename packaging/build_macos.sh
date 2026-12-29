@@ -241,6 +241,8 @@ else
     --collect-submodules janeconverter.flp \
     --collect-submodules janeconverter.als \
     --collect-submodules janeconverter.renderware \
+    --collect-submodules janeconverter.mesh3d \
+    --collect-submodules janeconverter.universal \
     --hidden-import urllib.request \
     "${PYINSTALLER_EXCLUDES[@]}" \
     --name JaneConverterEngine \

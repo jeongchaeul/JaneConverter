@@ -1,4 +1,6 @@
-use crate::model::{RwAddonSetupResult, RwBlenderInfo, RwConvertResult, RwInspectResult};
+use crate::model::{
+    Mesh3dConvertResult, RwAddonSetupResult, RwBlenderInfo, RwConvertResult, RwInspectResult,
+};
 use crate::paths::{find_executable_in_path, find_python, packaged_engine, project_root};
 use rfd::FileDialog;
 use std::collections::HashMap;
@@ -28,6 +30,15 @@ const RW_ADDON_SETUP_TIMEOUT: Duration = Duration::from_secs(180);
 const RW_MODEL_EXTENSIONS: &[&str] = &[
     "pmx", "pmd", "fbx", "obj", "glb", "gltf", "dae", "stl", "ply", "blend", "zip",
 ];
+
+/// Target formats the General 3D interchange converter can write. Mirrors
+/// `SUPPORTED_3D_OUTPUT_FORMATS` in `src/janeconverter/mesh3d/converter.py`.
+const MESH3D_TARGET_FORMATS: &[&str] = &[
+    "glb", "gltf", "fbx", "obj", "stl", "ply", "dae", "usdz", "abc",
+];
+
+const MESH3D_MIN_DECIMATE_RATIO: f64 = 0.05;
+const MESH3D_MAX_DECIMATE_RATIO: f64 = 1.0;
 
 /// Directories that only ever hold images or material side files. A batch scan
 /// never queues one of these as its own model, and never descends into one
@@ -370,6 +381,84 @@ fn rw_convert_args(
         args.push("--rw-verify-preview".to_string());
     }
     args
+}
+
+/// Builds the engine arguments for a General 3D-to-3D mesh interchange run.
+/// Validates the target format against the supported set, rejects leading `-`
+/// on every path (so a crafted value can never be parsed as a flag), and keeps
+/// the optional decimation ratio inside `0.05..=1.0`.
+fn mesh3d_convert_args(
+    source: &str,
+    target_format: &str,
+    output_dir: Option<&str>,
+    decimate_ratio: Option<f64>,
+    pack_textures: bool,
+    blender_path: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let source = source.trim();
+    if source.is_empty() {
+        return Err("Choose a 3D model file to convert.".to_string());
+    }
+    if source.starts_with('-') {
+        return Err(format!("Source path cannot start with '-': {source}"));
+    }
+
+    let target = target_format
+        .trim()
+        .trim_start_matches('.')
+        .to_ascii_lowercase();
+    if target.is_empty() {
+        return Err("Choose a target 3D format.".to_string());
+    }
+    if !MESH3D_TARGET_FORMATS.contains(&target.as_str()) {
+        return Err(format!(
+            "Unsupported 3D target format: {target}. Supported: {}.",
+            MESH3D_TARGET_FORMATS.join(", ")
+        ));
+    }
+
+    let mut args = vec![
+        format!("--mesh-convert={source}"),
+        format!("--mesh-format={target}"),
+    ];
+
+    if let Some(dir) = output_dir {
+        let dir = dir.trim();
+        if !dir.is_empty() {
+            if dir.starts_with('-') {
+                return Err(format!("Output directory cannot start with '-': {dir}"));
+            }
+            args.push(format!("--mesh-output-dir={dir}"));
+        }
+    }
+
+    if let Some(ratio) = decimate_ratio {
+        if !ratio.is_finite()
+            || ratio < MESH3D_MIN_DECIMATE_RATIO
+            || ratio > MESH3D_MAX_DECIMATE_RATIO
+        {
+            return Err(format!(
+                "Decimation ratio must be between {MESH3D_MIN_DECIMATE_RATIO} and {MESH3D_MAX_DECIMATE_RATIO}, got {ratio}."
+            ));
+        }
+        args.push(format!("--mesh-decimate={ratio}"));
+    }
+
+    if pack_textures {
+        args.push("--mesh-pack-textures".to_string());
+    }
+
+    if let Some(path) = blender_path {
+        let path = path.trim();
+        if !path.is_empty() {
+            if path.starts_with('-') {
+                return Err(format!("Blender path cannot start with '-': {path}"));
+            }
+            args.push(format!("--mesh-blender-path={path}"));
+        }
+    }
+
+    Ok(args)
 }
 
 /// Process-wide detector cache keyed by the trimmed `custom_path` hint. A hit
@@ -1315,6 +1404,35 @@ pub async fn rw_convert(
     .await
 }
 
+/// Converts between general 3D mesh formats (GLB, GLTF, FBX, OBJ, STL, PLY,
+/// DAE, USDZ, ABC) through the engine's mesh3d interchange pipeline.
+#[tauri::command]
+pub async fn mesh3d_convert(
+    source: String,
+    target_format: String,
+    output_dir: Option<String>,
+    decimate_ratio: Option<f64>,
+    pack_textures: Option<bool>,
+    blender_path: Option<String>,
+) -> Result<Mesh3dConvertResult, String> {
+    let args = mesh3d_convert_args(
+        &source,
+        &target_format,
+        output_dir.as_deref(),
+        decimate_ratio,
+        pack_textures.unwrap_or(false),
+        blender_path.as_deref(),
+    )?;
+    run_rw_engine_json(
+        args,
+        RW_CONVERT_TIMEOUT,
+        "Could not convert 3D model",
+        "3D interchange converter",
+        "Could not read 3D interchange converter output",
+    )
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1764,5 +1882,139 @@ mod tests {
             "C:\\Blender\\blender.exe"
         );
         assert_eq!(blender_cache_key(None), "");
+    }
+
+    #[test]
+    fn mesh3d_convert_args_builds_minimal_valid_command() {
+        let args = mesh3d_convert_args(" D:\\Models\\Hero.obj ", "GLB", None, None, false, None)
+            .expect("valid mesh args");
+        assert_eq!(
+            args,
+            vec!["--mesh-convert=D:\\Models\\Hero.obj", "--mesh-format=glb"]
+        );
+    }
+
+    #[test]
+    fn mesh3d_convert_args_carry_every_optional_flag() {
+        let args = mesh3d_convert_args(
+            "D:\\Models\\Hero.fbx",
+            ".GLTF",
+            Some(" D:\\out "),
+            Some(0.65),
+            true,
+            Some(" C:\\Program Files\\Blender\\blender.exe "),
+        )
+        .expect("valid mesh args with options");
+        assert_eq!(
+            args,
+            vec![
+                "--mesh-convert=D:\\Models\\Hero.fbx",
+                "--mesh-format=gltf",
+                "--mesh-output-dir=D:\\out",
+                "--mesh-decimate=0.65",
+                "--mesh-pack-textures",
+                "--mesh-blender-path=C:\\Program Files\\Blender\\blender.exe",
+            ]
+        );
+    }
+
+    #[test]
+    fn mesh3d_convert_args_skip_blank_optionals() {
+        let args = mesh3d_convert_args(
+            "D:\\Models\\Hero.obj",
+            "stl",
+            Some("   "),
+            None,
+            false,
+            Some(""),
+        )
+        .expect("valid mesh args");
+        assert_eq!(
+            args,
+            vec!["--mesh-convert=D:\\Models\\Hero.obj", "--mesh-format=stl"]
+        );
+    }
+
+    #[test]
+    fn mesh3d_convert_args_reject_unsupported_target_format() {
+        let error = mesh3d_convert_args("D:\\Models\\Hero.obj", "dff", None, None, false, None)
+            .expect_err("dff is not an interchange target");
+        assert!(error.contains("Unsupported 3D target format"));
+        assert!(error.contains("dff"));
+
+        let blank = mesh3d_convert_args("D:\\Models\\Hero.obj", "  ", None, None, false, None)
+            .expect_err("blank format is rejected");
+        assert!(blank.contains("Choose a target 3D format"));
+    }
+
+    #[test]
+    fn mesh3d_convert_args_reject_leading_dash_paths() {
+        let source = mesh3d_convert_args("--evil.obj", "glb", None, None, false, None)
+            .expect_err("leading dash source is rejected");
+        assert!(source.contains("Source path cannot start with '-'"));
+
+        let output = mesh3d_convert_args(
+            "D:\\Models\\Hero.obj",
+            "glb",
+            Some("-D:\\out"),
+            None,
+            false,
+            None,
+        )
+        .expect_err("leading dash output dir is rejected");
+        assert!(output.contains("Output directory cannot start with '-'"));
+
+        let blender = mesh3d_convert_args(
+            "D:\\Models\\Hero.obj",
+            "glb",
+            None,
+            None,
+            false,
+            Some("--blender"),
+        )
+        .expect_err("leading dash blender path is rejected");
+        assert!(blender.contains("Blender path cannot start with '-'"));
+    }
+
+    #[test]
+    fn mesh3d_convert_args_validate_decimate_ratio_bounds() {
+        for bad in [0.0, 0.01, 1.5, f64::NAN, f64::INFINITY] {
+            assert!(
+                mesh3d_convert_args("D:\\Models\\Hero.obj", "glb", None, Some(bad), false, None,)
+                    .is_err(),
+                "ratio {bad} must be rejected"
+            );
+        }
+        for good in [0.05, 0.5, 1.0] {
+            let args =
+                mesh3d_convert_args("D:\\Models\\Hero.obj", "glb", None, Some(good), false, None)
+                    .expect("in-range ratio is accepted");
+            assert!(args.iter().any(|arg| arg.starts_with("--mesh-decimate=")));
+        }
+    }
+
+    #[test]
+    fn mesh3d_convert_result_deserializes_from_python_camel_case() {
+        let parsed: Mesh3dConvertResult = serde_json::from_str(
+            r#"{"success":true,"sourcePath":"D:\\Models\\Hero.obj","outputPath":"D:\\Models\\Hero.glb","sourceFormat":"obj","targetFormat":"glb","backend":"native","vertexCount":4661,"triangleCount":3120,"outputSizeBytes":1048576}"#,
+        )
+        .expect("parse mesh3d result");
+        assert!(parsed.success);
+        assert_eq!(parsed.source_format, "obj");
+        assert_eq!(parsed.target_format, "glb");
+        assert_eq!(parsed.backend, "native");
+        assert_eq!(parsed.triangle_count, 3120);
+        assert!(parsed.error.is_none());
+    }
+
+    #[test]
+    fn mesh3d_convert_result_defaults_optional_error() {
+        let parsed: Mesh3dConvertResult = serde_json::from_str(
+            r#"{"success":false,"error":"Blender not found","backend":"blender"}"#,
+        )
+        .expect("parse failed mesh3d result");
+        assert!(!parsed.success);
+        assert_eq!(parsed.error.as_deref(), Some("Blender not found"));
+        assert_eq!(parsed.output_size_bytes, 0);
     }
 }

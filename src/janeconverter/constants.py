@@ -20,12 +20,21 @@ SUPPORTED_AUDIO_FORMATS = {
 }
 SUPPORTED_VIDEO_FORMATS = {
     "mp4", "mkv", "webm", "av1", "mov", "gif", "avi", "flv", "m4v", "ts",
-    "m2ts", "mpeg", "mpg", "vob", "3gp", "wmv", "asf",
+    "m2ts", "mpeg", "mpg", "vob", "3gp", "wmv", "asf", "mxf",
 }
 SUPPORTED_IMAGE_FORMATS = {
     "jpg", "jpeg", "jfif", "png", "webp", "bmp", "tif", "tiff", "gif",
-    "ico", "tga", "ppm", "pgm", "pbm",
+    "ico", "tga", "ppm", "pgm", "pbm", "avif", "heic", "heif", "jxl", "pdf",
 }
+SUPPORTED_SUBTITLE_FORMATS = {"srt", "vtt", "ass", "ssa"}
+SUPPORTED_AUDIO_CHANNELS = {"preserve", "stereo", "mono"}
+SUPPORTED_SUBTITLE_MODES = {"auto", "copy", "convert", "burn", "extract", "strip"}
+SUPPORTED_ROTATIONS = {"none", "90", "180", "270", "hflip", "vflip"}
+SUPPORTED_DEINTERLACE_MODES = {"off", "yadif", "bwdif"}
+SUPPORTED_WATERMARK_POSITIONS = {
+    "top-left", "top-right", "bottom-left", "bottom-right", "center",
+}
+SUPPORTED_SAMPLE_RATES = {0, 44100, 48000, 96000, 192000}
 OUTPUT_FILE_EXTENSIONS = {"alac": "m4a", "av1": "mkv"}
 
 # Static image outputs are normalized through Pillow so output support is not
@@ -54,6 +63,25 @@ VIDEO_ENCODER_PROFILES = {
     "3gp": ("mpeg4", "aac"),
     "wmv": ("wmv2", "wmav2"),
     "asf": ("wmv2", "wmav2"),
+    "mxf": ("dnxhd", "pcm_s16le"),
+}
+
+# Pro video codecs, color depth, and HDR pipeline controls
+SUPPORTED_VIDEO_CODECS = {"auto", "h264", "hevc", "av1", "vp9", "prores", "dnxhr", "ffv1"}
+SUPPORTED_COLOR_DEPTHS = {"auto", "8bit", "10bit"}
+SUPPORTED_HDR_MODES = {"auto", "preserve", "tonemap-sdr"}
+VIDEO_CODEC_CONTAINERS = {
+    "h264": {"mp4", "mkv", "mov", "m4v", "ts", "m2ts", "flv", "avi"},
+    "hevc": {"mp4", "mkv", "mov", "m4v", "ts", "m2ts"},
+    "av1": {"mp4", "mkv", "webm", "av1"},
+    "vp9": {"webm", "mkv"},
+    "prores": {"mov", "mkv", "mxf"},
+    "dnxhr": {"mov", "mkv", "mxf"},
+    "ffv1": {"mkv", "avi"},
+}
+PRORES_PROFILES = {"proxy": "0", "lt": "1", "standard": "2", "hq": "3", "4444": "4"}
+DNXHR_PROFILES = {
+    "lb": "dnxhr_lb", "sq": "dnxhr_sq", "hq": "dnxhr_hq", "hqx": "dnxhr_hqx",
 }
 KNOWN_MEDIA_EXTENSIONS = {
     f".{format_name}"
@@ -91,6 +119,7 @@ CONTAINER_AUDIO_CODECS = {
     "avi": {"mp3", "ac3", "pcm_s16le"},
     "flv": {"mp3", "aac"},
     "3gp": {"aac", "amr_nb", "amr_wb"},
+    "mxf": {"pcm_s16le", "pcm_s24le"},
 }
 
 VAAPI_ENCODER_ARGS = ["-vaapi_device", "/dev/dri/renderD128", "-c:v", "h264_vaapi", "-qp", "23"]

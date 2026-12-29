@@ -32,12 +32,16 @@ import {
   type IntentPreset,
   qualitiesFor,
   resolutions,
+  videoCodecsForFormat,
   videoFormats,
 } from "../options";
 const PlaylistDialog = lazy(() => import("./PlaylistDialog").then((m) => ({ default: m.PlaylistDialog })));
 const FlpConverterView = lazy(() => import("./FlpConverterView").then((m) => ({ default: m.FlpConverterView })));
 const RenderWareConverterView = lazy(() =>
   import("./RenderWareConverterView").then((m) => ({ default: m.RenderWareConverterView })),
+);
+const UniversalFilesView = lazy(() =>
+  import("./UniversalFilesView").then((m) => ({ default: m.UniversalFilesView })),
 );
 import { StoryTermsModal } from "./StoryTermsModal";
 import { type QueueItem, createQueueItems } from "./converter/queueUtils";
@@ -55,6 +59,8 @@ import {
   socialPhotoPlatform,
   normalizeDroppedPath,
   isRenderWareDropPath,
+  isUniversalDropPath,
+  detectUniversalFamilyFromPath,
 } from "./converter/routeUtils";
 
 export { isEphemeralStoryUrl, groupIndexesByPreset };
@@ -107,10 +113,11 @@ export function ConverterView({
   onNavigateToProgress?: (source?: string) => void;
 }) {
   const [source, setSource] = useState("");
-  const [converterTab, setConverterTab] = useState<"media" | "flp" | "renderware">("media");
+  const [converterTab, setConverterTab] = useState<"media" | "flp" | "renderware" | "universal">("media");
   const [showStoryTermsModal, setShowStoryTermsModal] = useState(false);
   const [droppedFlpPath, setDroppedFlpPath] = useState<string>("");
   const [droppedRwPath, setDroppedRwPath] = useState<string>("");
+  const [droppedUniversalPath, setDroppedUniversalPath] = useState<string>("");
   const [playlist, setPlaylist] = useState<PlaylistCatalog | null>(null);
   const [loadingPlaylist, setLoadingPlaylist] = useState(false);
   const [notesOpen, setNotesOpen] = useState(false);
@@ -191,7 +198,12 @@ export function ConverterView({
 
   useEffect(() => {
     if (!formats.includes(settings.format)) {
-      onSettings({ ...settings, format: formats[0], bitrate: qualitiesFor(formats[0], activeCategory)[0] });
+      onSettings({
+        ...settings,
+        format: formats[0],
+        bitrate: qualitiesFor(formats[0], activeCategory)[0],
+        videoCodec: "auto",
+      });
     }
   }, [formats, settings, onSettings]);
 
@@ -637,6 +649,14 @@ export function ConverterView({
         next.bitrate = qualitiesFor(nextFormats[0], nextCategory)[0];
       }
     }
+    if (
+      next.format !== settings.format &&
+      next.videoCodec &&
+      next.videoCodec !== "auto" &&
+      !videoCodecsForFormat(next.format).includes(next.videoCodec)
+    ) {
+      next.videoCodec = "auto";
+    }
     onSettings(next);
   };
 
@@ -776,6 +796,14 @@ export function ConverterView({
     }
     if (acceptedPaths.length === 0) return;
 
+    if (acceptedPaths.length === 1 && isUniversalDropPath(acceptedPaths[0])) {
+      const universalPath = acceptedPaths[0];
+      setDroppedUniversalPath(universalPath);
+      setConverterTab("universal");
+      onStatus(`Opened ${universalPath.replace(/^.*[\\/]/, "")} in Documents & Files.`);
+      return;
+    }
+
     if (acceptedPaths.length === 1) {
       handleSingleSource(acceptedPaths[0]);
     } else {
@@ -873,6 +901,13 @@ export function ConverterView({
                   } else {
                     onStatusRef.current("Please drop a 3D model or a .dff/.txd RenderWare file.");
                   }
+                } else if (converterTabRef.current === "universal") {
+                  const universal = event.payload.paths.find((p) => detectUniversalFamilyFromPath(p) !== null);
+                  if (universal) {
+                    setDroppedUniversalPath(universal);
+                  } else {
+                    onStatusRef.current("Please drop a document, data file, archive or font file.");
+                  }
                 } else {
                   // 3D sources and RenderWare containers have their own tab, so a
                   // drop of either one switches there instead of queueing media.
@@ -882,7 +917,17 @@ export function ConverterView({
                     setConverterTab("renderware");
                     onStatusRef.current(`Opened ${renderware.replace(/^.*[\\/]/, "")} in the 3D / RenderWare tools.`);
                   } else {
-                    void handleDroppedPathsRef.current(event.payload.paths);
+                    // Documents, data, archives and fonts route to the
+                    // Documents & Files tab. `.zip` is left out of that check
+                    // so an archive dropped here still queues as media.
+                    const universal = event.payload.paths.find((p) => isUniversalDropPath(p));
+                    if (universal) {
+                      setDroppedUniversalPath(universal);
+                      setConverterTab("universal");
+                      onStatusRef.current(`Opened ${universal.replace(/^.*[\\/]/, "")} in Documents & Files.`);
+                    } else {
+                      void handleDroppedPathsRef.current(event.payload.paths);
+                    }
                   }
                 }
               }
@@ -1082,6 +1127,9 @@ export function ConverterView({
           normalize: previous.normalize,
           useGpu: previous.useGpu,
           archivalFallback: previous.archivalFallback,
+          videoCodec: previous.videoCodec,
+          colorDepth: previous.colorDepth,
+          hdrMode: previous.hdrMode,
         });
       }
       presetBaselineRef.current = null;
@@ -1105,6 +1153,9 @@ export function ConverterView({
         useGpu: settings.useGpu,
         bitrate: qualitiesFor(preset.format)[0],
         archivalFallback: preset.archivalFallback ?? false,
+        videoCodec: "auto",
+        colorDepth: "auto",
+        hdrMode: "auto",
         playlistMode: autoMode,
         concurrency: autoConcurrency,
       });
@@ -1150,6 +1201,17 @@ export function ConverterView({
           </button>
           <button
             type="button"
+            aria-pressed={converterTab === "universal"}
+            onClick={() => setConverterTab("universal")}
+            className={"inline-flex items-center gap-2 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors " + (converterTab === "universal" ? "bg-white/[0.09] text-white" : "text-zinc-500 hover:text-zinc-300")}
+          >
+            <span>Documents &amp; Files</span>
+            <span className="rounded px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wider border border-sky-500/30 bg-sky-500/10 text-sky-300">
+              PDF · CSV · TTF
+            </span>
+          </button>
+          <button
+            type="button"
             aria-pressed={converterTab === "renderware"}
             onClick={() => setConverterTab("renderware")}
             className={"inline-flex items-center gap-2 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors " + (converterTab === "renderware" ? "bg-white/[0.09] text-white" : "text-zinc-500 hover:text-zinc-300")}
@@ -1182,7 +1244,11 @@ export function ConverterView({
         </button>
       </div>
 
-      {converterTab === "renderware" ? (
+      {converterTab === "universal" ? (
+        <Suspense fallback={<div className="p-6 text-xs text-zinc-500">Loading Documents &amp; Files...</div>}>
+          <UniversalFilesView onStatus={onStatus} initialFilePath={droppedUniversalPath} />
+        </Suspense>
+      ) : converterTab === "renderware" ? (
         <Suspense fallback={<div className="p-6 text-xs text-zinc-500">Loading 3D tools...</div>}>
           <RenderWareConverterView onStatus={onStatus} initialFilePath={droppedRwPath} />
         </Suspense>

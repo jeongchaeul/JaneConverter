@@ -51,6 +51,10 @@ class OutputIntent:
     end_time: str | None = None
     expected_category: str | None = None
     audio_bitrate: str | None = None
+    video_codec: str = "auto"
+    color_depth: str = "auto"
+    hdr_mode: str = "auto"
+    video_profile: str | None = None
 
     @property
     def mode(self) -> IntentMode:

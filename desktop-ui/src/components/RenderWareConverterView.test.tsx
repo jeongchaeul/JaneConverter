@@ -16,6 +16,7 @@ const bridge = vi.hoisted(() => ({
   rwInspect: vi.fn(),
   rwConvert: vi.fn(),
   rwSetupAddons: vi.fn(),
+  mesh3dConvert: vi.fn(),
   openPath: vi.fn(),
   openFile: vi.fn(),
 }));
@@ -976,5 +977,145 @@ describe("RenderWareConverterView", () => {
 
     expect(container.textContent).not.toContain("Batch queue");
     expect(bridge.rwConvert).not.toHaveBeenCalled();
+  });
+
+  it("switches to General 3D Interchange and converts a chosen model to GLB", async () => {
+    bridge.choose3dModelFile.mockResolvedValue("D:\\Projects\\hero.obj");
+    bridge.mesh3dConvert.mockResolvedValue({
+      success: true,
+      sourcePath: "D:\\Projects\\hero.obj",
+      outputPath: "D:\\Projects\\hero.glb",
+      sourceFormat: "obj",
+      targetFormat: "glb",
+      backend: "native",
+      vertexCount: 4661,
+      triangleCount: 3120,
+      outputSizeBytes: 1048576,
+      error: null,
+    });
+
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(<RenderWareConverterView onStatus={vi.fn()} />);
+    });
+
+    const interchangeTab = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("General 3D Interchange"),
+    );
+    expect(interchangeTab).toBeDefined();
+    await act(async () => {
+      interchangeTab?.click();
+    });
+
+    expect(container.textContent).toContain("Drop a 3D model for interchange");
+    expect(container.textContent).toContain(
+      "OBJ, STL, PLY and GLB run natively with zero Blender wait when decimation and texture packing are off.",
+    );
+
+    const browseBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Browse 3D model"),
+    );
+    expect(browseBtn).toBeDefined();
+    await act(async () => {
+      browseBtn?.click();
+    });
+    expect(bridge.choose3dModelFile).toHaveBeenCalled();
+    expect(container.textContent).toContain("D:\\Projects\\hero.obj");
+
+    const glbPill = Array.from(container.querySelectorAll("button")).find(
+      (b) => b.getAttribute("data-format") === "glb",
+    ) as HTMLButtonElement | undefined;
+    expect(glbPill).toBeDefined();
+    await act(async () => {
+      glbPill?.click();
+    });
+    expect(glbPill?.getAttribute("aria-pressed")).toBe("true");
+
+    const convertBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Convert to GLB"),
+    ) as HTMLButtonElement | undefined;
+    expect(convertBtn).toBeDefined();
+    expect(convertBtn?.disabled).toBe(false);
+    await act(async () => {
+      convertBtn?.click();
+    });
+
+    expect(bridge.mesh3dConvert).toHaveBeenCalledWith(
+      "D:\\Projects\\hero.obj",
+      "glb",
+      undefined,
+      undefined,
+      false,
+      undefined,
+    );
+    expect(container.textContent).toContain("Native fast path");
+    expect(container.textContent).toContain("3,120");
+    expect(container.textContent).toContain("D:\\Projects\\hero.glb");
+    expect(container.textContent).toContain("Copy Path");
+    expect(container.textContent).toContain("Open Folder");
+  });
+
+  it("accepts a dropped model in General 3D Interchange and reports the Blender backend", async () => {
+    bridge.mesh3dConvert.mockResolvedValue({
+      success: true,
+      sourcePath: "D:\\Projects\\mech.fbx",
+      outputPath: "D:\\Projects\\out\\mech.gltf",
+      sourceFormat: "fbx",
+      targetFormat: "gltf",
+      backend: "blender",
+      vertexCount: 1200,
+      triangleCount: 900,
+      outputSizeBytes: 204800,
+      error: null,
+    });
+
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(<RenderWareConverterView onStatus={vi.fn()} />);
+    });
+
+    const interchangeTab = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("General 3D Interchange"),
+    );
+    await act(async () => {
+      interchangeTab?.click();
+    });
+
+    const dropzone = container.querySelector("div.panel.relative") as HTMLDivElement | null;
+    expect(dropzone).not.toBeNull();
+    await act(async () => {
+      const drop = new Event("drop", { bubbles: true }) as Event & {
+        dataTransfer?: { files: Array<{ name: string; path: string }> };
+      };
+      drop.dataTransfer = { files: [{ name: "mech.fbx", path: "D:\\Projects\\mech.fbx" }] };
+      dropzone?.dispatchEvent(drop);
+    });
+    expect(container.textContent).toContain("D:\\Projects\\mech.fbx");
+
+    const gltfPill = Array.from(container.querySelectorAll("button")).find(
+      (b) => b.getAttribute("data-format") === "gltf",
+    );
+    await act(async () => {
+      gltfPill?.click();
+    });
+
+    const convertBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Convert to GLTF"),
+    ) as HTMLButtonElement | undefined;
+    expect(convertBtn).toBeDefined();
+    await act(async () => {
+      convertBtn?.click();
+    });
+
+    expect(bridge.mesh3dConvert).toHaveBeenCalledWith(
+      "D:\\Projects\\mech.fbx",
+      "gltf",
+      undefined,
+      undefined,
+      false,
+      undefined,
+    );
+    expect(container.textContent).toContain("Blender");
+    expect(container.textContent).toContain("D:\\Projects\\out\\mech.gltf");
   });
 });

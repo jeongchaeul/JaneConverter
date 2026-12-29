@@ -11,9 +11,28 @@ const bridge = vi.hoisted(() => ({
   flpDetectInstalled: vi.fn(),
   flpInspect: vi.fn(),
   flpDowngrade: vi.fn(),
+  alsInspect: vi.fn(),
+  alsMigrate: vi.fn(),
   openPath: vi.fn(),
   openFile: vi.fn(),
 }));
+
+const alsInfoSample = {
+  filePath: "D:\\Projects\\TestSong.als",
+  fileName: "TestSong.als",
+  fileSize: 524288,
+  creator: "Ableton Live 12.0.1",
+  version: "12.0_12049",
+  majorVersion: 12,
+  schemaChangeCount: "3",
+  revision: "12049",
+  title: "Test Song",
+  bpm: 128.0,
+  tracksCount: 2,
+  tracks: ["Drums", "Bass"],
+  pluginsCount: 1,
+  plugins: ["Serum"],
+};
 
 vi.mock("../bridge", () => ({ bridge }));
 
@@ -25,6 +44,23 @@ describe("FlpConverterView", () => {
     document.body.appendChild(container);
     vi.clearAllMocks();
     bridge.flpDetectInstalled.mockResolvedValue([]);
+    bridge.alsInspect.mockResolvedValue(alsInfoSample);
+    bridge.alsMigrate.mockResolvedValue({
+      success: true,
+      sourceCreator: "Ableton Live 12.0.1",
+      sourceVersion: "12.0_12049",
+      sourceMajor: 12,
+      targetVersion: "10.0_10000",
+      targetMajor: 10,
+      targetProfile: "10",
+      targetLabel: "Ableton Live 10 (10.1.43)",
+      outputSizeBytes: 520000,
+      tracksCount: 2,
+      pluginsCount: 1,
+      sourcePath: "D:\\Projects\\TestSong.als",
+      outputPath: "D:\\Projects\\TestSong_migrated_Live10.als",
+      backupPath: null,
+    });
   });
 
   it("renders dropzone and browse button", async () => {
@@ -200,11 +236,12 @@ describe("FlpConverterView", () => {
       root.render(<FlpConverterView onStatus={onStatus} />);
     });
 
-    // Check both DAW tools are offered
+    // Check both DAW tools are offered as ready tools
     expect(container.textContent).toContain("FL Studio (.flp)");
     expect(container.textContent).toContain("Ableton Live (.als)");
     expect(container.textContent).toContain("FLP Downgrader");
-    expect(container.textContent).toContain("Under Construction");
+    expect(container.textContent).toContain("ALS Migrator");
+    expect(container.textContent).not.toContain("Under Construction");
 
     // Click Ableton Live DAW option
     const abletonBtn = Array.from(container.querySelectorAll("button")).find((b) =>
@@ -216,32 +253,12 @@ describe("FlpConverterView", () => {
       abletonBtn?.click();
     });
 
-    // Check Ableton view contents
-    expect(container.textContent).toContain("Under Construction · Experimental Architecture");
+    // Check Ableton view contents (no placeholder roadmap cards)
+    expect(container.textContent).not.toContain("Under Construction");
+    expect(container.textContent).not.toContain("Gzip Stream Pipeline");
+    expect(container.textContent).not.toContain("Coming Soon");
     expect(container.textContent).toContain("Drag & drop an Ableton Live project (.als)");
     expect(container.textContent).toContain("Browse .als file");
-    expect(container.textContent).toContain("Gzip Stream Pipeline");
-    expect(container.textContent).toContain("Schema Adaptation");
-    expect(container.textContent).toContain("Device & Freeze Sanitizer");
-    expect(container.textContent).toContain("Downgrade to Live 11 (Coming Soon)");
-
-    // Browse an .als file
-    bridge.chooseAlsFile.mockResolvedValue("D:\\Projects\\TestSong.als");
-    const browseAlsBtn = Array.from(container.querySelectorAll("button")).find((b) =>
-      b.textContent?.includes("Browse .als file"),
-    );
-    expect(browseAlsBtn).toBeDefined();
-
-    await act(async () => {
-      browseAlsBtn?.click();
-    });
-
-    expect(bridge.chooseAlsFile).toHaveBeenCalled();
-    expect(container.textContent).toContain("TestSong.als");
-    expect(container.textContent).toContain("Gzip Compressed XML");
-    expect(onStatus).toHaveBeenCalledWith(
-      expect.stringContaining("Loaded Ableton Live project"),
-    );
 
     // Switch back to FL Studio
     const flBtn = Array.from(container.querySelectorAll("button")).find((b) =>
@@ -255,5 +272,237 @@ describe("FlpConverterView", () => {
 
     expect(container.textContent).toContain("Drag & drop an FL Studio project (.flp)");
     expect(container.textContent).toContain("Browse .flp file");
+  });
+
+  it("inspects an .als project and renders creator, version, BPM, tracks and plugins", async () => {
+    const onStatus = vi.fn();
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(<FlpConverterView onStatus={onStatus} />);
+    });
+
+    const abletonBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Ableton Live (.als)"),
+    );
+    await act(async () => {
+      abletonBtn?.click();
+    });
+
+    bridge.chooseAlsFile.mockResolvedValue("D:\\Projects\\TestSong.als");
+    const browseAlsBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Browse .als file"),
+    );
+    expect(browseAlsBtn).toBeDefined();
+
+    await act(async () => {
+      browseAlsBtn?.click();
+    });
+
+    expect(bridge.chooseAlsFile).toHaveBeenCalled();
+    expect(bridge.alsInspect).toHaveBeenCalledWith("D:\\Projects\\TestSong.als");
+    expect(container.textContent).toContain("Test Song");
+    expect(container.textContent).toContain("TestSong.als");
+    expect(container.textContent).toContain("Ableton Live 12.0.1");
+    expect(container.textContent).toContain("Live 12");
+    expect(container.textContent).toContain("128 BPM");
+    expect(container.textContent).toContain("Tracks (2)");
+    expect(container.textContent).toContain("Drums");
+    expect(container.textContent).toContain("Bass");
+    expect(container.textContent).toContain("Plugins / Devices (1)");
+    expect(container.textContent).toContain("Serum");
+    expect(onStatus).toHaveBeenCalledWith(
+      expect.stringContaining("Inspected ALS"),
+    );
+  });
+
+  it("migrates an .als project to a selected target version with overwrite backup", async () => {
+    const onStatus = vi.fn();
+    bridge.alsMigrate.mockResolvedValue({
+      success: true,
+      sourceCreator: "Ableton Live 12.0.1",
+      sourceVersion: "12.0_12049",
+      sourceMajor: 12,
+      targetVersion: "10.0_10000",
+      targetMajor: 10,
+      targetProfile: "10",
+      targetLabel: "Ableton Live 10 (10.1.43)",
+      outputSizeBytes: 520000,
+      tracksCount: 2,
+      pluginsCount: 1,
+      sourcePath: "D:\\Projects\\TestSong.als",
+      outputPath: "D:\\Projects\\TestSong.als",
+      backupPath: "D:\\Projects\\TestSong.als.bak",
+    });
+
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(<FlpConverterView onStatus={onStatus} />);
+    });
+
+    const abletonBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Ableton Live (.als)"),
+    );
+    await act(async () => {
+      abletonBtn?.click();
+    });
+
+    bridge.chooseAlsFile.mockResolvedValue("D:\\Projects\\TestSong.als");
+    const browseAlsBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Browse .als file"),
+    );
+    await act(async () => {
+      browseAlsBtn?.click();
+    });
+
+    // Select Live 10 target card
+    const live10Card = Array.from(container.querySelectorAll("button")).find(
+      (b) => b.textContent?.includes("Ableton Live 10") && b.textContent?.includes("schema 2"),
+    );
+    expect(live10Card).toBeDefined();
+    await act(async () => {
+      live10Card?.click();
+    });
+
+    // Toggle overwrite
+    const overwriteCheckbox = container.querySelector("input[type='checkbox']") as HTMLInputElement | null;
+    expect(overwriteCheckbox).not.toBeNull();
+    await act(async () => {
+      overwriteCheckbox?.click();
+    });
+    expect(overwriteCheckbox?.checked).toBe(true);
+
+    const migrateBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Migrate to Ableton Live 10"),
+    );
+    expect(migrateBtn).toBeDefined();
+    await act(async () => {
+      migrateBtn?.click();
+    });
+
+    expect(bridge.alsMigrate).toHaveBeenCalledWith(
+      "D:\\Projects\\TestSong.als",
+      "10",
+      undefined,
+      true,
+    );
+    expect(container.textContent).toContain("Migrated to Ableton Live 10 (10.1.43)");
+    expect(container.textContent).toContain("D:\\Projects\\TestSong.als.bak");
+    expect(container.textContent).toContain("Open in Ableton Live");
+    expect(container.textContent).toContain("Show in Folder");
+    expect(container.textContent).toContain("Copy Path");
+    expect(onStatus).toHaveBeenCalledWith(
+      expect.stringContaining("Migrated Ableton Live project"),
+    );
+
+    // Open actions call the bridge
+    const openBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Open in Ableton Live"),
+    );
+    await act(async () => {
+      openBtn?.click();
+    });
+    expect(bridge.openFile).toHaveBeenCalledWith("D:\\Projects\\TestSong.als");
+
+    const folderBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Show in Folder"),
+    );
+    await act(async () => {
+      folderBtn?.click();
+    });
+    expect(bridge.openPath).toHaveBeenCalledWith("D:\\Projects\\TestSong.als");
+  });
+
+  it("renders .als inspection errors cleanly without crashing", async () => {
+    const onStatus = vi.fn();
+    bridge.alsInspect.mockRejectedValue(new Error("Not a valid gzip ALS container"));
+
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(<FlpConverterView onStatus={onStatus} />);
+    });
+
+    const abletonBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Ableton Live (.als)"),
+    );
+    await act(async () => {
+      abletonBtn?.click();
+    });
+
+    bridge.chooseAlsFile.mockResolvedValue("D:\\Projects\\Broken.als");
+    const browseAlsBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Browse .als file"),
+    );
+    await act(async () => {
+      browseAlsBtn?.click();
+    });
+
+    expect(bridge.alsInspect).toHaveBeenCalledWith("D:\\Projects\\Broken.als");
+    expect(container.textContent).toContain("Not a valid gzip ALS container");
+    expect(container.textContent).not.toContain("Project Inspection");
+    expect(onStatus).toHaveBeenCalledWith(
+      expect.stringContaining("Failed to read Ableton Live project"),
+    );
+  });
+
+  it("renders .als migration errors cleanly without crashing", async () => {
+    const onStatus = vi.fn();
+    bridge.alsMigrate.mockRejectedValue(new Error("Unsupported target profile"));
+
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(<FlpConverterView onStatus={onStatus} />);
+    });
+
+    const abletonBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Ableton Live (.als)"),
+    );
+    await act(async () => {
+      abletonBtn?.click();
+    });
+
+    bridge.chooseAlsFile.mockResolvedValue("D:\\Projects\\TestSong.als");
+    const browseAlsBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Browse .als file"),
+    );
+    await act(async () => {
+      browseAlsBtn?.click();
+    });
+
+    const migrateBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Migrate to Ableton Live 11"),
+    );
+    expect(migrateBtn).toBeDefined();
+    await act(async () => {
+      migrateBtn?.click();
+    });
+
+    expect(bridge.alsMigrate).toHaveBeenCalledWith(
+      "D:\\Projects\\TestSong.als",
+      "11",
+      undefined,
+      false,
+    );
+    expect(container.textContent).toContain("Unsupported target profile");
+    expect(onStatus).toHaveBeenCalledWith(
+      expect.stringContaining("Migration error"),
+    );
+  });
+
+  it("auto-selects Ableton tab and inspects when initialFilePath is an .als file", async () => {
+    const onStatus = vi.fn();
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(
+        <FlpConverterView
+          onStatus={onStatus}
+          initialFilePath={"D:\\Projects\\Initial.als"}
+        />,
+      );
+    });
+
+    expect(bridge.alsInspect).toHaveBeenCalledWith("D:\\Projects\\Initial.als");
+    expect(container.textContent).toContain("Loaded Ableton Live Project");
+    expect(container.textContent).toContain("Ableton Live 12.0.1");
+    expect(container.textContent).toContain("Tracks (2)");
   });
 });

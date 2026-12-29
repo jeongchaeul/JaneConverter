@@ -62,10 +62,23 @@ export interface ConverterSettings {
   playlistMode?: "linear" | "concurrent";
   concurrency?: number;
   audioBitrate?: string;
+  videoCodec?: string;
+  colorDepth?: string;
+  hdrMode?: string;
   /** When false, batch, playlist and story controls collapse behind a disclosure. */
   advancedMode?: boolean;
   /** Opt-in live hardware telemetry. Takes effect after restarting JaneConverter. */
   enablePerformanceMonitor?: boolean;
+  audioTracks?: string;
+  audioChannels?: string;
+  subtitleMode?: string;
+  fps?: string;
+  rotate?: string;
+  deinterlace?: string;
+  crop?: string;
+  imageLossless?: boolean;
+  imageResize?: string;
+  stripMetadata?: boolean;
 }
 
 export interface UpdateCheckResult {
@@ -188,6 +201,40 @@ export interface FlpDowngradeResult {
   backupPath?: string | null;
 }
 
+export interface AlsProjectInfo {
+  filePath: string;
+  fileName: string;
+  fileSize: number;
+  creator: string;
+  version: string;
+  majorVersion: number;
+  schemaChangeCount: string;
+  revision: string;
+  title: string;
+  bpm: number;
+  tracksCount: number;
+  tracks: string[];
+  pluginsCount: number;
+  plugins: string[];
+}
+
+export interface AlsMigrationResult {
+  success: boolean;
+  sourceCreator: string;
+  sourceVersion: string;
+  sourceMajor: number;
+  targetVersion: string;
+  targetMajor: number;
+  targetProfile: string;
+  targetLabel: string;
+  outputSizeBytes: number;
+  tracksCount: number;
+  pluginsCount: number;
+  sourcePath?: string | null;
+  outputPath?: string | null;
+  backupPath?: string | null;
+}
+
 export interface InstalledFlStudio {
   name: string;
   fullVersion: string;
@@ -265,6 +312,47 @@ export interface RwAddonSetupResult {
   errors: string[];
   message: string;
   blender: RwBlenderInfo;
+}
+
+export interface Mesh3dConvertResult {
+  success: boolean;
+  sourcePath: string;
+  outputPath: string;
+  sourceFormat: string;
+  targetFormat: string;
+  backend: "native" | "blender" | string;
+  vertexCount: number;
+  triangleCount: number;
+  outputSizeBytes: number;
+  error?: string | null;
+}
+
+export interface UniversalToolStatus {
+  available: boolean;
+  path: string;
+  version: string;
+}
+
+export interface UniversalCapabilities {
+  families: string[];
+  pandoc: UniversalToolStatus;
+  libreoffice: UniversalToolStatus;
+  fonttools: boolean;
+  brotli: boolean;
+  py7zr: boolean;
+  zstandard: boolean;
+}
+
+export interface UniversalConvertResult {
+  success: boolean;
+  family: string;
+  sourcePath: string;
+  outputPath: string;
+  sourceFormat: string;
+  targetFormat: string;
+  backend: string;
+  outputSizeBytes: number;
+  error?: string | null;
 }
 
 export interface AccessStatus {
@@ -415,6 +503,8 @@ export interface JaneBridge {
   flpDetectInstalled(): Promise<InstalledFlStudio[]>;
   flpInspect(path: string): Promise<FlpProjectInfo>;
   flpDowngrade(source: string, targetVersion: string, targetBuild?: number, outputPath?: string, overwrite?: boolean): Promise<FlpDowngradeResult>;
+  alsInspect(path: string): Promise<AlsProjectInfo>;
+  alsMigrate(source: string, targetVersion: string, outputPath?: string, overwrite?: boolean): Promise<AlsMigrationResult>;
   choose3dModelFile(): Promise<string | null>;
   choose3dModelFolder(): Promise<string | null>;
   /** Multi-select picker for the batch queue. Returns an empty list on cancel. */
@@ -426,6 +516,10 @@ export interface JaneBridge {
   rwInspect(path: string): Promise<RwInspectResult>;
   rwConvert(source: string, outputDir?: string, maxSizeMb?: number, blenderPath?: string, verifyPreview?: boolean, preset?: string): Promise<RwConvertResult>;
   rwSetupAddons(customPath?: string): Promise<RwAddonSetupResult>;
+  mesh3dConvert(source: string, targetFormat: string, outputDir?: string, decimateRatio?: number, packTextures?: boolean, blenderPath?: string): Promise<Mesh3dConvertResult>;
+  chooseUniversalFile(): Promise<string | null>;
+  universalCapabilities(): Promise<UniversalCapabilities>;
+  universalConvert(source: string, targetFormat: string, outputDir?: string): Promise<UniversalConvertResult>;
   exportLogFile(content: string, defaultFilename?: string): Promise<string | null>;
   setTaskbarProgress(progress?: number, status?: "normal" | "paused" | "error" | "none" | "indeterminate"): Promise<void>;
   pathSize(path: string): Promise<number>;
@@ -458,7 +552,20 @@ const demoSettings: ConverterSettings = {
   allowStoryExtraction: false,
   archivalFallback: true,
   audioBitrate: "original",
+  videoCodec: "auto",
+  colorDepth: "auto",
+  hdrMode: "auto",
   enablePerformanceMonitor: false,
+  audioTracks: "default",
+  audioChannels: "preserve",
+  subtitleMode: "auto",
+  fps: "",
+  rotate: "none",
+  deinterlace: "off",
+  crop: "",
+  imageLossless: false,
+  imageResize: "",
+  stripMetadata: false,
 };
 
 const demoBridge: JaneBridge = {
@@ -587,6 +694,47 @@ const demoBridge: JaneBridge = {
       backupPath: overwrite ? `${source}.bak` : null,
     };
   },
+  async alsInspect(path: string) {
+    return {
+      filePath: path,
+      fileName: "Preview_Live_Set.als",
+      fileSize: 524288,
+      creator: "Ableton Live 12.0.1",
+      version: "12.0_12049",
+      majorVersion: 12,
+      schemaChangeCount: "3",
+      revision: "12049",
+      title: "Preview Live Set",
+      bpm: 128.0,
+      tracksCount: 2,
+      tracks: ["Drums", "Bass"],
+      pluginsCount: 1,
+      plugins: ["Serum"],
+    };
+  },
+  async alsMigrate(source: string, targetVersion: string, _outputPath?: string, overwrite?: boolean) {
+    const labels: Record<string, string> = {
+      "11": "Ableton Live 11 (11.3.10)",
+      "10": "Ableton Live 10 (10.1.43)",
+      "9": "Ableton Live 9 (9.7.7)",
+    };
+    return {
+      success: true,
+      sourceCreator: "Ableton Live 12.0.1",
+      sourceVersion: "12.0_12049",
+      sourceMajor: 12,
+      targetVersion: `${targetVersion}.0`,
+      targetMajor: parseInt(targetVersion, 10) || 11,
+      targetProfile: targetVersion,
+      targetLabel: labels[targetVersion] || `Ableton Live ${targetVersion}`,
+      outputSizeBytes: 523000,
+      tracksCount: 2,
+      pluginsCount: 1,
+      sourcePath: source,
+      outputPath: overwrite ? source : source.replace(/\.als$/i, `_migrated_Live${targetVersion}.als`),
+      backupPath: overwrite ? `${source}.bak` : null,
+    };
+  },
   async choose3dModelFile() { return null; },
   async choose3dModelFolder() { return null; },
   async choose3dModelFiles() { return []; },
@@ -683,6 +831,66 @@ const demoBridge: JaneBridge = {
       },
     };
   },
+  async mesh3dConvert(
+    source: string,
+    targetFormat: string,
+    outputDir?: string,
+    decimateRatio?: number,
+    packTextures?: boolean,
+    _blenderPath?: string,
+  ) {
+    const stems = source.replace(/^.*[\\/]/, "").replace(/\.[^.]+$/, "") || "preview_mesh";
+    const sourceFormat = source.replace(/^.*\./, "").toLowerCase() || "obj";
+    const target = targetFormat.replace(/^\./, "").toLowerCase();
+    const folder = (outputDir && outputDir.trim()) || "Project-local/converted";
+    const nativeFormats = ["obj", "stl", "ply", "glb"];
+    const native =
+      nativeFormats.includes(sourceFormat) &&
+      nativeFormats.includes(target) &&
+      decimateRatio === undefined &&
+      !packTextures;
+    return {
+      success: true,
+      sourcePath: source,
+      outputPath: `${folder}/${stems}.${target}`,
+      sourceFormat,
+      targetFormat: target,
+      backend: native ? "native" : "blender",
+      vertexCount: 4661,
+      triangleCount: 3120,
+      outputSizeBytes: 1048576,
+      error: null,
+    };
+  },
+  async chooseUniversalFile() { return null; },
+  async universalCapabilities() {
+    return {
+      families: ["documents", "data", "archives", "fonts"],
+      pandoc: { available: true, path: "C:\\Tools\\pandoc.exe", version: "3.1.9" },
+      libreoffice: { available: true, path: "C:\\Program Files\\LibreOffice\\soffice.exe", version: "24.8" },
+      fonttools: true,
+      brotli: true,
+      py7zr: true,
+      zstandard: true,
+    };
+  },
+  async universalConvert(source: string, targetFormat: string, outputDir?: string) {
+    const stems = source.replace(/^.*[\\/]/, "").replace(/\.[^.]+$/, "") || "preview_file";
+    const sourceFormat = source.replace(/^.*\./, "").toLowerCase() || "md";
+    const target = targetFormat.replace(/^\./, "").toLowerCase();
+    const folder = (outputDir && outputDir.trim()) || "Project-local/converted";
+    return {
+      success: true,
+      family: sourceFormat === "csv" || sourceFormat === "json" ? "data" : "documents",
+      sourcePath: source,
+      outputPath: `${folder}/${stems}.${target}`,
+      sourceFormat,
+      targetFormat: target,
+      backend: "native",
+      outputSizeBytes: 2048,
+      error: null,
+    };
+  },
   async exportLogFile(content: string, defaultFilename = "janeconverter-logs.txt") {
     const blob = new Blob([content], { type: "text/plain;charset=utf-8" });
     const url = URL.createObjectURL(blob);
@@ -733,6 +941,14 @@ const tauriBridge: JaneBridge = {
       outputPath: outputPath ?? null,
       overwrite: overwrite ?? null,
     }),
+  alsInspect: (path: string) => invoke<AlsProjectInfo>("als_inspect", { path }),
+  alsMigrate: (source: string, targetVersion: string, outputPath?: string, overwrite?: boolean) =>
+    invoke<AlsMigrationResult>("als_migrate", {
+      source,
+      targetVersion,
+      outputPath: outputPath ?? null,
+      overwrite: overwrite ?? false,
+    }),
   choose3dModelFile: () => invoke<string | null>("choose_3d_model_file"),
   choose3dModelFolder: () => invoke<string | null>("rw_choose_3d_folder"),
   choose3dModelFiles: () => invoke<string[]>("rw_choose_3d_model_files"),
@@ -763,6 +979,30 @@ const tauriBridge: JaneBridge = {
     }),
   rwSetupAddons: (customPath?: string) =>
     invoke<RwAddonSetupResult>("rw_setup_addons", { customPath: customPath ?? null }),
+  mesh3dConvert: (
+    source: string,
+    targetFormat: string,
+    outputDir?: string,
+    decimateRatio?: number,
+    packTextures?: boolean,
+    blenderPath?: string,
+  ) =>
+    invoke<Mesh3dConvertResult>("mesh3d_convert", {
+      source,
+      targetFormat,
+      outputDir: outputDir ?? null,
+      decimateRatio: decimateRatio ?? null,
+      packTextures: packTextures ?? null,
+      blenderPath: blenderPath ?? null,
+    }),
+  chooseUniversalFile: () => invoke<string | null>("choose_universal_file"),
+  universalCapabilities: () => invoke<UniversalCapabilities>("universal_capabilities"),
+  universalConvert: (source: string, targetFormat: string, outputDir?: string) =>
+    invoke<UniversalConvertResult>("universal_convert", {
+      source,
+      targetFormat,
+      outputDir: outputDir ?? null,
+    }),
   openPath: (path) => invoke<void>("open_path", { path }),
   openFile: (path) => invoke<void>("open_file", { path }),
   openUrl: (url) => invoke<void>("open_url", { url }),

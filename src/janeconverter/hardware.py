@@ -16,7 +16,12 @@ import time
 from typing import Any, Dict, Optional
 
 from .binaries import get_ffmpeg_binary
-from .constants import VAAPI_ENCODER_ARGS, VIDEO_QUALITY_SETTINGS
+from .constants import (
+    DNXHR_PROFILES,
+    PRORES_PROFILES,
+    VAAPI_ENCODER_ARGS,
+    VIDEO_QUALITY_SETTINGS,
+)
 from .paths import get_ytdlp_cache_dir
 
 _encoder_cache: Dict[Optional[str], Dict[str, Any]] = {}
@@ -253,26 +258,297 @@ def _format_short_gpu_name(gpu_name: str, fallback: str = "") -> str:
     return short or fallback
 
 
-def get_best_hardware_encoder(preferred_codec: Optional[str] = None) -> Dict[str, Any]:
+def _wants_ten_bit(color_depth: str = "auto", hdr_mode: str = "auto") -> bool:
+    """Resolve whether an explicit or HDR-preserving encode needs 10-bit output."""
+    depth = (color_depth or "auto").lower().strip()
+    hdr = (hdr_mode or "auto").lower().strip()
+    if hdr == "tonemap-sdr":
+        return False
+    if depth == "10bit":
+        return True
+    if depth == "8bit":
+        return False
+    return hdr == "preserve"
+
+
+def _hw_pix_fmt(encoder: str, ten_bit: bool) -> str:
+    """Return the hardware upload pixel format for an encoder."""
+    if ten_bit:
+        return "p010le"
+    if encoder in ("h264_qsv", "av1_qsv", "hevc_qsv"):
+        return "nv12"
+    if encoder.endswith("_vaapi"):
+        return "nv12"
+    return "yuv420p"
+
+
+def _cpu_spec(
+    encoder: str,
+    label: str,
+    args: list,
+    *,
+    short_name: str = "CPU Mode",
+    audio_codec: Optional[str] = None,
+) -> Dict[str, Any]:
+    spec: Dict[str, Any] = {
+        "has_gpu": False,
+        "vendor": "cpu",
+        "gpu_name": "Multi-Core CPU",
+        "short_name": short_name,
+        "encoder": encoder,
+        "encoder_label": label,
+        "args": list(args),
+    }
+    if audio_codec:
+        spec["audio_codec"] = audio_codec
+    return spec
+
+
+def _prores_spec(video_profile: Optional[str] = None) -> Dict[str, Any]:
+    profile_name = str(video_profile or "hq").strip().lower()
+    if profile_name in PRORES_PROFILES:
+        profile_id = PRORES_PROFILES[profile_name]
+    elif profile_name.isdigit():
+        profile_id = profile_name
+    else:
+        profile_id = "3"
+    return _cpu_spec(
+        "prores_ks",
+        "Apple ProRes (prores_ks)",
+        [
+            "-c:v", "prores_ks",
+            "-profile:v", profile_id,
+            "-vendor", "apl0",
+            "-pix_fmt", "yuv422p10le",
+        ],
+        short_name="ProRes",
+        audio_codec="pcm_s16le",
+    )
+
+
+def _dnxhr_spec(video_profile: Optional[str] = None, ten_bit: bool = False) -> Dict[str, Any]:
+    profile_name = str(video_profile or "").strip().lower()
+    if profile_name in DNXHR_PROFILES:
+        profile_value = DNXHR_PROFILES[profile_name]
+    elif profile_name in DNXHR_PROFILES.values():
+        profile_value = profile_name
+    else:
+        profile_value = "dnxhr_hqx" if ten_bit else "dnxhr_hq"
+    if profile_value == "dnxhr_hqx":
+        ten_bit = True
+    pix_fmt = "yuv422p10le" if ten_bit else "yuv422p"
+    return _cpu_spec(
+        "dnxhd",
+        "Avid DNxHR (dnxhd)",
+        ["-c:v", "dnxhd", "-profile:v", profile_value, "-pix_fmt", pix_fmt],
+        short_name="DNxHR",
+        audio_codec="pcm_s16le",
+    )
+
+
+def _ffv1_spec(ten_bit: bool = False) -> Dict[str, Any]:
+    return _cpu_spec(
+        "ffv1",
+        "FFV1 Lossless",
+        [
+            "-c:v", "ffv1",
+            "-level", "3",
+            "-coder", "1",
+            "-context", "1",
+            "-g", "1",
+            "-slices", "24",
+            "-slicecrc", "1",
+            "-pix_fmt", "yuv420p10le" if ten_bit else "yuv420p",
+        ],
+        short_name="FFV1",
+        audio_codec="pcm_s16le",
+    )
+
+
+def _vp9_spec(ten_bit: bool = False) -> Dict[str, Any]:
+    return _cpu_spec(
+        "libvpx-vp9",
+        "Google VP9 (libvpx-vp9)",
+        [
+            "-c:v", "libvpx-vp9",
+            "-row-mt", "1",
+            "-cpu-used", "4",
+            "-crf", "32",
+            "-b:v", "0",
+            "-pix_fmt", "yuv420p10le" if ten_bit else "yuv420p",
+        ],
+        short_name="VP9",
+    )
+
+
+def get_best_hardware_encoder(
+    preferred_codec: Optional[str] = None,
+    target_format: Optional[str] = None,
+    video_codec: str = "auto",
+    color_depth: str = "auto",
+    hdr_mode: str = "auto",
+    video_profile: Optional[str] = None,
+) -> Dict[str, Any]:
     """
     Selects the optimal hardware video encoder for the current system (cached per session).
     Supports NVIDIA (NVENC), AMD (AMF/VAAPI), Intel (QSV), Apple (VideoToolbox), and CPU fallback.
-    Configured for maximum throughput and parallel hardware saturation.
+    Also supports explicit pro video codecs (HEVC, AV1, ProRes, DNxHR, FFV1, VP9).
     """
+    video_codec_value = (video_codec or "auto").lower().strip()
+    color_depth_value = (color_depth or "auto").lower().strip()
+    hdr_mode_value = (hdr_mode or "auto").lower().strip()
+    legacy_call = (
+        target_format is None
+        and video_codec_value == "auto"
+        and color_depth_value == "auto"
+        and hdr_mode_value == "auto"
+        and video_profile is None
+    )
     cache_key = preferred_codec if preferred_codec else "__auto__"
+    if not legacy_call:
+        cache_key = "|".join([
+            cache_key,
+            str(target_format or "").lower(),
+            video_codec_value,
+            color_depth_value,
+            hdr_mode_value,
+            str(video_profile or "").lower(),
+        ])
     with _encoder_cache_lock:
         cached = _encoder_cache.get(cache_key)
     if cached is not None:
         return dict(cached)
-    spec = _detect_best_hardware_encoder(preferred_codec)
+    spec = _detect_best_hardware_encoder(
+        preferred_codec,
+        target_format=target_format,
+        video_codec=video_codec_value,
+        color_depth=color_depth_value,
+        hdr_mode=hdr_mode_value,
+        video_profile=video_profile,
+    )
     with _encoder_cache_lock:
         _encoder_cache[cache_key] = spec
     return dict(spec)
 
-def _detect_best_hardware_encoder(preferred_codec: Optional[str] = None) -> Dict[str, Any]:
+
+def _detect_best_hardware_encoder(
+    preferred_codec: Optional[str] = None,
+    *,
+    target_format: Optional[str] = None,
+    video_codec: str = "auto",
+    color_depth: str = "auto",
+    hdr_mode: str = "auto",
+    video_profile: Optional[str] = None,
+) -> Dict[str, Any]:
     """
     Performs the actual GPU registry walk / platform probe for get_best_hardware_encoder.
     """
+    ten_bit = _wants_ten_bit(color_depth, hdr_mode)
+    codec = (video_codec or "auto").lower().strip()
+    fmt = (target_format or "").lower().strip(".")
+    pref = (preferred_codec or "").lower().strip() or None
+
+    # Explicit pro video codecs are CPU encoders with deterministic profiles.
+    if codec == "prores" or pref == "prores_ks":
+        return _prores_spec(video_profile)
+    if codec == "dnxhr" or pref == "dnxhd":
+        return _dnxhr_spec(video_profile, ten_bit)
+    if codec == "ffv1" or pref == "ffv1":
+        return _ffv1_spec(ten_bit)
+    if codec == "vp9" or pref == "libvpx-vp9":
+        return _vp9_spec(ten_bit)
+
+    # Explicit HEVC / AV1 / libx265 CPU selections.
+    if pref == "libx265" or (codec == "hevc" and not pref):
+        if pref == "libx265":
+            return _cpu_spec(
+                "libx265",
+                "CPU HEVC (libx265)",
+                [
+                    "-c:v", "libx265",
+                    "-preset", "medium",
+                    "-crf", "24",
+                    "-pix_fmt", "yuv420p10le" if ten_bit else "yuv420p",
+                ],
+                short_name="CPU Mode",
+            )
+        pref = "hevc"
+
+    if pref == "hevc":
+        gpus = get_host_gpus()
+        has_nvidia = any(any(k in g.lower() for k in ["nvidia", "geforce", "quadro", "rtx", "gtx", "tesla"]) for g in gpus)
+        has_amd = any(any(k in g.lower() for k in ["amd", "radeon"]) for g in gpus)
+        has_intel = any(any(k in g.lower() for k in ["intel", "arc", "iris", "uhd"]) for g in gpus)
+        if has_nvidia and probe_hardware_encoder("hevc_nvenc"):
+            gpu_name = next((g for g in gpus if any(k in g.lower() for k in ["nvidia", "geforce", "quadro", "rtx", "gtx", "tesla"])), "NVIDIA GPU")
+            return {
+                "has_gpu": True, "vendor": "nvidia", "gpu_name": gpu_name,
+                "short_name": _format_short_gpu_name(gpu_name),
+                "encoder": "hevc_nvenc", "encoder_label": "NVIDIA HEVC NVENC",
+                "args": ["-c:v", "hevc_nvenc", "-preset", "p4", "-cq", "24", "-b:v", "0",
+                         "-pix_fmt", _hw_pix_fmt("hevc_nvenc", ten_bit)],
+            }
+        if has_amd:
+            gpu_name = next((g for g in gpus if any(k in g.lower() for k in ["amd", "radeon"])), "AMD Radeon GPU")
+            short = _format_short_gpu_name(gpu_name, "Radeon")
+            if sys.platform == "win32" and probe_hardware_encoder("hevc_amf"):
+                return {
+                    "has_gpu": True, "vendor": "amd", "gpu_name": gpu_name, "short_name": short,
+                    "encoder": "hevc_amf", "encoder_label": "AMD HEVC AMF",
+                    "args": ["-c:v", "hevc_amf", "-quality", "speed",
+                             "-pix_fmt", _hw_pix_fmt("hevc_amf", ten_bit)],
+                }
+            if sys.platform.startswith("linux") and probe_hardware_encoder("hevc_vaapi"):
+                return {
+                    "has_gpu": True, "vendor": "amd", "gpu_name": gpu_name, "short_name": short,
+                    "encoder": "hevc_vaapi", "encoder_label": "AMD HEVC VAAPI",
+                    "args": ["-vaapi_device", "/dev/dri/renderD128", "-c:v", "hevc_vaapi", "-qp", "24"],
+                }
+        if has_intel and probe_hardware_encoder("hevc_qsv"):
+            gpu_name = next((g for g in gpus if any(k in g.lower() for k in ["intel", "arc", "iris", "uhd"])), "Intel GPU")
+            return {
+                "has_gpu": True, "vendor": "intel", "gpu_name": gpu_name,
+                "short_name": _format_short_gpu_name(gpu_name, "Intel HD/Arc"),
+                "encoder": "hevc_qsv", "encoder_label": "Intel Quick Sync HEVC",
+                "args": ["-c:v", "hevc_qsv", "-preset", "veryfast", "-global_quality", "24",
+                         "-pix_fmt", _hw_pix_fmt("hevc_qsv", ten_bit)],
+            }
+        if sys.platform == "darwin" and probe_hardware_encoder("hevc_videotoolbox"):
+            gpu_name = gpus[0] if gpus else "Apple Silicon GPU"
+            short = "Apple M-Series" if "apple" in gpu_name.lower() else "Apple GPU"
+            return {
+                "has_gpu": True, "vendor": "apple", "gpu_name": gpu_name, "short_name": short,
+                "encoder": "hevc_videotoolbox", "encoder_label": "Apple HEVC VideoToolbox",
+                "args": ["-c:v", "hevc_videotoolbox", "-q:v", "65", "-realtime", "0",
+                         "-pix_fmt", _hw_pix_fmt("hevc_videotoolbox", ten_bit)],
+            }
+        return _cpu_spec(
+            "libx265",
+            "CPU HEVC (libx265)",
+            ["-c:v", "libx265", "-preset", "medium", "-crf", "24",
+             "-pix_fmt", "yuv420p10le" if ten_bit else "yuv420p"],
+            short_name="CPU Mode",
+        )
+
+    if pref == "libx264":
+        return _cpu_spec(
+            "libx264",
+            "CPU Multi-Core",
+            ["-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p"],
+        )
+
+    if pref == "libsvtav1":
+        return _cpu_spec(
+            "libsvtav1",
+            "CPU SVT-AV1",
+            ["-c:v", "libsvtav1", "-preset", "6", "-crf", "28",
+             "-pix_fmt", "yuv420p10le" if ten_bit else "yuv420p"],
+        )
+
+    if (codec == "av1" or fmt == "av1") and not pref:
+        pref = "av1"
+
+    preferred_codec = pref
     if preferred_codec:
         if preferred_codec == "h264_nvenc":
             return {
@@ -284,7 +560,8 @@ def _detect_best_hardware_encoder(preferred_codec: Optional[str] = None) -> Dict
             return {
                 "has_gpu": True, "vendor": "nvidia", "gpu_name": "NVIDIA GPU", "short_name": "NVIDIA",
                 "encoder": "av1_nvenc", "encoder_label": "NVIDIA AV1 NVENC",
-                "args": ["-c:v", "av1_nvenc", "-preset", "p4", "-cq", "28", "-b:v", "0", "-pix_fmt", "yuv420p"]
+                "args": ["-c:v", "av1_nvenc", "-preset", "p4", "-cq", "28", "-b:v", "0",
+                         "-pix_fmt", _hw_pix_fmt("av1_nvenc", ten_bit)]
             }
         elif preferred_codec == "h264_amf":
             return {
@@ -296,7 +573,8 @@ def _detect_best_hardware_encoder(preferred_codec: Optional[str] = None) -> Dict
             return {
                 "has_gpu": True, "vendor": "amd", "gpu_name": "AMD Radeon GPU", "short_name": "AMD",
                 "encoder": "av1_amf", "encoder_label": "AMD AV1 AMF",
-                "args": ["-c:v", "av1_amf", "-quality", "speed", "-pix_fmt", "yuv420p"]
+                "args": ["-c:v", "av1_amf", "-quality", "speed",
+                         "-pix_fmt", _hw_pix_fmt("av1_amf", ten_bit)]
             }
         elif preferred_codec == "h264_qsv":
             return {
@@ -308,7 +586,8 @@ def _detect_best_hardware_encoder(preferred_codec: Optional[str] = None) -> Dict
             return {
                 "has_gpu": True, "vendor": "intel", "gpu_name": "Intel GPU", "short_name": "Intel",
                 "encoder": "av1_qsv", "encoder_label": "Intel Quick Sync AV1",
-                "args": ["-c:v", "av1_qsv", "-preset", "veryfast", "-global_quality", "28", "-pix_fmt", "nv12"]
+                "args": ["-c:v", "av1_qsv", "-preset", "veryfast", "-global_quality", "28",
+                         "-pix_fmt", _hw_pix_fmt("av1_qsv", ten_bit)]
             }
         elif preferred_codec == "h264_videotoolbox":
             return {
@@ -322,11 +601,53 @@ def _detect_best_hardware_encoder(preferred_codec: Optional[str] = None) -> Dict
                 "encoder": "h264_vaapi", "encoder_label": "Linux VAAPI",
                 "args": list(VAAPI_ENCODER_ARGS)
             }
+        elif preferred_codec == "hevc_nvenc":
+            return {
+                "has_gpu": True, "vendor": "nvidia", "gpu_name": "NVIDIA GPU", "short_name": "NVIDIA",
+                "encoder": "hevc_nvenc", "encoder_label": "NVIDIA HEVC NVENC",
+                "args": ["-c:v", "hevc_nvenc", "-preset", "p4", "-cq", "24", "-b:v", "0",
+                         "-pix_fmt", _hw_pix_fmt("hevc_nvenc", ten_bit)]
+            }
+        elif preferred_codec == "hevc_amf":
+            return {
+                "has_gpu": True, "vendor": "amd", "gpu_name": "AMD Radeon GPU", "short_name": "AMD",
+                "encoder": "hevc_amf", "encoder_label": "AMD HEVC AMF",
+                "args": ["-c:v", "hevc_amf", "-quality", "speed",
+                         "-pix_fmt", _hw_pix_fmt("hevc_amf", ten_bit)]
+            }
+        elif preferred_codec == "hevc_qsv":
+            return {
+                "has_gpu": True, "vendor": "intel", "gpu_name": "Intel GPU", "short_name": "Intel",
+                "encoder": "hevc_qsv", "encoder_label": "Intel Quick Sync HEVC",
+                "args": ["-c:v", "hevc_qsv", "-preset", "veryfast", "-global_quality", "24",
+                         "-pix_fmt", _hw_pix_fmt("hevc_qsv", ten_bit)]
+            }
+        elif preferred_codec == "hevc_videotoolbox":
+            return {
+                "has_gpu": True, "vendor": "apple", "gpu_name": "Apple Silicon", "short_name": "Apple",
+                "encoder": "hevc_videotoolbox", "encoder_label": "Apple HEVC VideoToolbox",
+                "args": ["-c:v", "hevc_videotoolbox", "-q:v", "65", "-realtime", "0",
+                         "-pix_fmt", _hw_pix_fmt("hevc_videotoolbox", ten_bit)]
+            }
+        elif preferred_codec == "hevc_vaapi":
+            return {
+                "has_gpu": True, "vendor": "linux_vaapi", "gpu_name": "VAAPI Display", "short_name": "VAAPI",
+                "encoder": "hevc_vaapi", "encoder_label": "Linux HEVC VAAPI",
+                "args": ["-vaapi_device", "/dev/dri/renderD128", "-c:v", "hevc_vaapi", "-qp", "24"]
+            }
+        elif preferred_codec == "libx265":
+            return _cpu_spec(
+                "libx265",
+                "CPU HEVC (libx265)",
+                ["-c:v", "libx265", "-preset", "medium", "-crf", "24",
+                 "-pix_fmt", "yuv420p10le" if ten_bit else "yuv420p"],
+            )
         elif preferred_codec in ("libsvtav1", "libaom-av1"):
             return {
                 "has_gpu": False, "vendor": "cpu", "gpu_name": "Multi-Core CPU", "short_name": "CPU Mode",
                 "encoder": "libsvtav1", "encoder_label": "CPU SVT-AV1",
-                "args": ["-c:v", "libsvtav1", "-preset", "6", "-crf", "28", "-pix_fmt", "yuv420p"]
+                "args": ["-c:v", "libsvtav1", "-preset", "6", "-crf", "28",
+                         "-pix_fmt", "yuv420p10le" if ten_bit else "yuv420p"]
             }
         elif preferred_codec == "libx264":
             return {
@@ -345,7 +666,8 @@ def _detect_best_hardware_encoder(preferred_codec: Optional[str] = None) -> Dict
                 return {
                     "has_gpu": True, "vendor": "nvidia", "gpu_name": gpu_name, "short_name": short,
                     "encoder": "av1_nvenc", "encoder_label": "NVIDIA AV1 NVENC",
-                    "args": ["-c:v", "av1_nvenc", "-preset", "p4", "-cq", "28", "-b:v", "0", "-pix_fmt", "yuv420p"]
+                    "args": ["-c:v", "av1_nvenc", "-preset", "p4", "-cq", "28", "-b:v", "0",
+                             "-pix_fmt", _hw_pix_fmt("av1_nvenc", ten_bit)]
                 }
             if has_amd and sys.platform == "win32" and probe_hardware_encoder("av1_amf"):
                 gpu_name = next((g for g in gpus if any(k in g.lower() for k in ["amd", "radeon"])), "AMD Radeon GPU")
@@ -353,7 +675,8 @@ def _detect_best_hardware_encoder(preferred_codec: Optional[str] = None) -> Dict
                 return {
                     "has_gpu": True, "vendor": "amd", "gpu_name": gpu_name, "short_name": short,
                     "encoder": "av1_amf", "encoder_label": "AMD AV1 AMF",
-                    "args": ["-c:v", "av1_amf", "-quality", "speed", "-pix_fmt", "yuv420p"]
+                    "args": ["-c:v", "av1_amf", "-quality", "speed",
+                             "-pix_fmt", _hw_pix_fmt("av1_amf", ten_bit)]
                 }
             if has_intel and probe_hardware_encoder("av1_qsv"):
                 gpu_name = next((g for g in gpus if any(k in g.lower() for k in ["intel", "arc", "iris", "uhd"])), "Intel GPU")
@@ -361,12 +684,14 @@ def _detect_best_hardware_encoder(preferred_codec: Optional[str] = None) -> Dict
                 return {
                     "has_gpu": True, "vendor": "intel", "gpu_name": gpu_name, "short_name": short,
                     "encoder": "av1_qsv", "encoder_label": "Intel Quick Sync AV1",
-                    "args": ["-c:v", "av1_qsv", "-preset", "veryfast", "-global_quality", "28", "-pix_fmt", "nv12"]
+                    "args": ["-c:v", "av1_qsv", "-preset", "veryfast", "-global_quality", "28",
+                             "-pix_fmt", _hw_pix_fmt("av1_qsv", ten_bit)]
                 }
             return {
                 "has_gpu": False, "vendor": "cpu", "gpu_name": "Multi-Core CPU", "short_name": "CPU Mode",
                 "encoder": "libsvtav1", "encoder_label": "CPU SVT-AV1",
-                "args": ["-c:v", "libsvtav1", "-preset", "6", "-crf", "28", "-pix_fmt", "yuv420p"]
+                "args": ["-c:v", "libsvtav1", "-preset", "6", "-crf", "28",
+                         "-pix_fmt", "yuv420p10le" if ten_bit else "yuv420p"]
             }
 
     gpus = get_host_gpus()
@@ -476,6 +801,13 @@ def _apply_video_quality_to_encoder_args(
         if option in args:
             args[args.index(option) + 1] = value
 
+    def existing_pix_fmt(default: str = "yuv420p") -> str:
+        if "-pix_fmt" in args:
+            idx = args.index("-pix_fmt")
+            if idx + 1 < len(args):
+                return args[idx + 1]
+        return default
+
     if encoder == "h264_nvenc":
         quality_name = (quality_name or "").lower()
         # NVENC p7 is the slowest/highest-quality preset; use faster presets for balanced and small output.
@@ -517,17 +849,49 @@ def _apply_video_quality_to_encoder_args(
             "-profile:v", "high",
             "-spatial-aq", "1",
             "-temporal-aq", "1",
-            "-pix_fmt", "yuv420p",
+            "-pix_fmt", existing_pix_fmt("yuv420p"),
         ])
         return nvenc_args
+    elif encoder == "hevc_nvenc":
+        quality_name = (quality_name or "").lower()
+        nvenc_preset = {
+            "original": "p7",
+            "best": "p7",
+            "high": "p5",
+            "balanced": "p4",
+            "small": "p2",
+        }.get(quality_name, "p4")
+        pix_fmt = existing_pix_fmt("yuv420p")
+        hevc_nvenc_args = ["-c:v", "hevc_nvenc", "-preset", nvenc_preset]
+        if quality_name in ("original", "best", "high"):
+            hevc_nvenc_args.extend(["-tune", "hq"])
+        hevc_nvenc_args.extend([
+            "-rc:v", "vbr",
+            "-cq", crf,
+            "-b:v", "0",
+            "-profile:v", "main10" if pix_fmt == "p010le" else "main",
+            "-spatial-aq", "1",
+            "-temporal-aq", "1",
+            "-pix_fmt", pix_fmt,
+        ])
+        return hevc_nvenc_args
     elif encoder == "h264_qsv":
         replace_value("-global_quality", crf)
+    elif encoder == "hevc_qsv":
+        hevc_crf = {"original": "18", "best": "18", "high": "22", "balanced": "24", "small": "30"}.get(
+            (quality_name or "").lower(), "24"
+        )
+        replace_value("-global_quality", hevc_crf)
     elif encoder == "av1_qsv":
         crf_val = {"original": "20", "best": "20", "high": "24", "balanced": "28", "small": "34"}.get((quality_name or "").lower(), "28")
         replace_value("-global_quality", crf_val)
     elif encoder == "h264_vaapi":
         replace_value("-qp", crf)
-    elif encoder in ("h264_amf", "av1_amf"):
+    elif encoder == "hevc_vaapi":
+        replace_value("-qp", {"original": "20", "best": "20", "high": "22", "balanced": "24", "small": "28"}.get(
+            (quality_name or "").lower(), "24"
+        ))
+    elif encoder in ("h264_amf", "av1_amf", "hevc_amf"):
         replace_value("-quality", {
             "original": "quality",
             "best": "quality",
@@ -542,13 +906,35 @@ def _apply_video_quality_to_encoder_args(
         return [
             "-c:v", "av1_nvenc", "-preset", nvenc_preset,
             "-rc:v", "vbr", "-cq", cq_val, "-b:v", "0",
-            "-spatial-aq", "1", "-temporal-aq", "1", "-pix_fmt", "yuv420p"
+            "-spatial-aq", "1", "-temporal-aq", "1",
+            "-pix_fmt", existing_pix_fmt("yuv420p"),
         ]
     elif encoder == "libsvtav1":
         preset = {"original": "4", "best": "4", "high": "5", "balanced": "6", "small": "8"}.get((quality_name or "").lower(), "6")
         crf_val = {"original": "20", "best": "20", "high": "24", "balanced": "28", "small": "34"}.get((quality_name or "").lower(), "28")
-        return ["-c:v", "libsvtav1", "-preset", preset, "-crf", crf_val, "-pix_fmt", "yuv420p"]
-    elif encoder == "h264_videotoolbox":
+        return ["-c:v", "libsvtav1", "-preset", preset, "-crf", crf_val,
+                "-pix_fmt", existing_pix_fmt("yuv420p")]
+    elif encoder == "libx265":
+        preset = {"original": "slow", "best": "slow", "high": "medium", "balanced": "veryfast", "small": "veryfast"}.get(
+            (quality_name or "").lower(), "medium"
+        )
+        return ["-c:v", "libx265", "-preset", preset, "-crf", crf,
+                "-pix_fmt", existing_pix_fmt("yuv420p")]
+    elif encoder == "libx264":
+        preset = {"original": "slow", "best": "slow", "high": "medium", "balanced": "veryfast", "small": "veryfast"}.get(
+            (quality_name or "").lower(), "veryfast"
+        )
+        return ["-c:v", "libx264", "-preset", preset, "-crf", crf,
+                "-pix_fmt", existing_pix_fmt("yuv420p")]
+    elif encoder == "libvpx-vp9":
+        return [
+            "-c:v", "libvpx-vp9", "-row-mt", "1", "-cpu-used", "4",
+            "-crf", crf, "-b:v", "0",
+            "-pix_fmt", existing_pix_fmt("yuv420p"),
+        ]
+    elif encoder in ("prores_ks", "dnxhd", "ffv1"):
+        return args
+    elif encoder == "h264_videotoolbox" or encoder == "hevc_videotoolbox":
         replace_value("-q:v", {
             "original": "75",
             "best": "75",
@@ -558,3 +944,52 @@ def _apply_video_quality_to_encoder_args(
         }.get((quality_name or "").lower(), "55"))
 
     return args
+
+
+_zscale_supported: Optional[bool] = None
+_zscale_lock = threading.Lock()
+
+
+def has_zscale_support() -> bool:
+    """Checks if the active FFmpeg binary includes the zscale video filter."""
+    global _zscale_supported
+    with _zscale_lock:
+        if _zscale_supported is not None:
+            return _zscale_supported
+        ffmpeg_bin = get_ffmpeg_binary()
+        cache_path = None
+        cache_key = None
+        try:
+            fingerprint = _ffmpeg_fingerprint(ffmpeg_bin)
+            cache_path = _resolve_hw_cache_path()
+            if fingerprint and cache_path:
+                cache_key = f"{fingerprint}|zscale"
+                cached = _lookup_hw_disk_cache(cache_path, cache_key, time.time())
+                if cached is not None:
+                    _zscale_supported = cached
+                    return cached
+        except Exception:
+            cache_path = None
+            cache_key = None
+        try:
+            no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            res = subprocess.run(
+                [ffmpeg_bin, "-hide_banner", "-filters"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=5.0,
+                creationflags=no_win,
+            )
+            _zscale_supported = res.returncode == 0 and "zscale" in (res.stdout or "")
+        except Exception:
+            _zscale_supported = False
+        if cache_path and cache_key:
+            try:
+                _store_hw_disk_cache_entry(cache_path, cache_key, _zscale_supported, time.time())
+            except Exception:
+                pass
+        return _zscale_supported

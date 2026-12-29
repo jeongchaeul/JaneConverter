@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <strong>Universal Media Downloader & Creator Studio Suite (Media Transcode & DAW Project Utilities)</strong>
+  <strong>Universal Media Downloader & Creator Studio Suite (Media, 3D, Documents & DAW Project Utilities)</strong>
 </p>
 
 <p align="center">
@@ -23,7 +23,7 @@
 > 
 > *For architecture, development commands, and contributor guidelines, see [AGENTS.md](AGENTS.md).*
 
-JaneConverter is an all-in-one personal creator toolbox spanning high-precision media conversion, studio audio DSP, DAW binary patching (FL Studio `.flp` & Ableton Live `.als`), and universal media ingestion. It runs 100% locally with zero telemetry via a native desktop app (Tauri 2 + React) or the Python CLI engine.
+JaneConverter is an all-in-one personal creator toolbox spanning high-precision media conversion, pro video/HDR, next-gen images and camera RAW, studio audio DSP, general 3D interchange, RenderWare asset authoring (`.dff` / `.txd`), universal documents, data, archives and fonts, DAW project utilities (FL Studio `.flp` & Ableton Live `.als`), and universal media ingestion. It runs 100% locally with zero telemetry via a native desktop app (Tauri 2 + React) or the Python CLI engine.
 
 [Latest Release](https://github.com/jeongchaeul/JaneConverter/releases/latest) · [User Manual](USER_MANUAL.md) · [FAQ](FAQ.md) · [Changelog](CHANGELOG.md) · [Rebuild Guide](packaging/REBUILD.md) · [Adaptive Resilience Engine](docs/MAHORAGA_ENGINE.md)
 
@@ -35,15 +35,24 @@ JaneConverter is an all-in-one personal creator toolbox spanning high-precision 
 
 ## Features
 
-- **Universal Media Transcoding**: 15+ audio outputs (WAV, FLAC, MP3, AAC, Opus, AIFF...), 15+ video outputs (MP4, MKV, WebM, MOV, AVI...), and all common image formats (PNG, WebP, JPG, TIFF, GIF, AVIF).
+- **Universal Media Transcoding**: 15+ audio outputs (WAV, FLAC, MP3, AAC, Opus, AIFF...), 15+ video outputs (MP4, MKV, WebM, MOV, AVI, MXF...) with decoupled video codecs (`h264`, `hevc`, `av1`, `vp9`, `prores`, `dnxhr`, `ffv1`), and image outputs including PNG, WebP, JPG, TIFF, GIF, BMP, ICO, TGA, AVIF, HEIC/HEIF, JXL, and single or multi-image PDF.
+- **Pro Video, 10-Bit Color & HDR**: Decoupled `--video-codec` selection with HEVC (`hvc1` tag plus GPU encoders), AV1, VP9, ProRes, DNxHR, and FFV1, 10-bit color (`yuv420p10le`, `p010le`, and other 10-bit pixel formats), HDR metadata preservation, `tonemap-sdr` conversion, and one-click `HEVC 10-bit`, `ProRes 422 HQ`, and `FFV1 Lossless` presets.
+- **Streams, Subtitles, Surround & Transforms**: `--probe-streams` inspection, multi-track `--audio-tracks`, surround `--audio-channels` preservation, `original` and 192 kHz sample rates, subtitle copy/convert/burn/extract/strip plus standalone `srt`/`vtt`/`ass`/`ssa` conversion, `fps`, `crop`, `rotate`, `deinterlace`, `watermark`, `concat`, and allowlisted custom `-vf`/`-af` chains.
+- **Next-Gen Images, Vector & RAW**: Capability-probed AVIF, HEIC/HEIF, and JXL encode and decode, single and multi-image PDF, SVG rasterization, camera RAW inputs (`.dng`, `.cr2`, `.cr3`, `.nef`, `.arw`, `.raf`, `.orf`), real quality controls (`best`/`high`/`balanced`/`small` plus numeric 1-100), lossless WebP/AVIF/JXL, resize (`WxH[:fit|:fill|:exact]`), EXIF/GPS stripping that keeps ICC profiles, and configurable megapixel and frame ceilings.
+- **General 3D Interchange**: `General 3D Interchange` mode in 3D Studio plus `--mesh-convert` with a pure-Python OBJ/STL/PLY/GLB fast path (no Blender required) and headless Blender for FBX, DAE, USDZ, ABC, BLEND, PMX, and PMD with optional decimation and texture packing.
+- **Universal Documents & Files**: `Documents & Files` tab with drag-and-drop auto-routing plus `--universal-convert` covering documents (`MD`, `HTML`, `TXT`, `DOCX`, `PDF` built in, with auto-detected Pandoc and LibreOffice for `RST`, `RTF`, `ODT`, `EPUB`), data (`CSV`, `TSV`, `JSON`, `JSONL`, `XML`, `TOML`, `YAML`, `XLSX`, `SQLite`), hardened archives (`ZIP`, `TAR.*`, `7Z` with zip-slip and decompression-bomb guards), and fonts (`TTF`, `OTF`, `WOFF`, `WOFF2`).
 - **Studio Audio Engineering**: EBU R128 loudness normalization (`-14 LUFS`), dynamic true-peak limiting (`-1.0 dBTP`), SoX resampling, and instant stream copying (`-c copy`) when re-encoding is unnecessary.
 - **Harmonic Exciter (High-End Sparkle)**: Analog-modeled exciter (`aexciter`, 7.5–20 kHz) to synthesize perceptual air, openness, and cymbal shimmer on lossy rips.
-- **Hardware Acceleration**: Automatic GPU encoding via NVIDIA NVENC, AMD AMF, Intel QSV, or Apple VideoToolbox, backed by self-healing CPU software fallback (`libx264`, `libx265`).
+- **Hardware Acceleration**: Automatic GPU encoding via NVIDIA NVENC, AMD AMF, Intel QSV, Apple VideoToolbox, or Linux VAAPI (H.264 and HEVC, plus AV1 on NVENC/AMF/QSV), backed by self-healing CPU software fallback (`libx264`, `libx265`, `libsvtav1`).
 - **Social & Media Ingestion**: Resilient extractors for YouTube, SoundCloud, Instagram, Pinterest (`news_hub`, boards, pins), Facebook albums, TikTok, X/Twitter, Reddit, and ephemeral live stories.
 - **Streaming Catalog Resolution**: Matches Spotify and Apple Music URLs against public studio masters on YouTube Music and SoundCloud, tagging files with official ISRC metadata and 1400×1400+ artwork.
+- **3D / RenderWare Studio (GTA Modding Suite)**:
+  - **DFF / TXD Converter**: Converts MMD (`.pmx`, `.pmd`), Blender (`.blend`), and interchange 3D meshes (`.fbx`, `.obj`, `.glb`, `.gltf`, `.dae`, `.stl`, `.ply`, `.x3d`), `.zip` packs, and model folders into size-budgeted `.dff` models plus `.txd` texture dictionaries for GTA: San Andreas (RenderWare 3.6.0.3), GTA: Vice City, GTA III, Generic RenderWare 3.6, and rigged GTA SA / SA-MP Ped Skins.
+  - **RenderWare Inspector**: Reads existing `.dff` and `.txd` files and reports structure, version stamps, geometry counts, materials, and texture entries.
+  - **Headless Blender Integration**: Auto-detects Blender natively (standard installs, `PATH`, `JANECONVERTER_BLENDER_PATH`, custom path override, and the Windows Uninstall registry), caches detection in-process, and offers one-click `mmd_tools` / `DragonFF` add-on setup.
 - **Studio DAW Tools (Producer Suite)**:
   - **FL Studio (.flp) Downgrader**: Bit-level binary chunk parser and header patcher enabling cross-version collaboration across FL Studio 24, 21, 20, and 12.
-  - **Ableton Live (.als) Migrator (Experimental)**: Gzip XML stream inspector, schema version retargeter, and preset compatibility helper.
+  - **Ableton Live (.als) Migrator (Experimental)**: Gzip XML stream inspector and version retargeter that reads Live 12 / 11 / 10 / 9 projects and retargets them to Live 11, 10, or 9, with optional in-place backup. Fully wired in both CLI and desktop UI.
 - **Queue & Export Library**: Drag-and-drop batch processing, real-time conversion progress, and structured local storage with 1-click explorer actions.
 - **Browser Bridge Companion**: Optional extension to route authenticated media streams and live stories from browser tabs over a local loopback port (`127.0.0.1`).
 
@@ -110,13 +119,37 @@ JaneConverter is **not restricted to the platforms above**. Its ingestion engine
 | Media Type | Formats |
 | :--- | :--- |
 | **Audio** | MP3, FLAC, WAV, AAC, OGG, M4A, Opus, AIFF, AIF, ALAC (`.m4a`), AC3, MP2, WMA, CAF, AU |
-| **Video** | MP4, MKV, WebM, MOV, GIF, AVI, FLV, M4V, TS, M2TS, MPEG, MPG, VOB, 3GP, WMV, ASF |
-| **Images** | JPG, JPEG, JFIF, PNG, WebP, BMP, TIF, TIFF, GIF, ICO, TGA, PPM, PGM, PBM |
+| **Video** | MP4, MKV, WebM, MOV, GIF, AVI, FLV, M4V, TS, M2TS, MPEG, MPG, VOB, 3GP, WMV, ASF, MXF, AV1 (`.mkv`) |
+| **Video Codecs** | `h264`, `hevc` (with `hvc1` tag and GPU encoders), `av1`, `vp9`, `prores`, `dnxhr`, `ffv1` (container compatibility is validated per codec) |
+| **Images** | JPG, JPEG, JFIF, PNG, WebP, BMP, TIF, TIFF, GIF, ICO, TGA, PPM, PGM, PBM, AVIF, HEIC, HEIF, JXL, PDF (single or multi-image) |
+
+> **Capability note:** AVIF, HEIC/HEIF, and JXL encoding is capability-probed at runtime and requires the matching optional plugin or FFmpeg encoder. When a format is unavailable the engine reports a clear, actionable message instead of a generic FFmpeg error. PSD, QOI, SVG, and camera RAW (`.dng`, `.cr2`, `.cr3`, `.nef`, `.arw`, `.raf`, `.orf`) are accepted as inputs and routed through the best available decoder.
 
 ### Recognized Local Inputs
 - **Audio**: `.mp3`, `.flac`, `.wav`, `.aac`, `.ogg`, `.m4a`, `.opus`, `.aiff`, `.alac`, `.ac3`, `.wma`, `.caf`, `.m4b`, `.ape`, `.amr`, `.dts`, `.mka`, `.wv`, `.3ga`
-- **Video**: `.mp4`, `.mkv`, `.webm`, `.mov`, `.gif`, `.avi`, `.flv`, `.m4v`, `.ts`, `.m2ts`, `.mpeg`, `.vob`, `.3gp`, `.wmv`, `.asf`, `.avchd`, `.divx`, `.ogv`, `.rmvb`
-- **Images**: `.jpg`, `.jpeg`, `.jfif`, `.png`, `.webp`, `.bmp`, `.tiff`, `.gif`, `.ico`, `.tga`, `.ppm`, `.apng`, `.avif`, `.heic`, `.heif`, `.psd`, `.svg`, `.qoi`
+- **Video**: `.mp4`, `.mkv`, `.webm`, `.mov`, `.gif`, `.avi`, `.flv`, `.m4v`, `.ts`, `.m2ts`, `.mpeg`, `.vob`, `.3gp`, `.wmv`, `.asf`, `.mxf`, `.avchd`, `.divx`, `.ogv`, `.rmvb`
+- **Images**: `.jpg`, `.jpeg`, `.jfif`, `.png`, `.webp`, `.bmp`, `.tiff`, `.gif`, `.ico`, `.tga`, `.ppm`, `.apng`, `.avif`, `.heic`, `.heif`, `.jxl`, `.psd`, `.svg`, `.qoi`, `.pdf`, `.dng`, `.cr2`, `.cr3`, `.nef`, `.arw`, `.raf`, `.orf`
+- **Subtitles**: `.srt`, `.vtt`, `.ass`, `.ssa` (copy, convert, burn, extract, or strip during video conversion, plus standalone conversion)
+- **3D Models (RenderWare Studio)**: `.pmx`, `.pmd`, `.obj`, `.fbx`, `.gltf`, `.glb`, `.dae`, `.stl`, `.ply`, `.blend`, `.x3d`, `.zip` packs, and model folders as inputs; `.dff` and `.txd` for inspection
+- **3D Interchange (`--mesh-convert`)**: `.obj`, `.fbx`, `.glb`, `.gltf`, `.dae`, `.stl`, `.ply`, `.abc`, `.usd`, `.usda`, `.usdc`, `.usdz`, `.x3d`, `.wrl`, `.blend`, `.pmx`, `.pmd` to `.glb`, `.gltf`, `.fbx`, `.obj`, `.stl`, `.ply`, `.dae`, `.usdz`, or `.abc`
+- **Documents & Files**: Documents (`md`, `html`, `txt`, `rst`, `rtf`, `docx`, `odt`, `epub`, `pdf`), Data (`csv`, `tsv`, `json`, `jsonl`, `xml`, `toml`, `yaml`, `xlsx`, `sqlite`), Archives (`zip`, `tar`, `tar.gz`, `tar.bz2`, `tar.xz`, `tar.zst`, `7z`), Fonts (`ttf`, `otf`, `woff`, `woff2`)
+
+### Universal Documents & Files
+| Family | Formats | Backend |
+| :--- | :--- | :--- |
+| **Documents** | `md`, `html`, `txt`, `docx`, `pdf` (built in); `rst`, `rtf`, `odt`, `epub` (auto-detected Pandoc / LibreOffice) | Built-in converters plus optional Pandoc and LibreOffice |
+| **Data** | `csv`, `tsv`, `json`, `jsonl`, `xml`, `toml`, `yaml`, `xlsx`, `sqlite` | Built-in Python converters (`yaml` and `openpyxl` optional for YAML and XLSX) |
+| **Archives** | `zip`, `tar`, `tar.gz`, `tar.bz2`, `tar.xz`, `tar.zst`, `7z` | Built-in with zip-slip path traversal and decompression ratio guards; `7z` and `tar.zst` need optional `py7zr` / `zstandard` |
+| **Fonts** | `ttf`, `otf`, `woff`, `woff2` | Optional `fontTools` and `brotli` |
+
+### RenderWare Targets
+| Preset | Target | RenderWare version / platform | Default combined `.dff` + `.txd` budget |
+| :--- | :--- | :--- | :--- |
+| `gtasa` | GTA: San Andreas | 3.6.0.3 / D3D9 | 3.2 MB |
+| `gtavc` | GTA: Vice City | 3.4.0.3 / D3D8 | 3.2 MB |
+| `gta3` | GTA III | 3.3.0.2 / D3D8 | 3.2 MB |
+| `rw36` | Generic RenderWare 3.6 | 3.6.0.3 / D3D9 | 8.0 MB |
+| `samp_skin` | GTA SA / SA-MP Ped Skin | 3.6.0.3 / D3D9, rigged | 8.0 MB |
 
 ---
 
@@ -188,11 +221,37 @@ uv run janeconverter --source "https://example.com/media" --format mp3
 uv run janeconverter --flp-inspect "project.flp"
 uv run janeconverter --flp-downgrade "project.flp" --flp-target 21.2.3 --flp-build 4004
 
+# Ableton Live project inspection / migration CLI
+uv run janeconverter --als-inspect "project.als"
+uv run janeconverter --als-migrate "project.als" --als-target 11
+
+# RenderWare 3D conversion / inspection CLI
+uv run janeconverter --rw-blender-detect
+uv run janeconverter --rw-convert "model.pmx" --rw-output-dir rw_out --rw-preset gtasa
+uv run janeconverter --rw-inspect "model.dff"
+
+# Pro video, HDR, streams, subtitles and transforms
+uv run janeconverter --source "input.mov" --format mp4 --video-codec hevc --color-depth 10bit --hdr-mode preserve
+uv run janeconverter --source "input.mkv" --format mp4 --video-codec h264 --hdr-mode tonemap-sdr
+uv run janeconverter --probe-streams "input.mkv"
+uv run janeconverter --source "input.mkv" --format mkv --audio-tracks all --audio-channels preserve --subtitle-mode copy
+
+# Next-gen images, resize and metadata stripping
+uv run janeconverter --source "photo.png" --format avif --bitrate best --image-resize 1920x1080:fit --strip-metadata
+
+# General 3D interchange and universal documents/files
+uv run janeconverter --mesh-convert "model.obj" --mesh-format glb --mesh-decimate 0.5
+uv run janeconverter --universal-convert "notes.md" --to pdf
+uv run janeconverter --universal-convert "data.csv" --to json
+uv run janeconverter --universal-detect
+
 # Run test suites
 uv run --locked pytest tests/ -v
 cd desktop-ui && npm test -- --run
 cargo test --manifest-path desktop-ui/src-tauri/Cargo.toml
 ```
+
+RenderWare CLI also supports `--rw-batch`, `--rw-max-size-mb`, `--rw-verify-preview`, `--rw-blender-path`, and `--rw-setup-addons`. Phase 2 transform flags include `--fps`, `--crop`, `--rotate`, `--deinterlace`, `--watermark`, `--watermark-pos`, `--custom-vf`, `--custom-af`, and `--concat`. Image controls include `--image-capabilities`, `--image-lossless`, `--image-resize`, `--strip-metadata`, `--max-image-mp`, and `--max-frames`.
 
 See [packaging/REBUILD.md](packaging/REBUILD.md) for instructions on compiling standalone binaries and packaging release artifacts.
 

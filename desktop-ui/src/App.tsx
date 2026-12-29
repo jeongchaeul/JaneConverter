@@ -45,7 +45,20 @@ const defaultSettings: ConverterSettings = {
   playlistMode: "linear",
   concurrency: 1,
   audioBitrate: "original",
+  videoCodec: "auto",
+  colorDepth: "auto",
+  hdrMode: "auto",
   enablePerformanceMonitor: false,
+  audioTracks: "default",
+  audioChannels: "preserve",
+  subtitleMode: "auto",
+  fps: "",
+  rotate: "none",
+  deinterlace: "off",
+  crop: "",
+  imageLossless: false,
+  imageResize: "",
+  stripMetadata: false,
 };
 
 const HISTORY_STORAGE_KEY = "janeconverter.conversionHistory";
@@ -139,7 +152,10 @@ function describeOutputFormatAndQuality(
     const aBitrate = effectiveSettings.audioBitrate && effectiveSettings.audioBitrate !== "original" ? ` • ${effectiveSettings.audioBitrate}` : "";
     return { formatLabel, qualityLabel: `${vBitrate} • ${res}${aBitrate}` };
   }
-  const khz = `${(effectiveSettings.sampleRate / 1000).toFixed(1).replace(/\.0$/, "")}kHz`;
+  const khz =
+    effectiveSettings.sampleRate === 0
+      ? "Original SR"
+      : `${(effectiveSettings.sampleRate / 1000).toFixed(1).replace(/\.0$/, "")}kHz`;
   return { formatLabel, qualityLabel: `${effectiveSettings.bitrate} • ${khz}` };
 }
 
@@ -1173,7 +1189,28 @@ export default function App() {
       setPaused(false);
       setProgress(0.02);
       setStatus("Starting conversion...");
-      const nextJob = await bridge.startConversion({ ...effectiveSettings, source, playlistIndexes, browserSession, browserCapturePath: !normalizedSource ? selectedCapture?.path : undefined, facebookCaptureId, socialCaptureId });
+      const nextJob = await bridge.startConversion({
+        ...effectiveSettings,
+        videoCodec: effectiveSettings.videoCodec ?? "auto",
+        colorDepth: effectiveSettings.colorDepth ?? "auto",
+        hdrMode: effectiveSettings.hdrMode ?? "auto",
+        audioTracks: effectiveSettings.audioTracks ?? "default",
+        audioChannels: effectiveSettings.audioChannels ?? "preserve",
+        subtitleMode: effectiveSettings.subtitleMode ?? "auto",
+        fps: effectiveSettings.fps ?? "",
+        rotate: effectiveSettings.rotate ?? "none",
+        deinterlace: effectiveSettings.deinterlace ?? "off",
+        crop: effectiveSettings.crop ?? "",
+        imageLossless: effectiveSettings.imageLossless ?? false,
+        imageResize: effectiveSettings.imageResize ?? "",
+        stripMetadata: effectiveSettings.stripMetadata ?? false,
+        source,
+        playlistIndexes,
+        browserSession,
+        browserCapturePath: !normalizedSource ? selectedCapture?.path : undefined,
+        facebookCaptureId,
+        socialCaptureId,
+      });
       activeJobRef.current = nextJob;
       setJobId(nextJob);
       setIsStartingConversion(false);

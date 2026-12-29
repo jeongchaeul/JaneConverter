@@ -19,7 +19,7 @@ import {
   Wand2,
   X,
 } from "lucide-react";
-import type { RwAddonSetupResult, RwBlenderInfo, RwConvertResult, RwInspectResult } from "../bridge";
+import type { Mesh3dConvertResult, RwAddonSetupResult, RwBlenderInfo, RwConvertResult, RwInspectResult } from "../bridge";
 import { bridge } from "../bridge";
 import {
   RENDERWARE_FILE_EXTENSIONS,
@@ -90,6 +90,52 @@ const DEFAULT_MAX_SIZE_MB =
  * the archive, which is the easiest way to keep textures together.
  */
 const MODEL_EXTENSIONS: readonly string[] = [...RENDERWARE_MODEL_EXTENSIONS, "zip"];
+
+/**
+ * Source shapes accepted by the General 3D interchange panel. It matches the
+ * engine's `SUPPORTED_3D_INPUT_FORMATS` set, including USD/ABC and the MMD
+ * formats the RenderWare flow already handles.
+ */
+const INTERCHANGE_MODEL_EXTENSIONS: readonly string[] = [
+  "obj",
+  "fbx",
+  "glb",
+  "gltf",
+  "dae",
+  "stl",
+  "ply",
+  "abc",
+  "usd",
+  "usdz",
+  "blend",
+  "pmx",
+  "pmd",
+];
+
+/** Formats the pure-Python native fast path can read and write. */
+const INTERCHANGE_NATIVE_FORMATS: readonly string[] = ["obj", "stl", "ply", "glb"];
+
+interface InterchangeTargetFormat {
+  id: string;
+  label: string;
+  native: boolean;
+}
+
+const INTERCHANGE_TARGET_FORMATS: InterchangeTargetFormat[] = [
+  { id: "glb", label: "GLB", native: true },
+  { id: "gltf", label: "GLTF", native: false },
+  { id: "fbx", label: "FBX", native: false },
+  { id: "obj", label: "OBJ", native: true },
+  { id: "stl", label: "STL", native: true },
+  { id: "ply", label: "PLY", native: true },
+  { id: "dae", label: "DAE", native: false },
+  { id: "usdz", label: "USDZ", native: false },
+  { id: "abc", label: "ABC", native: false },
+];
+
+function interchangeFilterList(): string {
+  return INTERCHANGE_MODEL_EXTENSIONS.map((ext) => `.${ext}`).join(", ");
+}
 
 const UNKNOWN_BLENDER: RwBlenderInfo = {
   available: false,
@@ -170,7 +216,7 @@ function rwFilterList(): string {
 }
 
 export function RenderWareConverterView({ onStatus, initialFilePath }: RenderWareConverterViewProps) {
-  const [mode, setMode] = useState<"convert" | "inspect">("convert");
+  const [mode, setMode] = useState<"convert" | "inspect" | "interchange">("convert");
 
   // Convert 3D -> DFF/TXD
   const [modelPath, setModelPath] = useState<string>("");
@@ -207,6 +253,19 @@ export function RenderWareConverterView({ onStatus, initialFilePath }: RenderWar
   const [inspecting, setInspecting] = useState<boolean>(false);
   const [isInspectDragOver, setIsInspectDragOver] = useState<boolean>(false);
   const rwInputRef = useRef<HTMLInputElement>(null);
+
+  // General 3D interchange (mesh3d): converts between 3D formats directly.
+  const [interchangePath, setInterchangePath] = useState<string>("");
+  const [interchangeFormat, setInterchangeFormat] = useState<string>("glb");
+  const [interchangeDecimateEnabled, setInterchangeDecimateEnabled] = useState<boolean>(false);
+  const [interchangeDecimateRatio, setInterchangeDecimateRatio] = useState<string>("0.5");
+  const [interchangePackTextures, setInterchangePackTextures] = useState<boolean>(false);
+  const [interchangeOutputDir, setInterchangeOutputDir] = useState<string>("");
+  const [interchangeConverting, setInterchangeConverting] = useState<boolean>(false);
+  const [interchangeResult, setInterchangeResult] = useState<Mesh3dConvertResult | null>(null);
+  const [interchangeError, setInterchangeError] = useState<string | null>(null);
+  const [isInterchangeDragOver, setIsInterchangeDragOver] = useState<boolean>(false);
+  const interchangeInputRef = useRef<HTMLInputElement>(null);
 
   const [copiedPath, setCopiedPath] = useState<string>("");
   const copiedTimerRef = useRef<number | null>(null);
@@ -739,6 +798,104 @@ export function RenderWareConverterView({ onStatus, initialFilePath }: RenderWar
     }
   }
 
+  async function handleBrowseInterchange() {
+    try {
+      const selected = await bridge.choose3dModelFile();
+      if (!selected) return;
+      setInterchangePath(selected);
+      setInterchangeResult(null);
+      setInterchangeError(null);
+      onStatus(`Loaded 3D model: ${baseName(selected)}`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      onStatus(`Could not open the model picker: ${msg}`);
+    }
+  }
+
+  async function handleChooseInterchangeOutputDir() {
+    try {
+      const selected = await bridge.chooseFolder();
+      if (selected && isMountedRef.current) {
+        setInterchangeOutputDir(selected);
+        onStatus(`Interchange output folder: ${selected}`);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      onStatus(`Could not open the output folder picker: ${msg}`);
+    }
+  }
+
+  function handleInterchangeDragOver(event: DragEvent<HTMLDivElement>) {
+    event.preventDefault();
+    setIsInterchangeDragOver(true);
+  }
+
+  function handleInterchangeDragLeave(event: DragEvent<HTMLDivElement>) {
+    event.preventDefault();
+    setIsInterchangeDragOver(false);
+  }
+
+  function handleInterchangeDrop(event: DragEvent<HTMLDivElement>) {
+    event.preventDefault();
+    setIsInterchangeDragOver(false);
+    const file = event.dataTransfer?.files && event.dataTransfer.files[0];
+    if (!file) return;
+    const path = (file as unknown as { path?: string }).path || file.name;
+    const extension = pathExtension(path);
+    if (!extension || !INTERCHANGE_MODEL_EXTENSIONS.includes(extension)) {
+      onStatus(`Please drop a 3D model (${interchangeFilterList()}).`);
+      return;
+    }
+    setInterchangePath(path);
+    setInterchangeResult(null);
+    setInterchangeError(null);
+    onStatus(`Loaded 3D model: ${baseName(path)}`);
+  }
+
+  async function handleInterchangeConvert() {
+    const clean = interchangePath.trim();
+    if (!clean) {
+      setInterchangeError("Choose a 3D model file first.");
+      return;
+    }
+
+    setInterchangeConverting(true);
+    setInterchangeResult(null);
+    setInterchangeError(null);
+
+    try {
+      const parsedRatio = Number.parseFloat(interchangeDecimateRatio.replace(",", "."));
+      const ratio = interchangeDecimateEnabled
+        ? Math.min(1, Math.max(0.05, Number.isFinite(parsedRatio) ? parsedRatio : 0.5))
+        : undefined;
+      const result = await bridge.mesh3dConvert(
+        clean,
+        interchangeFormat,
+        interchangeOutputDir.trim() || undefined,
+        ratio,
+        interchangePackTextures,
+        customBlenderPath.trim() || undefined,
+      );
+      if (!isMountedRef.current) return;
+      setInterchangeResult(result);
+      if (result.success) {
+        onStatus(
+          `Converted ${baseName(clean)} to ${result.targetFormat.toUpperCase()}: ${formatCount(result.triangleCount)} triangles.`,
+        );
+      } else {
+        setInterchangeError(result.error || "The 3D interchange conversion did not complete.");
+        onStatus("3D interchange conversion failed.");
+      }
+    } catch (err) {
+      if (!isMountedRef.current) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      setInterchangeError(msg);
+      onStatus(`3D interchange conversion error: ${msg}`);
+    } finally {
+      if (isMountedRef.current) setInterchangeConverting(false);
+    }
+  }
+
   const activePreset =
     RENDERWARE_PRESETS.find((preset) => preset.id === presetId) ?? RENDERWARE_PRESETS[0];
 
@@ -829,6 +986,15 @@ export function RenderWareConverterView({ onStatus, initialFilePath }: RenderWar
   }
 
   const blenderReady = Boolean(blender?.available);
+  const interchangeTarget =
+    INTERCHANGE_TARGET_FORMATS.find((format) => format.id === interchangeFormat) ??
+    INTERCHANGE_TARGET_FORMATS[0];
+  const interchangeSourceExtension = pathExtension(interchangePath);
+  const interchangeNativeFastPath =
+    INTERCHANGE_NATIVE_FORMATS.includes(interchangeSourceExtension) &&
+    INTERCHANGE_NATIVE_FORMATS.includes(interchangeFormat) &&
+    !interchangeDecimateEnabled &&
+    !interchangePackTextures;
   const addonsInstalled = Boolean(blender?.mmdTools && blender?.dragonff);
   const resultPresetLabel =
     RENDERWARE_PRESETS.find((preset) => preset.id === convertResult?.preset)?.label ?? null;
@@ -1081,6 +1247,18 @@ export function RenderWareConverterView({ onStatus, initialFilePath }: RenderWar
         >
           <Layers size={13} className={mode === "inspect" ? "text-violet-300" : "text-zinc-500"} />
           Inspect existing DFF / TXD
+        </button>
+        <button
+          type="button"
+          aria-pressed={mode === "interchange"}
+          onClick={() => setMode("interchange")}
+          className={
+            "inline-flex items-center gap-2 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors " +
+            (mode === "interchange" ? "bg-white/[0.09] text-white" : "text-zinc-500 hover:text-zinc-300")
+          }
+        >
+          <RefreshCw size={13} className={mode === "interchange" ? "text-emerald-300" : "text-zinc-500"} />
+          General 3D Interchange
         </button>
       </div>
 
@@ -1726,6 +1904,363 @@ export function RenderWareConverterView({ onStatus, initialFilePath }: RenderWar
                     <span className="break-all">{convertResult.error}</span>
                   </div>
                 )}
+            </div>
+          )}
+        </div>
+      ) : mode === "interchange" ? (
+        <div className="space-y-4">
+          {/* Interchange dropzone */}
+          <div
+            onDragOver={handleInterchangeDragOver}
+            onDragLeave={handleInterchangeDragLeave}
+            onDrop={handleInterchangeDrop}
+            className={`panel relative overflow-hidden transition-all duration-200 ${
+              isInterchangeDragOver
+                ? "border-emerald-500/50 bg-emerald-500/[0.05] shadow-[0_0_24px_rgba(16,185,129,0.15)] ring-1 ring-emerald-500/40"
+                : "hover:border-white/[0.14]"
+            } p-6 text-center`}
+          >
+            <input
+              ref={interchangeInputRef}
+              type="file"
+              accept={INTERCHANGE_MODEL_EXTENSIONS.map((ext) => `.${ext}`).join(",")}
+              className="hidden"
+              onChange={(event) => {
+                const file = event.target.files && event.target.files[0];
+                if (!file) return;
+                const path = (file as unknown as { path?: string }).path || file.name;
+                setInterchangePath(path);
+                setInterchangeResult(null);
+                setInterchangeError(null);
+                onStatus(`Loaded 3D model: ${baseName(path)}`);
+              }}
+            />
+
+            <div className="mx-auto flex size-12 items-center justify-center rounded-xl border border-white/[0.08] bg-white/[0.03]">
+              <RefreshCw size={22} className="text-emerald-300/80" />
+            </div>
+
+            <h3 className="mt-3 text-sm font-medium text-white">
+              {interchangePath ? "Loaded 3D model" : "Drop a 3D model for interchange"}
+            </h3>
+            <p className="mx-auto mt-1 max-w-lg break-all text-xs leading-relaxed text-zinc-500">
+              {interchangePath
+                ? interchangePath
+                : `Converts between 3D formats (${interchangeFilterList()}) without the RenderWare budget step.`}
+            </p>
+
+            <div className="mt-4 flex flex-wrap items-center justify-center gap-2.5">
+              <button
+                type="button"
+                onClick={() => void handleBrowseInterchange()}
+                className="subtle-button flex items-center gap-2 px-3.5 py-1.5 text-xs font-medium"
+              >
+                <FolderOpen size={13} className="text-zinc-400" />
+                Browse 3D model
+              </button>
+              {interchangePath && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setInterchangePath("");
+                    setInterchangeResult(null);
+                    setInterchangeError(null);
+                    onStatus("Cleared the selected 3D model.");
+                  }}
+                  className="subtle-button px-3 py-1.5 text-xs text-zinc-400"
+                >
+                  Clear
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Target format + options */}
+          <div className="panel space-y-3 p-5">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.06] pb-3">
+              <div>
+                <div className="mono-label">General 3D interchange</div>
+                <h4 className="mt-1 text-sm font-semibold text-white">
+                  Convert to {interchangeTarget.label}
+                </h4>
+                <p className="mt-0.5 text-[11px] text-zinc-500">
+                  {interchangeNativeFastPath
+                    ? "Native fast path: converts in milliseconds with no Blender wait."
+                    : "Runs inside headless Blender."}
+                </p>
+              </div>
+              <span className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-xs font-medium text-emerald-300">
+                .{interchangeFormat}
+              </span>
+            </div>
+
+            <div className="space-y-1.5">
+              <div className="flex items-center gap-1.5 text-[11px] font-medium text-zinc-400">
+                <Layers size={11} className="text-zinc-500" />
+                Target format
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {INTERCHANGE_TARGET_FORMATS.map((format) => {
+                  const selected = format.id === interchangeFormat;
+                  return (
+                    <button
+                      key={format.id}
+                      type="button"
+                      aria-pressed={selected}
+                      data-format={format.id}
+                      onClick={() => {
+                        setInterchangeFormat(format.id);
+                        setInterchangeResult(null);
+                        setInterchangeError(null);
+                        onStatus(`Target format set to ${format.label}.`);
+                      }}
+                      className={
+                        "flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-semibold transition-colors " +
+                        (selected
+                          ? "border-emerald-500/50 bg-emerald-500/[0.12] text-white"
+                          : "border-white/[0.08] bg-white/[0.025] text-zinc-400 hover:border-white/[0.16] hover:text-zinc-200")
+                      }
+                    >
+                      {format.label}
+                      {format.native && (
+                        <span className="rounded border border-emerald-500/25 bg-emerald-500/10 px-1 py-0.5 text-[9px] font-medium text-emerald-300">
+                          Native
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+              <p className="text-[10px] leading-relaxed text-zinc-500">
+                OBJ, STL, PLY and GLB run natively with zero Blender wait when decimation and texture
+                packing are off.
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+              <div className="space-y-1.5">
+                <label className="flex items-center gap-1.5 text-[11px] font-medium text-zinc-400">
+                  <Sliders size={11} className="text-zinc-500" />
+                  Decimation
+                </label>
+                <label className="field flex cursor-pointer items-center gap-2.5 p-2 transition-all hover:border-white/[0.14]">
+                  <input
+                    type="checkbox"
+                    checked={interchangeDecimateEnabled}
+                    onChange={(event) => setInterchangeDecimateEnabled(event.target.checked)}
+                    className="size-4 rounded border-white/20 bg-black/40 text-emerald-400 focus:ring-emerald-400"
+                  />
+                  <span className="text-xs font-medium text-white">Decimate mesh</span>
+                </label>
+                <input
+                  type="number"
+                  step="0.05"
+                  min="0.05"
+                  max="1"
+                  disabled={!interchangeDecimateEnabled}
+                  value={interchangeDecimateRatio}
+                  onChange={(event) => setInterchangeDecimateRatio(event.target.value)}
+                  aria-label="Decimation ratio"
+                  className="field w-full px-3 py-1.5 text-xs font-medium disabled:opacity-50"
+                />
+                <span className="text-[10px] text-zinc-500">
+                  Ratio 0.05 to 1.0 (1.0 keeps every triangle). Uses Blender.
+                </span>
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-[11px] font-medium text-zinc-400">Textures</label>
+                <label className="field flex cursor-pointer items-center gap-2.5 p-2 transition-all hover:border-white/[0.14]">
+                  <input
+                    type="checkbox"
+                    checked={interchangePackTextures}
+                    onChange={(event) => setInterchangePackTextures(event.target.checked)}
+                    className="size-4 rounded border-white/20 bg-black/40 text-emerald-400 focus:ring-emerald-400"
+                  />
+                  <span className="text-xs font-medium text-white">Pack textures</span>
+                </label>
+                <span className="text-[10px] text-zinc-500">
+                  Embeds and copies textures through Blender.
+                </span>
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-[11px] font-medium text-zinc-400">
+                  Output folder (optional)
+                </label>
+                <input
+                  type="text"
+                  value={interchangeOutputDir}
+                  readOnly
+                  placeholder="Leave blank to write beside the source"
+                  className="field w-full px-3 py-1.5 text-xs font-medium"
+                />
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleChooseInterchangeOutputDir()}
+                    className="subtle-button flex items-center gap-1.5 px-2.5 py-1 text-[11px]"
+                  >
+                    <FolderOpen size={11} />
+                    Choose output folder
+                  </button>
+                  {interchangeOutputDir && (
+                    <button
+                      type="button"
+                      onClick={() => setInterchangeOutputDir("")}
+                      className="subtle-button px-2.5 py-1 text-[11px] text-zinc-400"
+                    >
+                      Clear output
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {interchangeError && (
+              <div className="flex items-center gap-3 rounded-xl border border-rose-500/30 bg-rose-500/10 p-3.5 text-xs text-rose-300">
+                <AlertCircle size={15} className="shrink-0 text-rose-400" />
+                <span className="break-all">{interchangeError}</span>
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/[0.06] pt-3">
+              <div className="text-[11px] text-zinc-500">
+                {interchangeNativeFastPath
+                  ? "Native fast path selected: no Blender process is started."
+                  : "Blender handles this combination; heavy meshes can take a minute or two."}
+              </div>
+              <button
+                type="button"
+                disabled={interchangeConverting || !interchangePath.trim()}
+                onClick={() => void handleInterchangeConvert()}
+                className="primary-button flex items-center gap-2 px-4 py-2 text-xs font-semibold disabled:opacity-50"
+              >
+                {interchangeConverting ? (
+                  <>
+                    <LoaderCircle size={14} className="animate-spin" />
+                    Converting mesh...
+                  </>
+                ) : (
+                  <>
+                    <RefreshCw size={13} />
+                    Convert to {interchangeTarget.label}
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+
+          {/* Interchange outcome */}
+          {interchangeResult && (
+            <div
+              className={`animate-fade-in panel p-5 ${
+                interchangeResult.success
+                  ? "border-emerald-500/25 bg-emerald-500/[0.04]"
+                  : "border-rose-500/25 bg-rose-500/[0.04]"
+              }`}
+            >
+              <div className="flex flex-wrap items-start justify-between gap-3 border-b border-white/[0.06] pb-3">
+                <div className="flex items-start gap-3">
+                  <div
+                    className={`flex size-9 shrink-0 items-center justify-center rounded-xl ${
+                      interchangeResult.success
+                        ? "bg-emerald-500/15 text-emerald-400"
+                        : "bg-rose-500/15 text-rose-400"
+                    }`}
+                  >
+                    {interchangeResult.success ? <CheckCircle2 size={18} /> : <AlertTriangle size={18} />}
+                  </div>
+                  <div>
+                    <h4 className="text-sm font-semibold text-white">
+                      {interchangeResult.success ? "3D mesh written" : "Conversion did not complete"}
+                    </h4>
+                    <p className="mt-0.5 text-xs text-zinc-400">
+                      {formatCount(interchangeResult.triangleCount)} triangles
+                      {" · "}
+                      {formatCount(interchangeResult.vertexCount)} vertices
+                      {" · "}
+                      {formatBytes(interchangeResult.outputSizeBytes)}
+                    </p>
+                  </div>
+                </div>
+                <span
+                  className={
+                    "rounded-lg border px-2.5 py-1 text-xs font-medium " +
+                    (interchangeResult.backend === "native"
+                      ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+                      : "border-cyan-500/30 bg-cyan-500/10 text-cyan-300")
+                  }
+                >
+                  {interchangeResult.backend === "native" ? "Native fast path" : "Blender"}
+                </span>
+              </div>
+
+              <div className="mt-3 rounded-xl border border-white/[0.06] bg-black/20 p-3.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-white">
+                    .{interchangeResult.targetFormat || interchangeFormat} output
+                  </span>
+                  <span className="text-xs font-semibold text-emerald-200">
+                    {formatBytes(interchangeResult.outputSizeBytes)}
+                  </span>
+                </div>
+                <div className="mt-2 break-all font-mono text-[11px] text-zinc-400">
+                  {interchangeResult.outputPath || "Not written"}
+                </div>
+                <div className="mt-2 flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={!interchangeResult.outputPath}
+                    onClick={() => handleCopyPath(interchangeResult.outputPath)}
+                    className="subtle-button flex items-center gap-1.5 px-2.5 py-1 text-[11px] disabled:opacity-40"
+                  >
+                    {copiedPath === interchangeResult.outputPath ? (
+                      <Check size={11} className="text-emerald-400" />
+                    ) : (
+                      <Copy size={11} />
+                    )}
+                    {copiedPath === interchangeResult.outputPath ? "Copied" : "Copy Path"}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!interchangeResult.outputPath}
+                    onClick={() => void handleOpenFolder(interchangeResult.outputPath)}
+                    className="subtle-button flex items-center gap-1.5 px-2.5 py-1 text-[11px] disabled:opacity-40"
+                  >
+                    <FolderOpen size={11} />
+                    Open Folder
+                  </button>
+                </div>
+              </div>
+
+              <div className="mt-3 grid grid-cols-2 gap-2.5 sm:grid-cols-3">
+                <div className="rounded-xl border border-white/[0.06] bg-black/20 p-3">
+                  <div className="text-[11px] text-zinc-500">Triangles</div>
+                  <div className="mt-1 text-sm font-semibold text-white">
+                    {formatCount(interchangeResult.triangleCount)}
+                  </div>
+                </div>
+                <div className="rounded-xl border border-white/[0.06] bg-black/20 p-3">
+                  <div className="text-[11px] text-zinc-500">Vertices</div>
+                  <div className="mt-1 text-sm font-semibold text-white">
+                    {formatCount(interchangeResult.vertexCount)}
+                  </div>
+                </div>
+                <div className="rounded-xl border border-white/[0.06] bg-black/20 p-3">
+                  <div className="text-[11px] text-zinc-500">Output size</div>
+                  <div className="mt-1 text-sm font-semibold text-white">
+                    {formatBytes(interchangeResult.outputSizeBytes)}
+                  </div>
+                </div>
+              </div>
+
+              {interchangeResult.error && (
+                <div className="mt-3 flex items-center gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-[11px] text-rose-300">
+                  <AlertCircle size={13} className="shrink-0 text-rose-400" />
+                  <span className="break-all">{interchangeResult.error}</span>
+                </div>
+              )}
             </div>
           )}
         </div>

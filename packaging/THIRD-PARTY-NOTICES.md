@@ -75,3 +75,27 @@ Used within bundled FFmpeg via the `aresample` audio filter to deliver 64-bit fl
 - **Requests:** Apache License 2.0 (Copyright © Kenneth Reitz and contributors)
 - **psutil:** BSD 3-Clause License (Copyright © Jay Loden, Dave Daeschler, Giampaolo Rodola)
 - **packaging:** Apache License 2.0 / BSD 2-Clause (Copyright © Donald Stufft and individual contributors)
+
+---
+
+## 7. Optional External Runtime Integrations and Python Plugins
+
+None of the GPL or AGPL tools and optional plugins listed in this section are bundled in the default JaneConverter installer or frozen engine. They are external, opt-in integrations that are only used when a user installs them separately or points JaneConverter at an existing installation.
+
+### Optional external runtimes (not bundled)
+
+- **Blender:** GNU General Public License (GPL) v2.0+ (<https://www.blender.org/>). Used only when an installed Blender executable is auto-detected on the machine, or when a user provides its path, for RenderWare and General 3D interchange operations that need Blender operators.
+- **Pandoc:** GNU General Public License (GPL) v2.0+ (<https://pandoc.org/>). Used only when a user-installed Pandoc executable is auto-detected for optional document and ebook conversions. Pure-Python stdlib paths cover the default document workflows without it.
+- **LibreOffice:** Mozilla Public License (MPL) v2.0 (<https://www.libreoffice.org/>). Used only when a user-installed LibreOffice executable is auto-detected for optional office document conversions.
+
+### Optional user-installed Python plugins (not bundled)
+
+These permissive-licensed packages extend capability when installed by the user in their own environment. JaneConverter capability-probes for them at runtime and degrades cleanly when they are absent.
+
+- **pillow-heif:** BSD 3-Clause License (<https://github.com/bigcat88/pillow_heif>), HEIC/HEIF encode and decode.
+- **pillow-jxl-plugin:** BSD 3-Clause License (<https://github.com/Isotr0py/pillow-jxl-plugin>), JPEG XL encode and decode.
+- **rawpy:** MIT License (<https://github.com/letmaik/rawpy>), camera RAW decoding through LibRaw.
+- **fontTools:** MIT License (<https://github.com/fonttools/fonttools>), font inspection and TTF/OTF/WOFF/WOFF2 handling.
+- **brotli:** MIT License (<https://github.com/google/brotli>), WOFF2 compression and decompression support alongside fontTools.
+- **py7zr:** LGPL v2.1+ (<https://github.com/miurahr/py7zr>), optional `.7z` archive support.
+- **zstandard:** BSD 3-Clause License (<https://github.com/indygreg/python-zstandard>), optional zstd-compressed tar and archive support.

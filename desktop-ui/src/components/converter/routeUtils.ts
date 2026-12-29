@@ -49,6 +49,143 @@ export function isRenderWareDropPath(value: string): boolean {
   return is3dModelPath(value) || isRenderWarePath(value);
 }
 
+export type UniversalFamily = "documents" | "data" | "archives" | "fonts";
+
+/** Every source extension the Documents & Files picker and dropzone accept. */
+export const UNIVERSAL_FILE_EXTENSIONS = [
+  "md",
+  "html",
+  "txt",
+  "rst",
+  "rtf",
+  "docx",
+  "odt",
+  "epub",
+  "pdf",
+  "doc",
+  "pptx",
+  "ppt",
+  "csv",
+  "tsv",
+  "json",
+  "jsonl",
+  "yaml",
+  "yml",
+  "toml",
+  "xml",
+  "xlsx",
+  "sqlite",
+  "db",
+  "zip",
+  "tar",
+  "gz",
+  "bz2",
+  "xz",
+  "tgz",
+  "tbz2",
+  "txz",
+  "zst",
+  "7z",
+  "ttf",
+  "otf",
+  "woff",
+  "woff2",
+] as const;
+
+/**
+ * Extensions that auto-route from the main media dropzone into Documents &
+ * Files. `.zip` is intentionally excluded here: a zip pack dropped in a 3D /
+ * RenderWare context is a model source, not an archive conversion, so the
+ * ambiguous container stays opt-in through the Documents & Files tab itself.
+ */
+const UNIVERSAL_DROP_EXTENSIONS = [
+  "pdf",
+  "docx",
+  "doc",
+  "odt",
+  "epub",
+  "rtf",
+  "rst",
+  "md",
+  "pptx",
+  "ppt",
+  "csv",
+  "tsv",
+  "xlsx",
+  "json",
+  "jsonl",
+  "yaml",
+  "yml",
+  "toml",
+  "xml",
+  "sqlite",
+  "7z",
+  "tar",
+  "tgz",
+  "tbz2",
+  "txz",
+  "ttf",
+  "otf",
+  "woff",
+  "woff2",
+] as const;
+
+const UNIVERSAL_FAMILY_BY_EXTENSION: Record<string, UniversalFamily> = {
+  md: "documents",
+  html: "documents",
+  txt: "documents",
+  rst: "documents",
+  rtf: "documents",
+  docx: "documents",
+  odt: "documents",
+  epub: "documents",
+  pdf: "documents",
+  doc: "documents",
+  pptx: "documents",
+  ppt: "documents",
+  csv: "data",
+  tsv: "data",
+  json: "data",
+  jsonl: "data",
+  yaml: "data",
+  yml: "data",
+  toml: "data",
+  xml: "data",
+  xlsx: "data",
+  sqlite: "data",
+  db: "data",
+  zip: "archives",
+  tar: "archives",
+  gz: "archives",
+  bz2: "archives",
+  xz: "archives",
+  tgz: "archives",
+  tbz2: "archives",
+  txz: "archives",
+  zst: "archives",
+  "7z": "archives",
+  ttf: "fonts",
+  otf: "fonts",
+  woff: "fonts",
+  woff2: "fonts",
+};
+
+/**
+ * Resolves the universal family a path belongs to. Compound archives such as
+ * `pack.tar.gz` resolve through their final extension (`gz`), which already
+ * maps to the archives family.
+ */
+export function detectUniversalFamilyFromPath(value: string): UniversalFamily | null {
+  const extension = pathExtension(value);
+  if (!extension) return null;
+  return UNIVERSAL_FAMILY_BY_EXTENSION[extension] ?? null;
+}
+
+/** True when a dropped path should auto-route to the Documents & Files tab. */
+export function isUniversalDropPath(value: string): boolean {
+  return (UNIVERSAL_DROP_EXTENSIONS as readonly string[]).includes(pathExtension(value));
+}
+
 export function isEphemeralStoryUrl(value: string): boolean {
   try {
     const url = new URL(value.trim());

@@ -2,6 +2,7 @@ import {
   Wand2,
   ShieldCheck,
   FileVideo,
+  Film,
   Clapperboard,
   FileImage,
   Music2,
@@ -16,6 +17,24 @@ import {
   videoAudioBitrateLabel,
   imageQualityLabel,
   resolutionLabel,
+  videoCodecsForFormat,
+  videoCodecLabel,
+  colorDepths,
+  colorDepthLabel,
+  hdrModes,
+  hdrModeLabel,
+  sampleRateOptions,
+  sampleRateLabel,
+  audioChannelsOptions,
+  audioChannelsLabel,
+  audioTracksOptions,
+  audioTracksLabel,
+  subtitleModeOptions,
+  subtitleModeLabel,
+  rotateOptions,
+  rotateLabel,
+  deinterlaceOptions,
+  deinterlaceLabel,
 } from "../../options";
 import type { ConverterSettings, RuntimeInfo, Category } from "../../bridge";
 
@@ -63,6 +82,7 @@ export function ParametersPanel({
   hardwareAccelerationDisabled,
 }: ParametersPanelProps) {
   const effectivePlaylistMode = settings.playlistMode ?? (activeCategory === "Image" ? "concurrent" : "linear");
+  const selectedQuality = qualities.includes(settings.bitrate) ? settings.bitrate : (qualities[0] ?? "");
   return (
     <section className="panel p-4">
       <div className="flex items-center justify-between gap-3">
@@ -107,6 +127,12 @@ export function ParametersPanel({
                 ? FileVideo
                 : preset.id === "studio-cinematic"
                 ? Clapperboard
+                : preset.id === "hevc-10bit"
+                ? Film
+                : preset.id === "prores-hq"
+                ? Clapperboard
+                : preset.id === "ffv1-lossless"
+                ? ShieldCheck
                 : preset.id === "lossless-image"
                 ? FileImage
                 : Music2;
@@ -230,7 +256,7 @@ export function ParametersPanel({
               <div className={`grid gap-2 ${isVideo ? "md:grid-cols-3" : isAudio ? "md:grid-cols-2" : "max-w-xs"}`}>
                 <SelectField
                   label={isVideo ? "Video quality" : isImage ? "Image quality" : "Audio bitrate / quality"}
-                  value={isImage ? "best" : settings.bitrate}
+                  value={selectedQuality}
                   values={qualities}
                   formatValue={(v) =>
                     isVideo
@@ -283,17 +309,186 @@ export function ParametersPanel({
                   <SelectField
                     label="Audio sample rate"
                     value={settings.sampleRate}
-                    values={[44100, 48000, 96000]}
+                    values={sampleRateOptions}
+                    formatValue={(v) => sampleRateLabel(v)}
                     onChange={(sampleRate) => update({ sampleRate: Number(sampleRate) })}
                     disabled={isSourceFormat}
                     hint={
                       isSourceFormat
                         ? "Source output keeps its original audio."
-                        : undefined
+                        : "Original preserves the source rate; up to 192 kHz for hi-res masters."
                     }
                   />
                 )}
               </div>
+              {(isAudio || isVideo) && (
+                <div className="mt-3">
+                  <div className="mb-2 text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
+                    Audio streams
+                  </div>
+                  <div className="grid gap-2 md:grid-cols-2">
+                    <SelectField
+                      label="Audio channels"
+                      value={settings.audioChannels ?? "preserve"}
+                      values={audioChannelsOptions}
+                      formatValue={(v) => audioChannelsLabel(String(v))}
+                      onChange={(audioChannels) => update({ audioChannels })}
+                      disabled={isSourceFormat}
+                      hint="Preserve surround layouts (5.1/7.1) or downmix to stereo or mono."
+                    />
+                    <SelectField
+                      label="Audio tracks"
+                      value={settings.audioTracks ?? "default"}
+                      values={audioTracksOptions}
+                      formatValue={(v) => audioTracksLabel(String(v))}
+                      onChange={(audioTracks) => update({ audioTracks })}
+                      disabled={isSourceFormat}
+                      hint="Keep only the default audio track or mux every track."
+                    />
+                  </div>
+                </div>
+              )}
+              {isVideo && !isSourceFormat && (
+                <div className="mt-3">
+                  <div className="mb-2 text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
+                    Subtitles &amp; transforms
+                  </div>
+                  <div className="grid gap-2 md:grid-cols-3">
+                    <SelectField
+                      label="Subtitles"
+                      value={settings.subtitleMode ?? "auto"}
+                      values={subtitleModeOptions}
+                      formatValue={(v) => subtitleModeLabel(String(v))}
+                      onChange={(subtitleMode) => update({ subtitleMode })}
+                      hint="Copy, convert, burn in, extract, or strip subtitle streams."
+                    />
+                    <SelectField
+                      label="Rotate / flip"
+                      value={settings.rotate ?? "none"}
+                      values={rotateOptions}
+                      formatValue={(v) => rotateLabel(String(v))}
+                      onChange={(rotate) => update({ rotate })}
+                      hint="Rotate or mirror the picture before encoding."
+                    />
+                    <SelectField
+                      label="Deinterlace"
+                      value={settings.deinterlace ?? "off"}
+                      values={deinterlaceOptions}
+                      formatValue={(v) => deinterlaceLabel(String(v))}
+                      onChange={(deinterlace) => update({ deinterlace })}
+                      hint="Remove interlacing artifacts from older footage."
+                    />
+                    <label className="block min-w-0">
+                      <span className="mb-2 block text-[11px] font-medium text-zinc-500">
+                        Frame rate (FPS)
+                      </span>
+                      <input
+                        type="text"
+                        aria-label="Frame rate (FPS)"
+                        placeholder="e.g. 23.976 or 60"
+                        value={settings.fps ?? ""}
+                        onChange={(e) => update({ fps: e.target.value })}
+                        className="field w-full px-3 py-2 text-sm text-zinc-200 placeholder:text-zinc-600"
+                      />
+                      <span className="mt-1.5 block text-[10px] leading-relaxed text-zinc-600">
+                        Leave blank to keep the source frame rate.
+                      </span>
+                    </label>
+                    <label className="block min-w-0">
+                      <span className="mb-2 block text-[11px] font-medium text-zinc-500">
+                        Crop
+                      </span>
+                      <input
+                        type="text"
+                        aria-label="Crop"
+                        placeholder="auto or W:H:X:Y"
+                        value={settings.crop ?? ""}
+                        onChange={(e) => update({ crop: e.target.value })}
+                        className="field w-full px-3 py-2 text-sm text-zinc-200 placeholder:text-zinc-600"
+                      />
+                      <span className="mt-1.5 block text-[10px] leading-relaxed text-zinc-600">
+                        Use auto to remove letterbox bars, or enter width:height:x:y.
+                      </span>
+                    </label>
+                  </div>
+                </div>
+              )}
+              {isImage && !isSourceFormat && (
+                <div className="mt-3">
+                  <div className="mb-2 text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
+                    Image output
+                  </div>
+                  <div className="grid gap-2 md:grid-cols-3 items-start">
+                    <label className="block min-w-0">
+                      <span className="mb-2 block text-[11px] font-medium text-zinc-500">
+                        Resize
+                      </span>
+                      <input
+                        type="text"
+                        aria-label="Resize"
+                        placeholder="e.g. 1920x1080:fit"
+                        value={settings.imageResize ?? ""}
+                        onChange={(e) => update({ imageResize: e.target.value })}
+                        className="field w-full px-3 py-2 text-sm text-zinc-200 placeholder:text-zinc-600"
+                      />
+                      <span className="mt-1.5 block text-[10px] leading-relaxed text-zinc-600">
+                        Leave blank to keep original dimensions, or use WxH[:fit|:fill|:exact].
+                      </span>
+                    </label>
+                    {["webp", "avif", "jxl"].includes(activeFormat) && (
+                      <Toggle
+                        checked={settings.imageLossless ?? false}
+                        onChange={(imageLossless) => update({ imageLossless })}
+                        label="Lossless image encoding"
+                        hint="Encode with mathematically lossless compression (larger files)."
+                      />
+                    )}
+                    <Toggle
+                      checked={settings.stripMetadata ?? false}
+                      onChange={(stripMetadata) => update({ stripMetadata })}
+                      label="Strip EXIF/GPS metadata"
+                      hint="Remove camera, location, and personal metadata from the output."
+                    />
+                  </div>
+                </div>
+              )}
+              {isVideo && !isSourceFormat && activeFormat !== "gif" && (
+                <div className="mt-3">
+                  <div className="mb-2 text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
+                    Pro Video &amp; HDR
+                  </div>
+                  <div className="grid gap-2 md:grid-cols-3">
+                    <SelectField
+                      label="Video codec"
+                      value={
+                        videoCodecsForFormat(activeFormat).includes(settings.videoCodec ?? "auto")
+                          ? (settings.videoCodec ?? "auto")
+                          : "auto"
+                      }
+                      values={videoCodecsForFormat(activeFormat)}
+                      formatValue={(v) => videoCodecLabel(String(v))}
+                      onChange={(videoCodec) => update({ videoCodec })}
+                      hint="Override the encoder. Auto matches the container."
+                    />
+                    <SelectField
+                      label="Color depth"
+                      value={settings.colorDepth ?? "auto"}
+                      values={colorDepths}
+                      formatValue={(v) => colorDepthLabel(String(v))}
+                      onChange={(colorDepth) => update({ colorDepth })}
+                      hint="8-bit for broad playback, 10-bit for HDR and pro grading."
+                    />
+                    <SelectField
+                      label="HDR handling"
+                      value={settings.hdrMode ?? "auto"}
+                      values={hdrModes}
+                      formatValue={(v) => hdrModeLabel(String(v))}
+                      onChange={(hdrMode) => update({ hdrMode })}
+                      hint="Preserve HDR metadata or tone-map down to SDR."
+                    />
+                  </div>
+                </div>
+              )}
               <div className="mt-3 grid gap-2 md:grid-cols-2 xl:grid-cols-3">
                 {isAudio && (
                   <Toggle

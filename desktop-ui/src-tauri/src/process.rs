@@ -612,6 +612,165 @@ pub fn terminate_child(child: &mut Child) {
     let _ = child.wait();
 }
 
+const VIDEO_CODEC_CHOICES: [&str; 8] = [
+    "auto", "h264", "hevc", "av1", "vp9", "prores", "dnxhr", "ffv1",
+];
+const COLOR_DEPTH_CHOICES: [&str; 3] = ["auto", "8bit", "10bit"];
+const HDR_MODE_CHOICES: [&str; 3] = ["auto", "preserve", "tonemap-sdr"];
+const AUDIO_CHANNELS_CHOICES: [&str; 3] = ["preserve", "stereo", "mono"];
+const SUBTITLE_MODE_CHOICES: [&str; 6] = ["auto", "copy", "convert", "burn", "extract", "strip"];
+const ROTATE_CHOICES: [&str; 6] = ["none", "90", "180", "270", "hflip", "vflip"];
+const DEINTERLACE_CHOICES: [&str; 3] = ["off", "yadif", "bwdif"];
+const IMAGE_FORMAT_CHOICES: [&str; 19] = [
+    "jpg", "jpeg", "jfif", "png", "webp", "bmp", "tif", "tiff", "gif", "ico", "tga", "ppm", "pgm",
+    "pbm", "avif", "heic", "heif", "jxl", "pdf",
+];
+
+/// Validates a strict allowlist option for the Python CLI. Empty and `auto`
+/// both mean "use the engine default" and are omitted from the command line,
+/// keeping existing snapshots unchanged.
+fn pro_video_option_value(
+    label: &str,
+    value: &str,
+    allowed: &[&str],
+) -> Result<Option<String>, String> {
+    let normalized = value.trim().to_ascii_lowercase();
+    if normalized.is_empty() || normalized == "auto" {
+        return Ok(None);
+    }
+    if allowed.contains(&normalized.as_str()) {
+        return Ok(Some(normalized));
+    }
+    Err(format!("Unsupported {label} value."))
+}
+
+/// Validates a strict allowlist option with an explicit default choice.
+/// Empty and the default choice are omitted from the command line.
+fn choice_option_value(
+    label: &str,
+    value: &str,
+    default_choice: &str,
+    allowed: &[&str],
+) -> Result<Option<String>, String> {
+    let normalized = value.trim().to_ascii_lowercase();
+    if normalized.is_empty() || normalized == default_choice {
+        return Ok(None);
+    }
+    if allowed.contains(&normalized.as_str()) {
+        return Ok(Some(normalized));
+    }
+    Err(format!("Unsupported {label} value."))
+}
+
+fn audio_tracks_option_value(value: &str) -> Result<Option<String>, String> {
+    let normalized = value.trim().to_ascii_lowercase();
+    if normalized.is_empty() || normalized == "default" {
+        return Ok(None);
+    }
+    if normalized == "all" {
+        return Ok(Some(normalized));
+    }
+    let parts: Vec<&str> = normalized.split(',').collect();
+    if parts.is_empty()
+        || parts
+            .iter()
+            .any(|part| part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()))
+    {
+        return Err("Unsupported audio_tracks value.".into());
+    }
+    Ok(Some(normalized))
+}
+
+fn fps_option_value(value: &str) -> Result<Option<String>, String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.starts_with('-') {
+        return Err("Unsupported fps value.".into());
+    }
+    let parsed: f64 = trimmed
+        .parse()
+        .map_err(|_| "Unsupported fps value.".to_string())?;
+    if !parsed.is_finite() || parsed <= 0.0 {
+        return Err("Unsupported fps value.".into());
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+fn crop_option_value(value: &str) -> Result<Option<String>, String> {
+    let normalized = value.trim().to_ascii_lowercase();
+    if normalized.is_empty() {
+        return Ok(None);
+    }
+    if normalized == "auto" {
+        return Ok(Some(normalized));
+    }
+    if normalized.starts_with('-') {
+        return Err("Unsupported crop value.".into());
+    }
+    let parts: Vec<&str> = normalized.split(':').collect();
+    if parts.len() != 4
+        || parts
+            .iter()
+            .any(|part| part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()))
+    {
+        return Err("Unsupported crop value.".into());
+    }
+    let width: u32 = parts[0]
+        .parse()
+        .map_err(|_| "Unsupported crop value.".to_string())?;
+    let height: u32 = parts[1]
+        .parse()
+        .map_err(|_| "Unsupported crop value.".to_string())?;
+    if width == 0 || height == 0 {
+        return Err("Unsupported crop value.".into());
+    }
+    Ok(Some(normalized))
+}
+
+fn image_resize_option_value(value: &str) -> Result<Option<String>, String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.starts_with('-') {
+        return Err("Unsupported image_resize value.".into());
+    }
+    let mut segments = trimmed.split(':');
+    let dims = segments.next().unwrap_or_default();
+    let mode = segments.next();
+    if segments.next().is_some() {
+        return Err("Unsupported image_resize value.".into());
+    }
+    let mode = match mode.map(|value| value.to_ascii_lowercase()) {
+        None => None,
+        Some(mode) if matches!(mode.as_str(), "fit" | "fill" | "exact") => Some(mode),
+        Some(_) => return Err("Unsupported image_resize value.".into()),
+    };
+    let dim_parts: Vec<&str> = dims.split(['x', 'X']).collect();
+    if dim_parts.len() != 2
+        || dim_parts
+            .iter()
+            .any(|part| part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()))
+    {
+        return Err("Unsupported image_resize value.".into());
+    }
+    let width: u32 = dim_parts[0]
+        .parse()
+        .map_err(|_| "Unsupported image_resize value.".to_string())?;
+    let height: u32 = dim_parts[1]
+        .parse()
+        .map_err(|_| "Unsupported image_resize value.".to_string())?;
+    if width == 0 || height == 0 {
+        return Err("Unsupported image_resize value.".into());
+    }
+    Ok(Some(match mode {
+        Some(mode) => format!("{width}x{height}:{mode}"),
+        None => format!("{width}x{height}"),
+    }))
+}
+
 pub fn build_conversion_args_with_capture(
     request: &ConversionRequest,
     browser: Option<String>,
@@ -627,7 +786,7 @@ pub fn build_conversion_args_with_capture(
     if request.output_dir.trim().is_empty() {
         return Err("Choose an export folder first.".into());
     }
-    if ![44100, 48000, 96000].contains(&request.sample_rate) {
+    if ![0, 44100, 48000, 96000, 192000].contains(&request.sample_rate) {
         return Err("Unsupported sample rate.".into());
     }
     for (label, value) in [
@@ -655,8 +814,16 @@ pub fn build_conversion_args_with_capture(
         request.output_dir.trim().into(),
         "--bitrate".into(),
         request.bitrate.trim().into(),
+    ]);
+    args.extend([
         "--sample-rate".into(),
-        request.sample_rate.to_string(),
+        if request.sample_rate == 0 {
+            "original".into()
+        } else {
+            request.sample_rate.to_string()
+        },
+    ]);
+    args.extend([
         "--resolution".into(),
         request.resolution.trim().into(),
         "--category".into(),
@@ -673,6 +840,92 @@ pub fn build_conversion_args_with_capture(
         if !trimmed.is_empty() {
             args.extend(["--audio-bitrate".into(), trimmed.into()]);
         }
+    }
+    for (flag, label, raw, allowed) in [
+        (
+            "--video-codec",
+            "video_codec",
+            request.video_codec.as_deref(),
+            &VIDEO_CODEC_CHOICES[..],
+        ),
+        (
+            "--color-depth",
+            "color_depth",
+            request.color_depth.as_deref(),
+            &COLOR_DEPTH_CHOICES[..],
+        ),
+        (
+            "--hdr-mode",
+            "hdr_mode",
+            request.hdr_mode.as_deref(),
+            &HDR_MODE_CHOICES[..],
+        ),
+        (
+            "--subtitle-mode",
+            "subtitle_mode",
+            request.subtitle_mode.as_deref(),
+            &SUBTITLE_MODE_CHOICES[..],
+        ),
+    ] {
+        if let Some(value) = raw {
+            if let Some(normalized) = pro_video_option_value(label, value, allowed)? {
+                args.extend([flag.into(), normalized]);
+            }
+        }
+    }
+    if let Some(value) = request.audio_tracks.as_deref() {
+        if let Some(normalized) = audio_tracks_option_value(value)? {
+            args.extend(["--audio-tracks".into(), normalized]);
+        }
+    }
+    if let Some(value) = request.audio_channels.as_deref() {
+        if let Some(normalized) = choice_option_value(
+            "audio_channels",
+            value,
+            "preserve",
+            &AUDIO_CHANNELS_CHOICES[..],
+        )? {
+            args.extend(["--audio-channels".into(), normalized]);
+        }
+    }
+    if let Some(value) = request.fps.as_deref() {
+        if let Some(normalized) = fps_option_value(value)? {
+            args.extend(["--fps".into(), normalized]);
+        }
+    }
+    if let Some(value) = request.rotate.as_deref() {
+        if let Some(normalized) = choice_option_value("rotate", value, "none", &ROTATE_CHOICES[..])?
+        {
+            args.extend(["--rotate".into(), normalized]);
+        }
+    }
+    if let Some(value) = request.deinterlace.as_deref() {
+        if let Some(normalized) =
+            choice_option_value("deinterlace", value, "off", &DEINTERLACE_CHOICES[..])?
+        {
+            args.extend(["--deinterlace".into(), normalized]);
+        }
+    }
+    if let Some(value) = request.crop.as_deref() {
+        if let Some(normalized) = crop_option_value(value)? {
+            args.extend(["--crop".into(), normalized]);
+        }
+    }
+    if request.image_lossless {
+        let format_lower = request.format.trim().to_ascii_lowercase();
+        if request.category.trim() == "Image"
+            || IMAGE_FORMAT_CHOICES.contains(&format_lower.as_str())
+        {
+            args.push("--image-lossless".into());
+        }
+    }
+    if let Some(value) = request.image_resize.as_deref() {
+        if let Some(normalized) = image_resize_option_value(value)? {
+            args.extend(["--image-resize".into(), normalized]);
+        }
+    }
+    if request.strip_metadata {
+        args.push("--strip-metadata".into());
     }
     if !request.use_gpu {
         args.push("--no-gpu".into());
@@ -1404,6 +1657,19 @@ mod tests {
             playlist_mode: None,
             concurrency: None,
             audio_bitrate: Some("320k".into()),
+            video_codec: None,
+            color_depth: None,
+            hdr_mode: None,
+            audio_tracks: None,
+            audio_channels: None,
+            subtitle_mode: None,
+            fps: None,
+            rotate: None,
+            deinterlace: None,
+            crop: None,
+            image_lossless: false,
+            image_resize: None,
+            strip_metadata: false,
         };
         let args = build_conversion_args_with_capture(&request, None, None, false).unwrap();
         let idx = args
@@ -1444,6 +1710,19 @@ mod tests {
             playlist_mode: None,
             concurrency: None,
             audio_bitrate: None,
+            video_codec: None,
+            color_depth: None,
+            hdr_mode: None,
+            audio_tracks: None,
+            audio_channels: None,
+            subtitle_mode: None,
+            fps: None,
+            rotate: None,
+            deinterlace: None,
+            crop: None,
+            image_lossless: false,
+            image_resize: None,
+            strip_metadata: false,
         };
         let args = build_conversion_args_with_capture(&request, None, None, false)
             .expect("display labels should be accepted");
@@ -1491,6 +1770,19 @@ mod tests {
             playlist_mode: None,
             concurrency: None,
             audio_bitrate: None,
+            video_codec: None,
+            color_depth: None,
+            hdr_mode: None,
+            audio_tracks: None,
+            audio_channels: None,
+            subtitle_mode: None,
+            fps: None,
+            rotate: None,
+            deinterlace: None,
+            crop: None,
+            image_lossless: false,
+            image_resize: None,
+            strip_metadata: false,
         };
         let args = build_conversion_args_with_capture(&request, None, None, true).unwrap();
 
@@ -1538,6 +1830,19 @@ mod tests {
             playlist_mode: None,
             concurrency: None,
             audio_bitrate: None,
+            video_codec: None,
+            color_depth: None,
+            hdr_mode: None,
+            audio_tracks: None,
+            audio_channels: None,
+            subtitle_mode: None,
+            fps: None,
+            rotate: None,
+            deinterlace: None,
+            crop: None,
+            image_lossless: false,
+            image_resize: None,
+            strip_metadata: false,
         };
 
         let args =
@@ -1582,6 +1887,19 @@ mod tests {
             playlist_mode: None,
             concurrency: None,
             audio_bitrate: None,
+            video_codec: None,
+            color_depth: None,
+            hdr_mode: None,
+            audio_tracks: None,
+            audio_channels: None,
+            subtitle_mode: None,
+            fps: None,
+            rotate: None,
+            deinterlace: None,
+            crop: None,
+            image_lossless: false,
+            image_resize: None,
+            strip_metadata: false,
         };
         let args = build_conversion_args_with_capture(&request, None, None, false)
             .expect("public conversion should be valid");
@@ -1620,6 +1938,19 @@ mod tests {
             playlist_mode: None,
             concurrency: None,
             audio_bitrate: None,
+            video_codec: None,
+            color_depth: None,
+            hdr_mode: None,
+            audio_tracks: None,
+            audio_channels: None,
+            subtitle_mode: None,
+            fps: None,
+            rotate: None,
+            deinterlace: None,
+            crop: None,
+            image_lossless: false,
+            image_resize: None,
+            strip_metadata: false,
         };
         let args = build_conversion_args_with_capture(&request, None, None, false).unwrap();
         let s_pos = args
@@ -1665,6 +1996,19 @@ mod tests {
             playlist_mode: None,
             concurrency: None,
             audio_bitrate: None,
+            video_codec: None,
+            color_depth: None,
+            hdr_mode: None,
+            audio_tracks: None,
+            audio_channels: None,
+            subtitle_mode: None,
+            fps: None,
+            rotate: None,
+            deinterlace: None,
+            crop: None,
+            image_lossless: false,
+            image_resize: None,
+            strip_metadata: false,
         };
         let args = build_conversion_args_with_capture(&request, None, None, false).unwrap();
         let session_pos = args
@@ -1711,6 +2055,19 @@ mod tests {
             playlist_mode: None,
             concurrency: None,
             audio_bitrate: None,
+            video_codec: None,
+            color_depth: None,
+            hdr_mode: None,
+            audio_tracks: None,
+            audio_channels: None,
+            subtitle_mode: None,
+            fps: None,
+            rotate: None,
+            deinterlace: None,
+            crop: None,
+            image_lossless: false,
+            image_resize: None,
+            strip_metadata: false,
         };
         let args = build_conversion_args_with_capture(&request, None, None, false).unwrap();
         assert!(args.contains(&"--reconstruct-frequency-loss".into()));
@@ -1751,6 +2108,19 @@ mod tests {
             playlist_mode: None,
             concurrency: None,
             audio_bitrate: None,
+            video_codec: None,
+            color_depth: None,
+            hdr_mode: None,
+            audio_tracks: None,
+            audio_channels: None,
+            subtitle_mode: None,
+            fps: None,
+            rotate: None,
+            deinterlace: None,
+            crop: None,
+            image_lossless: false,
+            image_resize: None,
+            strip_metadata: false,
         };
         let args = build_conversion_args_with_capture(&request, None, None, false).unwrap();
         assert!(args.contains(&"--allow-ephemeral-stories".into()));
@@ -1791,6 +2161,19 @@ mod tests {
             playlist_mode: None,
             concurrency: None,
             audio_bitrate: None,
+            video_codec: None,
+            color_depth: None,
+            hdr_mode: None,
+            audio_tracks: None,
+            audio_channels: None,
+            subtitle_mode: None,
+            fps: None,
+            rotate: None,
+            deinterlace: None,
+            crop: None,
+            image_lossless: false,
+            image_resize: None,
+            strip_metadata: false,
         };
         let args = build_conversion_args_with_capture(&request, None, None, false).unwrap();
         assert!(args.contains(&"--archival-fallback".into()));
@@ -1831,6 +2214,19 @@ mod tests {
             playlist_mode: None,
             concurrency: None,
             audio_bitrate: None,
+            video_codec: None,
+            color_depth: None,
+            hdr_mode: None,
+            audio_tracks: None,
+            audio_channels: None,
+            subtitle_mode: None,
+            fps: None,
+            rotate: None,
+            deinterlace: None,
+            crop: None,
+            image_lossless: false,
+            image_resize: None,
+            strip_metadata: false,
         };
         // Default music category: linear concurrency 1
         let args = build_conversion_args_with_capture(&request, None, None, false).unwrap();
@@ -1875,5 +2271,377 @@ mod tests {
         assert!(has_converted_media_files(&temp_path));
 
         let _ = std::fs::remove_dir_all(&temp_path);
+    }
+
+    fn pro_video_request() -> ConversionRequest {
+        ConversionRequest {
+            source: "https://example.com/clip.mov".into(),
+            output_dir: "out".into(),
+            temp_dir: None,
+            category: "Video".into(),
+            format: "mp4".into(),
+            bitrate: "high".into(),
+            sample_rate: 48000,
+            resolution: "original".into(),
+            normalize: false,
+            use_gpu: true,
+            save_cover: false,
+            save_metadata: false,
+            allow_png_fallback: false,
+            reconstruct_frequency_loss: false,
+            retries: 2,
+            playlist_indexes: None,
+            read_browser_cookies: false,
+            browser_session: None,
+            browser_capture_path: None,
+            facebook_capture_id: None,
+            social_capture_id: None,
+            start_time: None,
+            end_time: None,
+            allow_story_extraction: false,
+            archival_fallback: false,
+            playlist_mode: None,
+            concurrency: None,
+            audio_bitrate: None,
+            video_codec: None,
+            color_depth: None,
+            hdr_mode: None,
+            audio_tracks: None,
+            audio_channels: None,
+            subtitle_mode: None,
+            fps: None,
+            rotate: None,
+            deinterlace: None,
+            crop: None,
+            image_lossless: false,
+            image_resize: None,
+            strip_metadata: false,
+        }
+    }
+
+    #[test]
+    fn pro_video_flags_are_emitted_when_set() {
+        let mut request = pro_video_request();
+        request.video_codec = Some("hevc".into());
+        request.color_depth = Some("10bit".into());
+        request.hdr_mode = Some("preserve".into());
+        let args = build_conversion_args_with_capture(&request, None, None, false).unwrap();
+        for (flag, expected) in [
+            ("--video-codec", "hevc"),
+            ("--color-depth", "10bit"),
+            ("--hdr-mode", "preserve"),
+        ] {
+            let idx = args
+                .iter()
+                .position(|value| value == flag)
+                .unwrap_or_else(|| panic!("{flag} should be present"));
+            assert_eq!(args[idx + 1], expected);
+        }
+
+        // Every supported codec choice is accepted and forwarded.
+        for codec in ["h264", "hevc", "av1", "vp9", "prores", "dnxhr", "ffv1"] {
+            request.video_codec = Some(codec.into());
+            request.color_depth = Some("8bit".into());
+            request.hdr_mode = Some("tonemap-sdr".into());
+            let args = build_conversion_args_with_capture(&request, None, None, false).unwrap();
+            let idx = args
+                .iter()
+                .position(|value| value == "--video-codec")
+                .expect("video codec flag");
+            assert_eq!(args[idx + 1], codec);
+        }
+    }
+
+    #[test]
+    fn pro_video_auto_and_empty_values_are_omitted() {
+        let mut request = pro_video_request();
+        for value in [
+            None,
+            Some(String::new()),
+            Some("auto".into()),
+            Some(" AUTO ".into()),
+        ] {
+            request.video_codec = value.clone();
+            request.color_depth = value.clone();
+            request.hdr_mode = value;
+            let args = build_conversion_args_with_capture(&request, None, None, false).unwrap();
+            assert!(!args.iter().any(|value| value == "--video-codec"));
+            assert!(!args.iter().any(|value| value == "--color-depth"));
+            assert!(!args.iter().any(|value| value == "--hdr-mode"));
+        }
+    }
+
+    #[test]
+    fn pro_video_rejects_invalid_and_injected_values() {
+        for bad in ["--no-gpu", "-vf", "hevc --evil", "prores_ks", "10-bit"] {
+            let mut request = pro_video_request();
+            request.video_codec = Some(bad.into());
+            assert!(
+                build_conversion_args_with_capture(&request, None, None, false)
+                    .unwrap_err()
+                    .contains("Unsupported video_codec value"),
+                "video_codec {bad} must be rejected"
+            );
+
+            let mut request = pro_video_request();
+            request.color_depth = Some(bad.into());
+            assert!(
+                build_conversion_args_with_capture(&request, None, None, false)
+                    .unwrap_err()
+                    .contains("Unsupported color_depth value"),
+                "color_depth {bad} must be rejected"
+            );
+
+            let mut request = pro_video_request();
+            request.hdr_mode = Some(bad.into());
+            assert!(
+                build_conversion_args_with_capture(&request, None, None, false)
+                    .unwrap_err()
+                    .contains("Unsupported hdr_mode value"),
+                "hdr_mode {bad} must be rejected"
+            );
+        }
+
+        let mut request = pro_video_request();
+        request.color_depth = Some("12bit".into());
+        assert!(build_conversion_args_with_capture(&request, None, None, false).is_err());
+        request.color_depth = None;
+        request.hdr_mode = Some("force-hdr".into());
+        assert!(build_conversion_args_with_capture(&request, None, None, false).is_err());
+    }
+
+    #[test]
+    fn mxf_container_is_forwarded_as_format() {
+        let mut request = pro_video_request();
+        request.format = "mxf".into();
+        request.video_codec = Some("dnxhr".into());
+        let args = build_conversion_args_with_capture(&request, None, None, false).unwrap();
+        let format_idx = args
+            .iter()
+            .position(|value| value == "--format")
+            .expect("format flag");
+        assert_eq!(args[format_idx + 1], "mxf");
+    }
+
+    #[test]
+    fn sample_rate_original_and_192k_are_forwarded() {
+        let mut request = pro_video_request();
+        request.sample_rate = 0;
+        let args = build_conversion_args_with_capture(&request, None, None, false).unwrap();
+        let idx = args
+            .iter()
+            .position(|value| value == "--sample-rate")
+            .expect("sample rate flag");
+        assert_eq!(args[idx + 1], "original");
+
+        request.sample_rate = 192000;
+        let args = build_conversion_args_with_capture(&request, None, None, false).unwrap();
+        let idx = args
+            .iter()
+            .position(|value| value == "--sample-rate")
+            .expect("sample rate flag");
+        assert_eq!(args[idx + 1], "192000");
+
+        request.sample_rate = 12345;
+        assert!(
+            build_conversion_args_with_capture(&request, None, None, false)
+                .unwrap_err()
+                .contains("Unsupported sample rate")
+        );
+    }
+
+    #[test]
+    fn phase_two_stream_and_transform_flags_are_emitted_only_when_non_default() {
+        let mut request = pro_video_request();
+        request.audio_tracks = Some("default".into());
+        request.audio_channels = Some("preserve".into());
+        request.subtitle_mode = Some("auto".into());
+        request.fps = Some(String::new());
+        request.rotate = Some("none".into());
+        request.deinterlace = Some("off".into());
+        request.crop = Some(String::new());
+        let args = build_conversion_args_with_capture(&request, None, None, false).unwrap();
+        for flag in [
+            "--audio-tracks",
+            "--audio-channels",
+            "--subtitle-mode",
+            "--fps",
+            "--rotate",
+            "--deinterlace",
+            "--crop",
+        ] {
+            assert!(
+                !args.iter().any(|value| value == flag),
+                "{flag} should be omitted for default settings"
+            );
+        }
+
+        request.audio_tracks = Some("all".into());
+        request.audio_channels = Some("stereo".into());
+        request.subtitle_mode = Some("burn".into());
+        request.fps = Some("29.97".into());
+        request.rotate = Some("90".into());
+        request.deinterlace = Some("yadif".into());
+        request.crop = Some("1920:1080:0:0".into());
+        let args = build_conversion_args_with_capture(&request, None, None, false).unwrap();
+        for (flag, expected) in [
+            ("--audio-tracks", "all"),
+            ("--audio-channels", "stereo"),
+            ("--subtitle-mode", "burn"),
+            ("--fps", "29.97"),
+            ("--rotate", "90"),
+            ("--deinterlace", "yadif"),
+            ("--crop", "1920:1080:0:0"),
+        ] {
+            let idx = args
+                .iter()
+                .position(|value| value == flag)
+                .unwrap_or_else(|| panic!("{flag} should be present"));
+            assert_eq!(args[idx + 1], expected);
+        }
+
+        request.audio_tracks = Some("0,1".into());
+        let args = build_conversion_args_with_capture(&request, None, None, false).unwrap();
+        let idx = args
+            .iter()
+            .position(|value| value == "--audio-tracks")
+            .expect("audio tracks flag");
+        assert_eq!(args[idx + 1], "0,1");
+    }
+
+    #[test]
+    fn phase_three_image_flags_are_emitted_only_for_image_output_and_non_defaults() {
+        let mut request = pro_video_request();
+        request.category = "Image".into();
+        request.format = "webp".into();
+        request.image_lossless = true;
+        request.image_resize = Some("1920x1080:fit".into());
+        request.strip_metadata = true;
+        let args = build_conversion_args_with_capture(&request, None, None, false).unwrap();
+        assert!(args.contains(&"--image-lossless".into()));
+        assert!(args.contains(&"--strip-metadata".into()));
+        let idx = args
+            .iter()
+            .position(|value| value == "--image-resize")
+            .expect("image resize flag");
+        assert_eq!(args[idx + 1], "1920x1080:fit");
+
+        let mut request = pro_video_request();
+        request.category = "Image".into();
+        request.format = "webp".into();
+        request.image_lossless = false;
+        request.image_resize = Some(String::new());
+        request.strip_metadata = false;
+        let args = build_conversion_args_with_capture(&request, None, None, false).unwrap();
+        assert!(!args.iter().any(|value| value == "--image-lossless"));
+        assert!(!args.iter().any(|value| value == "--image-resize"));
+        assert!(!args.iter().any(|value| value == "--strip-metadata"));
+
+        let mut request = pro_video_request();
+        request.image_lossless = true;
+        let args = build_conversion_args_with_capture(&request, None, None, false).unwrap();
+        assert!(
+            !args.iter().any(|value| value == "--image-lossless"),
+            "image lossless must not be emitted for non-image output"
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_and_injected_phase_two_and_three_values() {
+        for bad in ["--evil", "-1", "default,all", "abc", "0,", ",1"] {
+            let mut request = pro_video_request();
+            request.audio_tracks = Some(bad.into());
+            assert!(
+                build_conversion_args_with_capture(&request, None, None, false)
+                    .unwrap_err()
+                    .contains("Unsupported audio_tracks value"),
+                "audio_tracks {bad} must be rejected"
+            );
+        }
+        for bad in ["quad", "5.1", "--stereo", "mono --evil"] {
+            let mut request = pro_video_request();
+            request.audio_channels = Some(bad.into());
+            assert!(
+                build_conversion_args_with_capture(&request, None, None, false)
+                    .unwrap_err()
+                    .contains("Unsupported audio_channels value"),
+                "audio_channels {bad} must be rejected"
+            );
+        }
+        for bad in ["embed", "soft", "--strip", "copy --evil"] {
+            let mut request = pro_video_request();
+            request.subtitle_mode = Some(bad.into());
+            assert!(
+                build_conversion_args_with_capture(&request, None, None, false)
+                    .unwrap_err()
+                    .contains("Unsupported subtitle_mode value"),
+                "subtitle_mode {bad} must be rejected"
+            );
+        }
+        for bad in ["0", "-30", "abc", "30 --evil", "inf", "nan"] {
+            let mut request = pro_video_request();
+            request.fps = Some(bad.into());
+            assert!(
+                build_conversion_args_with_capture(&request, None, None, false)
+                    .unwrap_err()
+                    .contains("Unsupported fps value"),
+                "fps {bad} must be rejected"
+            );
+        }
+        for bad in ["45", "--flip", "90deg", "cw"] {
+            let mut request = pro_video_request();
+            request.rotate = Some(bad.into());
+            assert!(
+                build_conversion_args_with_capture(&request, None, None, false)
+                    .unwrap_err()
+                    .contains("Unsupported rotate value"),
+                "rotate {bad} must be rejected"
+            );
+        }
+        for bad in ["bob", "on", "--deinterlace", "yadif --evil"] {
+            let mut request = pro_video_request();
+            request.deinterlace = Some(bad.into());
+            assert!(
+                build_conversion_args_with_capture(&request, None, None, false)
+                    .unwrap_err()
+                    .contains("Unsupported deinterlace value"),
+                "deinterlace {bad} must be rejected"
+            );
+        }
+        for bad in [
+            "100:100",
+            "100:100:0",
+            "100:100:-1:0",
+            "--auto",
+            "0:100:0:0",
+            "auto:1",
+            "abc:def:0:0",
+        ] {
+            let mut request = pro_video_request();
+            request.crop = Some(bad.into());
+            assert!(
+                build_conversion_args_with_capture(&request, None, None, false)
+                    .unwrap_err()
+                    .contains("Unsupported crop value"),
+                "crop {bad} must be rejected"
+            );
+        }
+        for bad in [
+            "1920",
+            "1920x1080:stretch",
+            "-10x20",
+            "0x100",
+            "1920x1080:fit:extra",
+            "abcx100",
+        ] {
+            let mut request = pro_video_request();
+            request.image_resize = Some(bad.into());
+            assert!(
+                build_conversion_args_with_capture(&request, None, None, false)
+                    .unwrap_err()
+                    .contains("Unsupported image_resize value"),
+                "image_resize {bad} must be rejected"
+            );
+        }
     }
 }

@@ -2,7 +2,6 @@ import { useState, useRef, useEffect, type DragEvent } from "react";
 import {
   AlertCircle,
   AlertTriangle,
-  Construction,
   FileSliders,
   ArrowRight,
   Check,
@@ -16,7 +15,13 @@ import {
   RefreshCw,
   Zap,
 } from "lucide-react";
-import type { FlpDowngradeResult, FlpProjectInfo, InstalledFlStudio } from "../bridge";
+import type {
+  AlsMigrationResult,
+  AlsProjectInfo,
+  FlpDowngradeResult,
+  FlpProjectInfo,
+  InstalledFlStudio,
+} from "../bridge";
 import { bridge } from "../bridge";
 
 interface FlpConverterViewProps {
@@ -91,6 +96,38 @@ const POPULAR_PRESETS: VersionPreset[] = [
   },
 ];
 
+interface AlsTargetProfile {
+  key: string;
+  label: string;
+  version: string;
+  schema: string;
+  description: string;
+}
+
+const ALS_TARGET_PROFILES: AlsTargetProfile[] = [
+  {
+    key: "11",
+    label: "Ableton Live 11",
+    version: "11.3.10",
+    schema: "3",
+    description: "Live 11 schema 3. Broad collaborative compatibility for modern rigs.",
+  },
+  {
+    key: "10",
+    label: "Ableton Live 10",
+    version: "10.1.43",
+    schema: "2",
+    description: "Live 10 schema 2. Retargets schema counters for older installs.",
+  },
+  {
+    key: "9",
+    label: "Ableton Live 9",
+    version: "9.7.7",
+    schema: "1",
+    description: "Legacy Live 9 schema 1 for vintage studio machines.",
+  },
+];
+
 function formatBytes(bytes: number): string {
   if (bytes <= 0) return "0 B";
   if (bytes < 1024) return bytes + " B";
@@ -102,9 +139,18 @@ export function FlpConverterView({ onStatus, initialFilePath }: FlpConverterView
   // DAW Selection state
   const [selectedDaw, setSelectedDaw] = useState<"fl" | "ableton">("fl");
 
-  // Ableton Live (.als) experimental preview states
+  // Ableton Live (.als) migration states
   const [alsFilePath, setAlsFilePath] = useState<string>("");
-  const [alsFileSize, setAlsFileSize] = useState<number>(0);
+  const [alsInfo, setAlsInfo] = useState<AlsProjectInfo | null>(null);
+  const [alsTargetVersion, setAlsTargetVersion] = useState<string>("11");
+  const [alsOverwrite, setAlsOverwrite] = useState<boolean>(false);
+  const [alsInspecting, setAlsInspecting] = useState<boolean>(false);
+  const [alsMigrating, setAlsMigrating] = useState<boolean>(false);
+  const [alsError, setAlsError] = useState<string | null>(null);
+  const [alsMigrateError, setAlsMigrateError] = useState<string | null>(null);
+  const [alsResult, setAlsResult] = useState<AlsMigrationResult | null>(null);
+  const [showAllTracks, setShowAllTracks] = useState<boolean>(false);
+  const [showAllPlugins, setShowAllPlugins] = useState<boolean>(false);
   const [isAlsDragOver, setIsAlsDragOver] = useState<boolean>(false);
   const alsFileInputRef = useRef<HTMLInputElement>(null);
 
@@ -162,8 +208,7 @@ export function FlpConverterView({ onStatus, initialFilePath }: FlpConverterView
       const lower = initialFilePath.trim().toLowerCase();
       if (lower.endsWith(".als")) {
         setSelectedDaw("ableton");
-        setAlsFilePath(initialFilePath.trim());
-        onStatus(`Loaded Ableton Live project (.als) — Experimental Preview`);
+        void handleLoadAlsProject(initialFilePath.trim());
       } else {
         setSelectedDaw("fl");
         void handleLoadProject(initialFilePath);
@@ -254,13 +299,41 @@ export function FlpConverterView({ onStatus, initialFilePath }: FlpConverterView
     }
   }
 
+  async function handleLoadAlsProject(path: string) {
+    const clean = path.trim().replace(/^"|"$/g, "");
+    if (!clean) return;
+    setAlsFilePath(clean);
+    setAlsError(null);
+    setAlsMigrateError(null);
+    setAlsResult(null);
+    setShowAllTracks(false);
+    setShowAllPlugins(false);
+    setAlsInspecting(true);
+
+    try {
+      const info = await bridge.alsInspect(clean);
+      if (!isMountedRef.current) return;
+      setAlsInfo(info);
+      onStatus(`Inspected ALS: ${info.title || info.fileName} (${info.creator})`);
+    } catch (err) {
+      if (!isMountedRef.current) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      setAlsError(msg);
+      setAlsInfo(null);
+      onStatus(`Failed to read Ableton Live project: ${msg}`);
+    } finally {
+      if (isMountedRef.current) {
+        setAlsInspecting(false);
+      }
+    }
+  }
+
   async function handleBrowseAlsFile() {
     try {
       const selected = await bridge.chooseAlsFile();
       if (selected) {
-        setAlsFilePath(selected);
         setSelectedDaw("ableton");
-        onStatus(`Loaded Ableton Live project: ${selected} (Experimental Preview)`);
+        await handleLoadAlsProject(selected);
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -285,12 +358,49 @@ export function FlpConverterView({ onStatus, initialFilePath }: FlpConverterView
       const file = e.dataTransfer.files[0];
       const path = (file as unknown as { path?: string }).path || file.name;
       if (path.toLowerCase().endsWith(".als")) {
-        setAlsFilePath(path);
-        setAlsFileSize(file.size);
         setSelectedDaw("ableton");
-        onStatus(`Loaded Ableton Live project: ${file.name} (Experimental Preview)`);
+        void handleLoadAlsProject(path);
       } else {
         onStatus("Please drop a valid .als project file.");
+      }
+    }
+  }
+
+  function clearAlsProject() {
+    setAlsFilePath("");
+    setAlsInfo(null);
+    setAlsError(null);
+    setAlsMigrateError(null);
+    setAlsResult(null);
+    setShowAllTracks(false);
+    setShowAllPlugins(false);
+    onStatus("Cleared Ableton Live project.");
+  }
+
+  async function handleAlsMigrate() {
+    if (!alsInfo || !alsFilePath) return;
+    setAlsMigrating(true);
+    setAlsResult(null);
+    setAlsMigrateError(null);
+
+    try {
+      const result = await bridge.alsMigrate(
+        alsFilePath,
+        alsTargetVersion,
+        undefined,
+        alsOverwrite
+      );
+      if (!isMountedRef.current) return;
+      setAlsResult(result);
+      onStatus(`Migrated Ableton Live project to ${result.targetLabel}!`);
+    } catch (err) {
+      if (!isMountedRef.current) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      setAlsMigrateError(msg);
+      onStatus(`Migration error: ${msg}`);
+    } finally {
+      if (isMountedRef.current) {
+        setAlsMigrating(false);
       }
     }
   }
@@ -375,6 +485,9 @@ export function FlpConverterView({ onStatus, initialFilePath }: FlpConverterView
     }
   }
 
+  const selectedAlsProfile =
+    ALS_TARGET_PROFILES.find((profile) => profile.key === alsTargetVersion) ?? ALS_TARGET_PROFILES[0];
+
   return (
     <div className="space-y-4 pb-6">
       {/* Sovereign DAW Tools Disclaimer Banner */}
@@ -447,8 +560,8 @@ export function FlpConverterView({ onStatus, initialFilePath }: FlpConverterView
           <div className="min-w-0 flex-1">
             <div className="flex items-center justify-between gap-2">
               <span className="text-xs font-semibold text-white">Ableton Live (.als)</span>
-              <span className="rounded bg-amber-500/10 px-1.5 py-0.5 text-[9px] font-medium text-amber-300 border border-amber-500/20">
-                Under Construction
+              <span className="rounded bg-emerald-500/10 px-1.5 py-0.5 text-[9px] font-medium text-emerald-400 border border-emerald-500/20">
+                ALS Migrator
               </span>
             </div>
             <p className="mt-1 text-[11px] leading-tight text-zinc-400">
@@ -459,15 +572,15 @@ export function FlpConverterView({ onStatus, initialFilePath }: FlpConverterView
       </div>
 
       {selectedDaw === "ableton" ? (
-        /* Ableton Live (.als) Experimental / Under Construction View */
+        /* Ableton Live (.als) Migration Workflow */
         <div className="space-y-4">
-          {/* Construction Banner */}
+          {/* Experimental Notice Banner */}
           <div className="flex items-start gap-3 rounded-xl border border-amber-500/25 bg-amber-500/[0.05] p-3.5 text-xs text-amber-200/90">
-            <Construction size={16} className="mt-0.5 shrink-0 text-amber-400" />
+            <AlertTriangle size={16} className="mt-0.5 shrink-0 text-amber-400" />
             <div className="space-y-0.5">
-              <div className="font-semibold text-amber-300">Under Construction · Experimental Architecture</div>
+              <div className="font-semibold text-amber-300">Experimental Feature</div>
               <p className="text-[11px] leading-relaxed text-zinc-400">
-                Ableton Live project (.als) migration and schema retargeting is currently in active research &amp; development for Jane's Creator Studio. This tool will unpack the gzipped XML container, translate schema version numbers, and sanitize device mappings for seamless cross-version opening (e.g. Live 12 → Live 11/10).
+                Ableton Live (.als) migration is experimental. The tool unpacks the gzipped XML container and retargets version and schema headers for earlier Live releases. Newer devices and frozen state may still trigger warnings in older environments. Always keep a backup of your original project before testing.
               </p>
             </div>
           </div>
@@ -492,9 +605,7 @@ export function FlpConverterView({ onStatus, initialFilePath }: FlpConverterView
                 if (e.target.files && e.target.files[0]) {
                   const file = e.target.files[0];
                   const path = (file as unknown as { path?: string }).path || file.name;
-                  setAlsFilePath(path);
-                  setAlsFileSize(file.size);
-                  onStatus(`Loaded Ableton Live project: ${file.name} (Experimental Preview)`);
+                  void handleLoadAlsProject(path);
                 }
               }}
             />
@@ -509,7 +620,7 @@ export function FlpConverterView({ onStatus, initialFilePath }: FlpConverterView
             <p className="mx-auto mt-1 max-w-md text-xs leading-relaxed text-zinc-500">
               {alsFilePath
                 ? alsFilePath
-                : "Drop any .als file here or browse from your computer to inspect experimental gzip container headers."}
+                : "Drop any .als file here or browse from your computer to inspect tracks, plugins, and retarget versions."}
             </p>
 
             <div className="mt-4 flex items-center justify-center gap-2.5">
@@ -522,113 +633,312 @@ export function FlpConverterView({ onStatus, initialFilePath }: FlpConverterView
                 Browse .als file
               </button>
               {alsFilePath && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setAlsFilePath("");
-                    setAlsFileSize(0);
-                    onStatus("Cleared Ableton Live project.");
-                  }}
-                  className="subtle-button flex items-center gap-1.5 px-3 py-1.5 text-xs text-zinc-400"
-                >
-                  Clear
-                </button>
+                <>
+                  <button
+                    type="button"
+                    disabled={alsInspecting}
+                    onClick={() => void handleLoadAlsProject(alsFilePath)}
+                    className="subtle-button flex items-center gap-2 px-3 py-1.5 text-xs"
+                  >
+                    <RefreshCw size={12} className={alsInspecting ? "animate-spin text-zinc-400" : ""} />
+                    Re-scan
+                  </button>
+                  <button
+                    type="button"
+                    onClick={clearAlsProject}
+                    className="subtle-button flex items-center gap-1.5 px-3 py-1.5 text-xs text-zinc-400"
+                  >
+                    Clear
+                  </button>
+                </>
               )}
             </div>
           </div>
 
-          {/* Ableton Project Preview Details */}
-          {alsFilePath && (
-            <div className="panel p-5 space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.06] pb-3">
+          {/* Inspect Error Message */}
+          {alsError && (
+            <div className="flex items-center gap-3 rounded-xl border border-rose-500/30 bg-rose-500/10 p-3.5 text-xs text-rose-300">
+              <AlertCircle size={15} className="shrink-0 text-rose-400" />
+              <span>{alsError}</span>
+            </div>
+          )}
+
+          {/* Inspecting Spinner */}
+          {alsInspecting && !alsInfo && (
+            <div className="panel flex items-center justify-center gap-2 p-5 text-xs text-zinc-400">
+              <LoaderCircle size={14} className="animate-spin" />
+              Inspecting Ableton Live project...
+            </div>
+          )}
+
+          {/* Ableton Project Inspector Card */}
+          {alsInfo && (
+            <div className="animate-fade-in panel p-5 space-y-5">
+              {/* Header info */}
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.06] pb-4">
                 <div>
-                  <div className="mono-label">Project Inspection (Preview)</div>
-                  <h4 className="mt-1 text-base font-semibold tracking-tight text-white break-all">
-                    {alsFilePath.split(/[\\/]/).pop()}
+                  <div className="mono-label">Project Inspection</div>
+                  <h4 className="mt-1 text-lg font-semibold tracking-tight text-white">
+                    {alsInfo.title || "Untitled Live Set"}
                   </h4>
-                  <p className="mt-0.5 text-xs text-zinc-400 break-all">{alsFilePath}</p>
+                  <p className="mt-0.5 text-xs text-zinc-400 break-all">{alsInfo.fileName}</p>
                 </div>
-                <span className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1 text-xs font-medium text-amber-300">
-                  Container: Gzip XML
-                </span>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="rounded-lg border border-white/[0.08] bg-white/[0.04] px-2.5 py-1 text-xs font-medium text-zinc-300">
+                    {alsInfo.creator || `Ableton Live ${alsInfo.majorVersion}`}
+                  </span>
+                  <span className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1 text-xs font-medium text-amber-300">
+                    Schema {alsInfo.schemaChangeCount}
+                  </span>
+                </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3">
+              {/* Project Specs Grid */}
+              <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
                 <div className="rounded-xl border border-white/[0.06] bg-black/20 p-3">
-                  <div className="text-[11px] text-zinc-500">Container Format</div>
-                  <div className="mt-1 text-sm font-semibold text-white">Gzip Compressed XML</div>
+                  <div className="text-[11px] text-zinc-500">Tempo (BPM)</div>
+                  <div className="mt-1 text-sm font-semibold text-white">{alsInfo.bpm} BPM</div>
+                </div>
+                <div className="rounded-xl border border-white/[0.06] bg-black/20 p-3">
+                  <div className="text-[11px] text-zinc-500">Version</div>
+                  <div className="mt-1 text-sm font-semibold text-white">
+                    Live {alsInfo.majorVersion}
+                  </div>
                 </div>
                 <div className="rounded-xl border border-white/[0.06] bg-black/20 p-3">
                   <div className="text-[11px] text-zinc-500">File Size</div>
-                  <div className="mt-1 text-sm font-semibold text-white">
-                    {alsFileSize > 0 ? formatBytes(alsFileSize) : "Detected"}
+                  <div className="mt-1 text-sm font-semibold text-white">{formatBytes(alsInfo.fileSize)}</div>
+                </div>
+                <div className="rounded-xl border border-white/[0.06] bg-black/20 p-3">
+                  <div className="text-[11px] text-zinc-500">Revision</div>
+                  <div className="mt-1 text-sm font-semibold text-white break-all">
+                    {alsInfo.revision || "n/a"}
                   </div>
                 </div>
-                <div className="rounded-xl border border-white/[0.06] bg-black/20 p-3 col-span-2 sm:col-span-1">
-                  <div className="text-[11px] text-zinc-500">Engine State</div>
-                  <div className="mt-1 text-sm font-semibold text-amber-300">In Development</div>
+              </div>
+
+              {/* Tracks */}
+              <div className="rounded-xl border border-white/[0.07] bg-white/[0.02] p-3.5 space-y-2">
+                <div className="flex items-center justify-between gap-2 text-xs font-medium text-zinc-300">
+                  <span>Tracks ({alsInfo.tracksCount})</span>
+                  {alsInfo.tracks.length > 10 && (
+                    <button
+                      type="button"
+                      onClick={() => setShowAllTracks((v) => !v)}
+                      className="text-[10px] text-amber-300 hover:text-amber-200"
+                    >
+                      {showAllTracks ? "Show less" : `Show all ${alsInfo.tracks.length}`}
+                    </button>
+                  )}
                 </div>
+                {alsInfo.tracks.length > 0 ? (
+                  <div className="flex flex-wrap gap-1.5">
+                    {(showAllTracks ? alsInfo.tracks : alsInfo.tracks.slice(0, 10)).map((track, idx) => (
+                      <span
+                        key={`${track}-${idx}`}
+                        className="rounded-md border border-white/[0.07] bg-black/25 px-2 py-0.5 text-[11px] text-zinc-300"
+                      >
+                        {track}
+                      </span>
+                    ))}
+                    {!showAllTracks && alsInfo.tracks.length > 10 && (
+                      <span className="px-1 py-0.5 text-[11px] text-zinc-500">
+                        +{alsInfo.tracks.length - 10} more
+                      </span>
+                    )}
+                  </div>
+                ) : (
+                  <p className="text-[11px] text-zinc-500">No tracks detected.</p>
+                )}
+              </div>
+
+              {/* Plugins */}
+              <div className="rounded-xl border border-white/[0.07] bg-white/[0.02] p-3.5 space-y-2">
+                <div className="flex items-center justify-between gap-2 text-xs font-medium text-zinc-300">
+                  <span>Plugins / Devices ({alsInfo.pluginsCount})</span>
+                  {alsInfo.plugins.length > 12 && (
+                    <button
+                      type="button"
+                      onClick={() => setShowAllPlugins((v) => !v)}
+                      className="text-[10px] text-amber-300 hover:text-amber-200"
+                    >
+                      {showAllPlugins ? "Show less" : `Show all ${alsInfo.plugins.length}`}
+                    </button>
+                  )}
+                </div>
+                {alsInfo.plugins.length > 0 ? (
+                  <div className="flex flex-wrap gap-1.5">
+                    {(showAllPlugins ? alsInfo.plugins : alsInfo.plugins.slice(0, 12)).map((plugin, idx) => (
+                      <span
+                        key={`${plugin}-${idx}`}
+                        className="rounded-md border border-amber-500/20 bg-amber-500/[0.06] px-2 py-0.5 text-[11px] text-amber-200"
+                      >
+                        {plugin}
+                      </span>
+                    ))}
+                    {!showAllPlugins && alsInfo.plugins.length > 12 && (
+                      <span className="px-1 py-0.5 text-[11px] text-zinc-500">
+                        +{alsInfo.plugins.length - 12} more
+                      </span>
+                    )}
+                  </div>
+                ) : (
+                  <p className="text-[11px] text-zinc-500">No third-party plugins detected.</p>
+                )}
+              </div>
+
+              {/* Target Version Setup */}
+              <div className="space-y-3">
+                <div>
+                  <div className="mono-label">Target Compatibility Setup</div>
+                  <p className="mt-0.5 text-xs text-zinc-500">
+                    Choose the Ableton Live version to retarget the project headers and schema:
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                  {ALS_TARGET_PROFILES.map((profile) => {
+                    const isSelected = alsTargetVersion === profile.key;
+                    return (
+                      <button
+                        key={profile.key}
+                        type="button"
+                        onClick={() => setAlsTargetVersion(profile.key)}
+                        className={`rounded-xl border p-3 text-left transition-all ${
+                          isSelected
+                            ? "border-amber-500/50 bg-amber-500/[0.08] text-white shadow-sm ring-1 ring-amber-500/30"
+                            : "border-white/[0.06] bg-white/[0.02] text-zinc-400 hover:border-white/[0.12] hover:bg-white/[0.04] hover:text-white"
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className={`text-xs font-semibold ${isSelected ? "text-white" : "text-zinc-200"}`}>
+                            {profile.label}
+                          </span>
+                          <span className="rounded bg-black/30 px-1.5 py-0.5 text-[10px] text-zinc-400">
+                            schema {profile.schema}
+                          </span>
+                        </div>
+                        <div className="mt-0.5 text-[10px] text-zinc-500">v{profile.version}</div>
+                        <p className="mt-1 text-[10px] leading-snug text-zinc-500">{profile.description}</p>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <label className="field flex cursor-pointer items-center gap-2.5 p-2 transition-all hover:border-white/[0.14] sm:max-w-md">
+                  <input
+                    type="checkbox"
+                    checked={alsOverwrite}
+                    onChange={(e) => setAlsOverwrite(e.target.checked)}
+                    className="size-4 rounded border-white/20 bg-black/40 text-amber-500 focus:ring-amber-500"
+                  />
+                  <div className="text-left">
+                    <div className="text-xs font-medium text-white">Overwrite original file</div>
+                    <div className="text-[10px] text-zinc-500">
+                      Creates safe .bak backup file (default saves a new sibling .als)
+                    </div>
+                  </div>
+                </label>
+              </div>
+
+              {/* Migrate Error */}
+              {alsMigrateError && (
+                <div className="flex items-center gap-3 rounded-xl border border-rose-500/30 bg-rose-500/10 p-3.5 text-xs text-rose-300">
+                  <AlertCircle size={15} className="shrink-0 text-rose-400" />
+                  <span>{alsMigrateError}</span>
+                </div>
+              )}
+
+              {/* Action Bar */}
+              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/[0.06] pt-4">
+                <div className="text-[11px] text-zinc-500">
+                  Experimental: Please keep backups of your original project before testing.
+                </div>
+
+                <button
+                  type="button"
+                  disabled={alsMigrating}
+                  onClick={handleAlsMigrate}
+                  className="primary-button flex items-center gap-2 px-4 py-2 text-xs font-semibold disabled:opacity-50"
+                >
+                  {alsMigrating ? (
+                    <>
+                      <LoaderCircle size={14} className="animate-spin" />
+                      Migrating project...
+                    </>
+                  ) : (
+                    <>
+                      <Zap size={13} />
+                      Migrate to {selectedAlsProfile.label}
+                      <ArrowRight size={13} />
+                    </>
+                  )}
+                </button>
               </div>
             </div>
           )}
 
-          {/* Planned Roadmap & Architecture */}
-          <div className="panel p-5 space-y-4">
-            <div className="flex items-center justify-between border-b border-white/[0.06] pb-3">
-              <div>
-                <div className="mono-label">Planned Roadmap & Architecture</div>
-                <h4 className="mt-1 text-sm font-semibold text-white">
-                  Ableton Live (.als) Cross-Build Compatibility Pipeline
-                </h4>
-              </div>
-              <span className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1 text-xs font-medium text-amber-300">
-                Under Construction
-              </span>
-            </div>
-
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-              <div className="rounded-xl border border-white/[0.06] bg-black/20 p-3.5 space-y-1.5">
-                <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-200">
-                  <span className="flex size-5 items-center justify-center rounded-full bg-white/10 text-[10px] font-bold">1</span>
-                  Gzip Stream Pipeline
+          {/* Migration Outcome Card */}
+          {alsResult && (
+            <div className="animate-fade-in panel border-emerald-500/25 bg-emerald-500/[0.04] p-5">
+              <div className="flex flex-wrap items-center justify-between gap-4">
+                <div className="flex items-center gap-3">
+                  <div className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-400">
+                    <CheckCircle2 size={18} />
+                  </div>
+                  <div>
+                    <h4 className="text-sm font-semibold text-white">
+                      Migrated to {alsResult.targetLabel}
+                    </h4>
+                    <p className="text-xs text-zinc-400">
+                      {alsResult.sourceCreator || `Live ${alsResult.sourceMajor}`} ({alsResult.sourceVersion}) to{" "}
+                      {alsResult.targetLabel} ({alsResult.targetVersion}). Output {formatBytes(alsResult.outputSizeBytes)} with{" "}
+                      {alsResult.tracksCount} tracks and {alsResult.pluginsCount} plugins.
+                    </p>
+                    {alsResult.backupPath && (
+                      <p className="mt-0.5 text-[11px] text-zinc-500">
+                        Backup saved to: <span className="font-mono text-zinc-400 break-all">{alsResult.backupPath}</span>
+                      </p>
+                    )}
+                  </div>
                 </div>
-                <p className="text-[11px] leading-relaxed text-zinc-400">
-                  Lossless decompression of binary .als gzip streams into canonical XML DOM, preserving sample pools and audio clip markers.
-                </p>
-              </div>
 
-              <div className="rounded-xl border border-white/[0.06] bg-black/20 p-3.5 space-y-1.5">
-                <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-200">
-                  <span className="flex size-5 items-center justify-center rounded-full bg-white/10 text-[10px] font-bold">2</span>
-                  Schema Adaptation
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => handleCopyPath(alsResult.outputPath || alsResult.sourcePath || "")}
+                    className="subtle-button flex items-center gap-1.5 px-3 py-1.5 text-xs"
+                  >
+                    {copiedPath ? <Check size={12} className="text-emerald-400" /> : <Copy size={12} />}
+                    {copiedPath ? "Copied" : "Copy Path"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleOpenFolder(alsResult.outputPath || alsResult.sourcePath || "")}
+                    className="subtle-button flex items-center gap-1.5 px-3 py-1.5 text-xs"
+                  >
+                    <FolderOpen size={12} />
+                    Show in Folder
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleOpenFile(alsResult.outputPath || alsResult.sourcePath || "")}
+                    className="subtle-button flex items-center gap-1.5 px-3 py-1.5 text-xs text-emerald-300 hover:border-emerald-500/40"
+                  >
+                    <Play size={12} />
+                    Open in Ableton Live
+                  </button>
                 </div>
-                <p className="text-[11px] leading-relaxed text-zinc-400">
-                  Retargets MajorVersion, MinorVersion, and SchemaChangeCount to bypass version blockades on earlier Live installs.
-                </p>
               </div>
 
-              <div className="rounded-xl border border-white/[0.06] bg-black/20 p-3.5 space-y-1.5">
-                <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-200">
-                  <span className="flex size-5 items-center justify-center rounded-full bg-white/10 text-[10px] font-bold">3</span>
-                  Device & Freeze Sanitizer
+              {(alsResult.outputPath || alsResult.sourcePath) && (
+                <div className="mt-3 rounded-lg border border-white/[0.06] bg-black/30 p-2.5 font-mono text-[11px] text-zinc-400 break-all">
+                  {alsResult.outputPath || alsResult.sourcePath}
                 </div>
-                <p className="text-[11px] leading-relaxed text-zinc-400">
-                  Gracefully degrades newer devices (e.g. Roar, Meld, Drift) and protects frozen track state when opening on Live 11 or Live 10.
-                </p>
-              </div>
+              )}
             </div>
-
-            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/[0.06] pt-3 text-[11px] text-zinc-500">
-              <span>Engine implementation planned for next minor release.</span>
-              <button
-                type="button"
-                disabled
-                className="subtle-button px-3 py-1.5 text-xs opacity-50 cursor-not-allowed"
-              >
-                Downgrade to Live 11 (Coming Soon)
-              </button>
-            </div>
-          </div>
+          )}
         </div>
       ) : (
         /* FL Studio (.flp) Active Workflow */

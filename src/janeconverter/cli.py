@@ -71,6 +71,17 @@ from .constants import (
     SUPPORTED_AUDIO_FORMATS,
     SUPPORTED_IMAGE_FORMATS,
     SUPPORTED_VIDEO_FORMATS,
+    SUPPORTED_VIDEO_CODECS,
+    SUPPORTED_COLOR_DEPTHS,
+    SUPPORTED_HDR_MODES,
+    SUPPORTED_AUDIO_CHANNELS,
+    SUPPORTED_SUBTITLE_MODES,
+    SUPPORTED_SUBTITLE_FORMATS,
+    SUPPORTED_ROTATIONS,
+    SUPPORTED_DEINTERLACE_MODES,
+    SUPPORTED_WATERMARK_POSITIONS,
+    SUPPORTED_SAMPLE_RATES,
+    VIDEO_CODEC_CONTAINERS,
     sanitize_time_offset,
     parse_time_offset_seconds,
 )
@@ -372,6 +383,26 @@ def process_conversion(
     allow_ephemeral_stories: bool = False,
     archival_fallback: bool = False,
     audio_bitrate: Optional[str] = None,
+    video_codec: str = "auto",
+    color_depth: str = "auto",
+    hdr_mode: str = "auto",
+    video_profile: Optional[str] = None,
+    audio_tracks: str = "default",
+    audio_channels: str = "preserve",
+    subtitle_mode: str = "auto",
+    subtitle_file: Optional[str] = None,
+    crop: Optional[str] = None,
+    rotate: str = "none",
+    deinterlace: str = "off",
+    watermark: Optional[str] = None,
+    watermark_pos: str = "bottom-right",
+    custom_vf: Optional[str] = None,
+    custom_af: Optional[str] = None,
+    image_lossless: bool = False,
+    image_resize: Optional[str] = None,
+    strip_metadata: bool = False,
+    max_image_mp: float = 100.0,
+    max_frames: int = 500,
 ) -> str:
     """
     Orchestrates downloading/extracting stream, embedding cover art, exporting credits,
@@ -720,6 +751,26 @@ def process_conversion(
                         expected_category=content_category,
                         audio_bitrate=audio_bitrate,
                         source_duration=item.get("duration"),
+                        video_codec=video_codec,
+                        color_depth=color_depth,
+                        hdr_mode=hdr_mode,
+                        video_profile=video_profile,
+                        audio_tracks=audio_tracks,
+                        audio_channels=audio_channels,
+                        subtitle_mode=subtitle_mode,
+                        subtitle_file=subtitle_file,
+                        crop=crop,
+                        rotate=rotate,
+                        deinterlace=deinterlace,
+                        watermark=watermark,
+                        watermark_pos=watermark_pos,
+                        custom_vf=custom_vf,
+                        custom_af=custom_af,
+                        image_lossless=image_lossless,
+                        image_resize=image_resize,
+                        strip_metadata=strip_metadata,
+                        max_image_mp=max_image_mp,
+                        max_frames=max_frames,
                     )
                     converted_files.append(item_result)
                     print(f"[+] Converted: {os.path.basename(item_result)}", flush=True)
@@ -872,6 +923,26 @@ def process_conversion(
             expected_category=content_category,
             audio_bitrate=audio_bitrate,
             source_duration=stream_info.get("duration"),
+            video_codec=video_codec,
+            color_depth=color_depth,
+            hdr_mode=hdr_mode,
+            video_profile=video_profile,
+                        audio_tracks=audio_tracks,
+                        audio_channels=audio_channels,
+                        subtitle_mode=subtitle_mode,
+                        subtitle_file=subtitle_file,
+                        crop=crop,
+                        rotate=rotate,
+                        deinterlace=deinterlace,
+                        watermark=watermark,
+                        watermark_pos=watermark_pos,
+                        custom_vf=custom_vf,
+                        custom_af=custom_af,
+                        image_lossless=image_lossless,
+                        image_resize=image_resize,
+                        strip_metadata=strip_metadata,
+                        max_image_mp=max_image_mp,
+                        max_frames=max_frames,
         )
 
         report(1.0, f"Ready! File exported to: {os.path.basename(result_path)}")
@@ -943,6 +1014,26 @@ def process_playlist_conversion(
     archival_fallback: bool = False,
     concurrency: int = 4,
     audio_bitrate: Optional[str] = None,
+    video_codec: str = "auto",
+    color_depth: str = "auto",
+    hdr_mode: str = "auto",
+    video_profile: Optional[str] = None,
+    audio_tracks: str = "default",
+    audio_channels: str = "preserve",
+    subtitle_mode: str = "auto",
+    subtitle_file: Optional[str] = None,
+    crop: Optional[str] = None,
+    rotate: str = "none",
+    deinterlace: str = "off",
+    watermark: Optional[str] = None,
+    watermark_pos: str = "bottom-right",
+    custom_vf: Optional[str] = None,
+    custom_af: Optional[str] = None,
+    image_lossless: bool = False,
+    image_resize: Optional[str] = None,
+    strip_metadata: bool = False,
+    max_image_mp: float = 100.0,
+    max_frames: int = 500,
 ) -> Dict[str, Any]:
     """
     Batch-downloads and transcodes selected playlist items into a dedicated playlist folder.
@@ -1243,6 +1334,26 @@ def process_playlist_conversion(
                     expected_category=content_category,
                     audio_bitrate=audio_bitrate,
                     source_duration=stream_info.get("duration") or entry.get("duration"),
+                    video_codec=video_codec,
+                    color_depth=color_depth,
+                    hdr_mode=hdr_mode,
+                    video_profile=video_profile,
+                        audio_tracks=audio_tracks,
+                        audio_channels=audio_channels,
+                        subtitle_mode=subtitle_mode,
+                        subtitle_file=subtitle_file,
+                        crop=crop,
+                        rotate=rotate,
+                        deinterlace=deinterlace,
+                        watermark=watermark,
+                        watermark_pos=watermark_pos,
+                        custom_vf=custom_vf,
+                        custom_af=custom_af,
+                        image_lossless=image_lossless,
+                        image_resize=image_resize,
+                        strip_metadata=strip_metadata,
+                        max_image_mp=max_image_mp,
+                        max_frames=max_frames,
                 ),
                 f"Track #{idx} conversion",
                 0  # convert_media already selects and bounds distinct recovery methods
@@ -1506,6 +1617,26 @@ def process_playlist_conversion(
                     expected_category=content_category,
                     audio_bitrate=audio_bitrate,
                     source_duration=stream_info.get("duration") or entry.get("duration"),
+                    video_codec=video_codec,
+                    color_depth=color_depth,
+                    hdr_mode=hdr_mode,
+                    video_profile=video_profile,
+                        audio_tracks=audio_tracks,
+                        audio_channels=audio_channels,
+                        subtitle_mode=subtitle_mode,
+                        subtitle_file=subtitle_file,
+                        crop=crop,
+                        rotate=rotate,
+                        deinterlace=deinterlace,
+                        watermark=watermark,
+                        watermark_pos=watermark_pos,
+                        custom_vf=custom_vf,
+                        custom_af=custom_af,
+                        image_lossless=image_lossless,
+                        image_resize=image_resize,
+                        strip_metadata=strip_metadata,
+                        max_image_mp=max_image_mp,
+                        max_frames=max_frames,
                 )
                 converted_files.append(result_path)
                 failed_files[:] = [f for f in failed_files if f.get("index") != idx]
@@ -1585,15 +1716,36 @@ def process_playlist_conversion(
         "failed_files": failed_files
     }
 
-CLI_FORMATS = sorted(SUPPORTED_AUDIO_FORMATS | SUPPORTED_VIDEO_FORMATS | SUPPORTED_IMAGE_FORMATS | {"source", "original"})
+CLI_FORMATS = sorted(
+    SUPPORTED_AUDIO_FORMATS
+    | SUPPORTED_VIDEO_FORMATS
+    | SUPPORTED_IMAGE_FORMATS
+    | SUPPORTED_SUBTITLE_FORMATS
+    | {"source", "original"}
+)
 CLI_CATEGORIES = ("Music", "Audio", "Video", "Image", "Miscellaneous")
 CLI_BITRATES = {"320k", "256k", "192k", "128k"}
 CLI_BIT_DEPTHS = {"16-bit", "24-bit", "32-bit", "32-bit float"}
 CLI_OGG_QUALITIES = {"q10", "q8", "q6", "q4"}
 CLI_VIDEO_QUALITIES = {"original", "best", "high", "balanced", "small"}
 CLI_AUDIO_BITRATES = {"original", "320k", "256k", "192k", "128k", "96k", "auto"}
-CLI_SAMPLE_RATES = {44100, 48000, 96000}
+CLI_SAMPLE_RATES = set(SUPPORTED_SAMPLE_RATES)
 CLI_RESOLUTIONS = {"original", "4k", "1440p", "1080p", "720p", "480p"}
+
+
+def _parse_sample_rate_arg(value: str) -> int:
+    text = str(value).strip().lower()
+    if text in ("original", "auto", "source", "preserve", "0"):
+        return 0
+    try:
+        rate = int(float(text))
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError(
+            f"Invalid sample rate '{value}'. Choose from: original, 0, 44100, 48000, 96000, 192000."
+        )
+    if rate < 0:
+        raise argparse.ArgumentTypeError(f"Invalid sample rate '{value}'.")
+    return rate
 
 def parse_playlist_indexes(value: str, total: int, parser: argparse.ArgumentParser):
     """Parse a 1-based, comma-separated playlist selection safely."""
@@ -1620,16 +1772,169 @@ def validate_cli_args(args, parser: argparse.ArgumentParser):
     fmt = args.format.lower().strip(".")
     bitrate = (getattr(args, "bitrate", "best") or "best").lower().strip()
 
+    video_codec = str(getattr(args, "video_codec", "auto") or "auto").strip().lower()
+    if video_codec not in SUPPORTED_VIDEO_CODECS:
+        parser.error(
+            f"Invalid video codec '{getattr(args, 'video_codec', '')}'. Choose from: {', '.join(sorted(SUPPORTED_VIDEO_CODECS))}"
+        )
+    args.video_codec = video_codec
+
+    color_depth = str(getattr(args, "color_depth", "auto") or "auto").strip().lower()
+    if color_depth not in SUPPORTED_COLOR_DEPTHS:
+        parser.error(
+            f"Invalid color depth '{getattr(args, 'color_depth', '')}'. Choose from: {', '.join(sorted(SUPPORTED_COLOR_DEPTHS))}"
+        )
+    args.color_depth = color_depth
+
+    hdr_mode = str(getattr(args, "hdr_mode", "auto") or "auto").strip().lower()
+    if hdr_mode not in SUPPORTED_HDR_MODES:
+        parser.error(
+            f"Invalid HDR mode '{getattr(args, 'hdr_mode', '')}'. Choose from: {', '.join(sorted(SUPPORTED_HDR_MODES))}"
+        )
+    args.hdr_mode = hdr_mode
+
+    video_profile = getattr(args, "video_profile", None)
+    if video_profile is not None:
+        video_profile = str(video_profile).strip().lower() or None
+    args.video_profile = video_profile
+
+    audio_tracks = str(getattr(args, "audio_tracks", "default") or "default").strip().lower()
+    if audio_tracks not in ("default", "all"):
+        parts = [part.strip() for part in audio_tracks.split(",") if part.strip()]
+        if not parts or any(not part.isdigit() for part in parts):
+            parser.error(
+                f"Invalid audio tracks '{getattr(args, 'audio_tracks', '')}'. "
+                "Use 'default', 'all', or comma-separated indexes like '0,2'."
+            )
+        audio_tracks = ",".join(dict.fromkeys(parts))
+    args.audio_tracks = audio_tracks
+
+    audio_channels = str(getattr(args, "audio_channels", "preserve") or "preserve").strip().lower()
+    if audio_channels not in SUPPORTED_AUDIO_CHANNELS:
+        parser.error(
+            f"Invalid audio channels mode '{getattr(args, 'audio_channels', '')}'. "
+            f"Choose from: {', '.join(sorted(SUPPORTED_AUDIO_CHANNELS))}"
+        )
+    args.audio_channels = audio_channels
+
+    subtitle_mode = str(getattr(args, "subtitle_mode", "auto") or "auto").strip().lower()
+    if subtitle_mode not in SUPPORTED_SUBTITLE_MODES:
+        parser.error(
+            f"Invalid subtitle mode '{getattr(args, 'subtitle_mode', '')}'. "
+            f"Choose from: {', '.join(sorted(SUPPORTED_SUBTITLE_MODES))}"
+        )
+    args.subtitle_mode = subtitle_mode
+
+    rotate = str(getattr(args, "rotate", "none") or "none").strip().lower()
+    if rotate not in SUPPORTED_ROTATIONS:
+        parser.error(
+            f"Invalid rotation '{getattr(args, 'rotate', '')}'. "
+            f"Choose from: {', '.join(sorted(SUPPORTED_ROTATIONS))}"
+        )
+    args.rotate = rotate
+
+    deinterlace = str(getattr(args, "deinterlace", "off") or "off").strip().lower()
+    if deinterlace not in SUPPORTED_DEINTERLACE_MODES:
+        parser.error(
+            f"Invalid deinterlace mode '{getattr(args, 'deinterlace', '')}'. "
+            f"Choose from: {', '.join(sorted(SUPPORTED_DEINTERLACE_MODES))}"
+        )
+    args.deinterlace = deinterlace
+
+    watermark_pos = str(getattr(args, "watermark_pos", "bottom-right") or "bottom-right").strip().lower()
+    if watermark_pos not in SUPPORTED_WATERMARK_POSITIONS:
+        parser.error(
+            f"Invalid watermark position '{getattr(args, 'watermark_pos', '')}'. "
+            f"Choose from: {', '.join(sorted(SUPPORTED_WATERMARK_POSITIONS))}"
+        )
+    args.watermark_pos = watermark_pos
+
+    fps = getattr(args, "fps", None)
+    if fps is not None:
+        try:
+            fps = float(fps)
+        except (TypeError, ValueError):
+            parser.error(f"Invalid frame rate '{getattr(args, 'fps', '')}'.")
+        if not (fps > 0):
+            parser.error("--fps must be a positive number.")
+        args.fps = fps
+
+    crop = getattr(args, "crop", None)
+    if crop is not None:
+        crop_text = str(crop).strip()
+        if crop_text and crop_text.lower() != "auto":
+            match = re.fullmatch(r"(\d+):(\d+):(\d+):(\d+)", crop_text)
+            if not match:
+                parser.error(f"Invalid crop '{crop}'. Expected W:H:X:Y, for example 1920:1080:0:0.")
+            width, height, x_pos, y_pos = (int(value) for value in match.groups())
+            if width <= 0 or height <= 0 or x_pos < 0 or y_pos < 0:
+                parser.error(f"Invalid crop '{crop}'. Width and height must be positive and X/Y non-negative.")
+            args.crop = f"{width}:{height}:{x_pos}:{y_pos}"
+        else:
+            args.crop = crop_text or None
+
+    from .transforms import validate_custom_filter
+    for attr_name in ("custom_vf", "custom_af"):
+        expr = getattr(args, attr_name, None)
+        if expr is not None:
+            try:
+                setattr(args, attr_name, validate_custom_filter(expr, attr_name.split("_", 1)[1]))
+            except ValueError as error:
+                parser.error(str(error))
+
+    watermark = getattr(args, "watermark", None)
+    if watermark is not None:
+        args.watermark = str(watermark).strip() or None
+    subtitle_file = getattr(args, "subtitle_file", None)
+    if subtitle_file is not None:
+        args.subtitle_file = str(subtitle_file).strip() or None
+    image_resize = getattr(args, "image_resize", None)
+    if image_resize is not None:
+        args.image_resize = str(image_resize).strip() or None
+    max_image_mp = getattr(args, "max_image_mp", 100.0)
+    if max_image_mp is not None:
+        try:
+            max_image_mp = float(max_image_mp)
+        except (TypeError, ValueError):
+            parser.error("--max-image-mp must be a positive number.")
+        if max_image_mp <= 0:
+            parser.error("--max-image-mp must be greater than zero.")
+        args.max_image_mp = max_image_mp
+    max_frames = getattr(args, "max_frames", 500)
+    if max_frames is not None:
+        try:
+            max_frames = int(max_frames)
+        except (TypeError, ValueError):
+            parser.error("--max-frames must be a positive integer.")
+        if max_frames < 1:
+            parser.error("--max-frames must be at least 1.")
+        args.max_frames = max_frames
+
     if fmt in ("source", "original"):
         if args.playlist and not is_url(args.source):
             parser.error("--playlist requires a URL; a local file path cannot be a playlist.")
         return fmt, bitrate
 
-    if fmt not in SUPPORTED_AUDIO_FORMATS and fmt not in SUPPORTED_VIDEO_FORMATS and fmt not in SUPPORTED_IMAGE_FORMATS:
+    if (
+        fmt not in SUPPORTED_AUDIO_FORMATS
+        and fmt not in SUPPORTED_VIDEO_FORMATS
+        and fmt not in SUPPORTED_IMAGE_FORMATS
+        and fmt not in SUPPORTED_SUBTITLE_FORMATS
+    ):
         parser.error(f"Unsupported format '{args.format}'. Choose from: {', '.join(CLI_FORMATS)}")
 
+    if fmt in SUPPORTED_VIDEO_FORMATS and video_codec != "auto":
+        allowed_containers = VIDEO_CODEC_CONTAINERS.get(video_codec, set())
+        if fmt not in allowed_containers:
+            parser.error(
+                f"Video codec '{video_codec}' is not compatible with format '{fmt}'. "
+                f"Supported containers: {', '.join(sorted(allowed_containers))}"
+            )
+
     bitrate = args.bitrate.lower().strip()
-    if fmt in SUPPORTED_IMAGE_FORMATS:
+    if fmt in SUPPORTED_SUBTITLE_FORMATS:
+        bitrate = bitrate or "best"
+    elif fmt in SUPPORTED_IMAGE_FORMATS:
         if bitrate == "320k":
             bitrate = "best"
         if bitrate not in CLI_VIDEO_QUALITIES:
@@ -1668,8 +1973,21 @@ def validate_cli_args(args, parser: argparse.ArgumentParser):
             )
         args.audio_bitrate = a_br
 
+    raw_sample_rate = getattr(args, "sample_rate", 48000)
+    if isinstance(raw_sample_rate, str):
+        sr_text = raw_sample_rate.strip().lower()
+        if sr_text in ("original", "auto", "source", "preserve", ""):
+            raw_sample_rate = 0
+        else:
+            try:
+                raw_sample_rate = int(float(sr_text))
+            except ValueError:
+                parser.error(
+                    f"Invalid sample rate {raw_sample_rate}. Choose from: original, {', '.join(str(r) for r in sorted(CLI_SAMPLE_RATES))}"
+                )
+    args.sample_rate = raw_sample_rate
     if args.sample_rate not in CLI_SAMPLE_RATES:
-        parser.error(f"Invalid sample rate {args.sample_rate}. Choose from: {', '.join(str(r) for r in sorted(CLI_SAMPLE_RATES))}")
+        parser.error(f"Invalid sample rate {args.sample_rate}. Choose from: original, {', '.join(str(r) for r in sorted(CLI_SAMPLE_RATES))}")
 
     if args.resolution not in CLI_RESOLUTIONS:
         parser.error(f"Invalid resolution '{args.resolution}'. Choose from: {', '.join(sorted(CLI_RESOLUTIONS))}")
@@ -1772,7 +2090,7 @@ def main():
     parser.add_argument("--output", "-o", default=DEFAULT_CONVERTED_DIR, help="Destination directory for converted files")
     parser.add_argument("--bitrate", "-b", default="320k", help="Audio bitrate, lossless bit depth, OGG quality, or video quality (original, best, high, balanced, small)")
     parser.add_argument("--audio-bitrate", default=None, help="Audio bitrate for video conversions (original, 320k, 256k, 192k, 128k, 96k)")
-    parser.add_argument("--sample-rate", "-r", type=int, default=48000, help="Audio sample rate in Hz (44100, 48000, 96000)")
+    parser.add_argument("--sample-rate", "-r", type=_parse_sample_rate_arg, default=48000, help="Audio sample rate in Hz (original, 0, 44100, 48000, 96000, 192000)")
     parser.add_argument("--normalize", "-n", action="store_true", help="Apply EBU R128 loudness normalization")
     parser.add_argument(
         "--harmonic-exciter",
@@ -1782,6 +2100,10 @@ def main():
         help="Apply FFmpeg harmonic exciter (aexciter) to synthesize subtle high-frequency air (7.5–20 kHz) on lossy audio",
     )
     parser.add_argument("--resolution", default="original", help="Video resolution (original, 4k, 1440p, 1080p, 720p, 480p)")
+    parser.add_argument("--video-codec", default="auto", help=f"Video codec ({', '.join(sorted(SUPPORTED_VIDEO_CODECS))})")
+    parser.add_argument("--video-profile", default=None, help="Video codec profile (e.g. ProRes proxy/lt/standard/hq/4444, DNxHR lb/sq/hq/hqx)")
+    parser.add_argument("--color-depth", default="auto", help=f"Video color depth ({', '.join(sorted(SUPPORTED_COLOR_DEPTHS))})")
+    parser.add_argument("--hdr-mode", default="auto", help=f"HDR handling ({', '.join(sorted(SUPPORTED_HDR_MODES))})")
     parser.add_argument("--start-time", help="Start time offset for media clipping/trimming (e.g. 01:30, 90, 00:01:30)")
     parser.add_argument("--end-time", help="End time offset for media clipping/trimming (e.g. 03:45, 225, 00:03:45)")
     parser.add_argument("--no-gpu", action="store_true", help="Disable hardware GPU acceleration (use multi-core CPU libx264)")
@@ -1886,9 +2208,188 @@ def main():
         default="gtasa",
         help="Target engine preset for conversion: gtasa (GTA: San Andreas), samp_skin (GTA SA / SA-MP rigged ped), gtavc (GTA: Vice City), gta3 (GTA III), rw36 (generic RenderWare 3.6); default: gtasa",
     )
+    # Phase 2: multi-track streams, subtitles, surround audio, transform filters
+    parser.add_argument("--probe-streams", metavar="PATH", default=None, help="Probe a media file and print detailed video/audio/subtitle/chapter JSON, then exit")
+    parser.add_argument("--audio-tracks", default="default", help="Audio track selection: default, all, or comma-separated stream indexes like 0,2")
+    parser.add_argument("--audio-channels", default="preserve", choices=sorted(SUPPORTED_AUDIO_CHANNELS), help="Audio channel handling: preserve, stereo, or mono")
+    parser.add_argument("--subtitle-mode", default="auto", choices=sorted(SUPPORTED_SUBTITLE_MODES), help="Subtitle handling mode: auto, copy, convert, burn, extract, or strip")
+    parser.add_argument("--subtitle-file", default=None, help="External subtitle file for copy, convert, or burn modes")
+    parser.add_argument("--fps", type=float, default=None, help="Output video frame rate (positive number)")
+    parser.add_argument("--crop", default=None, help="Crop video using W:H:X:Y or 'auto' cropdetect")
+    parser.add_argument("--rotate", default="none", choices=sorted(SUPPORTED_ROTATIONS), help="Rotate or flip video")
+    parser.add_argument("--deinterlace", default="off", choices=sorted(SUPPORTED_DEINTERLACE_MODES), help="Deinterlace filter mode")
+    parser.add_argument("--watermark", default=None, help="Path to a watermark image overlaid on video")
+    parser.add_argument("--watermark-pos", default="bottom-right", choices=sorted(SUPPORTED_WATERMARK_POSITIONS), help="Watermark overlay position")
+    parser.add_argument("--custom-vf", default=None, help="Safe custom video filter chain (validated allowlist)")
+    parser.add_argument("--custom-af", default=None, help="Safe custom audio filter chain (validated allowlist)")
+    parser.add_argument("--concat", nargs="+", metavar="PATH", default=None, help="Concatenate multiple media files and print JSON status")
+    parser.add_argument("--concat-output", default=None, help="Optional output path for --concat")
+    # Phase 3b: image controls
+    parser.add_argument("--image-capabilities", action="store_true", help="Print image format capability JSON and exit")
+    parser.add_argument("--image-lossless", action="store_true", help="Encode images losslessly where the format supports it")
+    parser.add_argument("--image-resize", default=None, help="Resize images using WxH or WxH:fit, WxH:fill, WxH:exact")
+    parser.add_argument("--strip-metadata", action="store_true", help="Strip EXIF/XMP/GPS metadata from image output while keeping ICC profiles")
+    parser.add_argument("--max-image-mp", type=float, default=100.0, help="Maximum image megapixel safety limit (default: 100)")
+    parser.add_argument("--max-frames", type=int, default=500, help="Maximum animated image frames to keep (default: 500)")
+    # Phase 4: general 3D mesh interchange
+    parser.add_argument("--mesh-convert", default=None, help="Convert a 3D mesh file to another format and print JSON result")
+    parser.add_argument("--mesh-format", default=None, help="Target 3D mesh format extension (glb, gltf, fbx, obj, stl, ply, dae, usdz, abc)")
+    parser.add_argument("--mesh-output-dir", default=None, help="Optional output directory for --mesh-convert")
+    parser.add_argument("--mesh-decimate", type=float, default=None, help="Optional decimation ratio for --mesh-convert (0.05-1.0)")
+    parser.add_argument("--mesh-pack-textures", action="store_true", help="Pack textures alongside the converted 3D mesh")
+    parser.add_argument("--mesh-blender-path", default=None, help="Explicit Blender executable or install folder for mesh conversion")
+    # Phase 5: universal documents, data, archives, fonts
+    parser.add_argument("--universal-detect", action="store_true", help="Print universal conversion capability JSON and exit")
+    parser.add_argument("--universal-convert", default=None, help="Convert a document, data, archive, or font file and print JSON result")
+    parser.add_argument("--to", dest="to", default=None, help="Target format extension for --universal-convert")
+    parser.add_argument("--universal-output-dir", default=None, help="Optional output directory for --universal-convert")
     parser.add_argument("--version", action="version", version=f"JaneConverter {__version__}")
 
     args = parser.parse_args()
+    if args.probe_streams:
+        from .media_probe import probe_media_streams_detailed
+        try:
+            print(json.dumps(probe_media_streams_detailed(args.probe_streams)))
+        except Exception as error:
+            print(json.dumps({"error": str(error)}))
+            sys.exit(1)
+        return
+    if args.image_capabilities:
+        from .image_format import detect_image_capabilities
+        try:
+            print(json.dumps(detect_image_capabilities()))
+        except Exception as error:
+            print(json.dumps({"error": str(error)}))
+            sys.exit(1)
+        return
+    if args.concat:
+        from .transforms import concat_media_files
+        try:
+            inputs = list(args.concat)
+            first_ext = os.path.splitext(inputs[0])[1].lower().lstrip(".") if inputs else ""
+            target_format = str(args.format or "").strip().lower().lstrip(".")
+            if (
+                target_format in ("", "source", "original")
+                or target_format not in SUPPORTED_AUDIO_FORMATS | SUPPORTED_VIDEO_FORMATS | SUPPORTED_SUBTITLE_FORMATS
+                or (target_format == "mp3" and first_ext in SUPPORTED_VIDEO_FORMATS)
+            ):
+                target_format = first_ext
+            output_path = args.concat_output
+            if not output_path:
+                concat_dir = args.output or DEFAULT_CONVERTED_DIR
+                os.makedirs(concat_dir, exist_ok=True)
+                stem = os.path.splitext(os.path.basename(inputs[0]))[0] or "concat"
+                extension = target_format or "mkv"
+                output_path = os.path.join(concat_dir, f"{stem}_concat.{extension}")
+            result_path = concat_media_files(inputs, output_path, target_format=target_format or None)
+            print(json.dumps({
+                "success": True,
+                "outputPath": result_path,
+                "inputs": inputs,
+                "targetFormat": target_format,
+            }))
+        except Exception as error:
+            print(json.dumps({"success": False, "error": str(error)}))
+            sys.exit(1)
+        return
+    if args.mesh_convert:
+        from .mesh3d import convert_mesh
+        source = str(args.mesh_convert).strip()
+        target = str(args.mesh_format or "").strip().lstrip(".").lower()
+        try:
+            if not source or source.startswith("-"):
+                raise ValueError(f"Source path cannot start with '-': {source}" if source else "Choose a 3D model file to convert.")
+            if not target:
+                raise ValueError("Choose a target 3D format.")
+            if args.mesh_output_dir and str(args.mesh_output_dir).strip().startswith("-"):
+                raise ValueError(f"Output directory cannot start with '-': {args.mesh_output_dir}")
+            if args.mesh_blender_path and str(args.mesh_blender_path).strip().startswith("-"):
+                raise ValueError(f"Blender path cannot start with '-': {args.mesh_blender_path}")
+            result = convert_mesh(
+                source,
+                target,
+                output_dir=args.mesh_output_dir,
+                decimate_ratio=args.mesh_decimate,
+                pack_textures=args.mesh_pack_textures,
+                blender_path=args.mesh_blender_path,
+            )
+            print(json.dumps(result))
+            if not result.get("success", False):
+                sys.exit(1)
+        except Exception as error:
+            source_abs = os.path.abspath(source) if source else ""
+            print(json.dumps({
+                "success": False,
+                "sourcePath": source_abs,
+                "outputPath": "",
+                "sourceFormat": os.path.splitext(source)[1].lower().lstrip("."),
+                "targetFormat": target,
+                "backend": "",
+                "vertexCount": 0,
+                "triangleCount": 0,
+                "outputSizeBytes": 0,
+                "error": str(error),
+            }))
+            sys.exit(1)
+        return
+    if args.universal_detect:
+        from .universal import detect_universal_capabilities
+        try:
+            raw = detect_universal_capabilities()
+            font_support = raw.get("fonttools") if isinstance(raw.get("fonttools"), dict) else {}
+            pandoc = raw.get("pandoc") if isinstance(raw.get("pandoc"), dict) else {}
+            libreoffice = raw.get("libreoffice") if isinstance(raw.get("libreoffice"), dict) else {}
+            print(json.dumps({
+                "families": ["documents", "data", "archives", "fonts"],
+                "pandoc": {
+                    "available": bool(pandoc.get("available")),
+                    "path": str(pandoc.get("path") or ""),
+                    "version": str(pandoc.get("version") or ""),
+                },
+                "libreoffice": {
+                    "available": bool(libreoffice.get("available")),
+                    "path": str(libreoffice.get("path") or ""),
+                    "version": str(libreoffice.get("version") or ""),
+                },
+                "fonttools": bool(font_support.get("fontTools")) if font_support else bool(raw.get("fonttools")),
+                "brotli": bool(font_support.get("brotli")) if font_support else bool(raw.get("brotli")),
+                "py7zr": bool(raw.get("py7zr")),
+                "zstandard": bool(raw.get("zstandard")),
+            }))
+        except Exception as error:
+            print(json.dumps({"error": str(error)}))
+            sys.exit(1)
+        return
+    if args.universal_convert:
+        from .universal import convert_universal
+        source = str(args.universal_convert).strip()
+        target = str(args.to or "").strip().lstrip(".").lower()
+        try:
+            if not source or source.startswith("-"):
+                raise ValueError(f"Source path cannot start with '-': {source}" if source else "Choose a document, data, archive or font file to convert.")
+            if not target:
+                raise ValueError("Choose a target format.")
+            if args.universal_output_dir and str(args.universal_output_dir).strip().startswith("-"):
+                raise ValueError(f"Output directory cannot start with '-': {args.universal_output_dir}")
+            result = convert_universal(source, target, output_dir=args.universal_output_dir)
+            print(json.dumps(result))
+            if not result.get("success", False):
+                sys.exit(1)
+        except Exception as error:
+            source_abs = os.path.abspath(source) if source else ""
+            print(json.dumps({
+                "success": False,
+                "family": "",
+                "sourcePath": source_abs,
+                "outputPath": "",
+                "sourceFormat": os.path.splitext(source)[1].lower().lstrip("."),
+                "targetFormat": target,
+                "backend": "",
+                "outputSizeBytes": 0,
+                "error": str(error),
+            }))
+            sys.exit(1)
+        return
     if args.flp_detect_installed:
         from .flp import detect_installed_fl_studios
         try:
@@ -2202,6 +2703,26 @@ def main():
             archival_fallback=args.archival_fallback,
             concurrency=args.concurrency,
             audio_bitrate=args.audio_bitrate,
+            video_codec=args.video_codec,
+            color_depth=args.color_depth,
+            hdr_mode=args.hdr_mode,
+            video_profile=args.video_profile,
+                        audio_tracks=args.audio_tracks,
+                        audio_channels=args.audio_channels,
+                        subtitle_mode=args.subtitle_mode,
+                        subtitle_file=args.subtitle_file,
+                        crop=args.crop,
+                        rotate=args.rotate,
+                        deinterlace=args.deinterlace,
+                        watermark=args.watermark,
+                        watermark_pos=args.watermark_pos,
+                        custom_vf=args.custom_vf,
+                        custom_af=args.custom_af,
+                        image_lossless=args.image_lossless,
+                        image_resize=args.image_resize,
+                        strip_metadata=args.strip_metadata,
+                        max_image_mp=args.max_image_mp,
+                        max_frames=args.max_frames,
         )
         failed = summary.get("failed_count", 0)
         successful = summary.get("successful_count", 0)
@@ -2265,6 +2786,26 @@ def main():
             allow_ephemeral_stories=args.allow_ephemeral_stories,
             archival_fallback=args.archival_fallback,
             audio_bitrate=args.audio_bitrate,
+            video_codec=args.video_codec,
+            color_depth=args.color_depth,
+            hdr_mode=args.hdr_mode,
+            video_profile=args.video_profile,
+                        audio_tracks=args.audio_tracks,
+                        audio_channels=args.audio_channels,
+                        subtitle_mode=args.subtitle_mode,
+                        subtitle_file=args.subtitle_file,
+                        crop=args.crop,
+                        rotate=args.rotate,
+                        deinterlace=args.deinterlace,
+                        watermark=args.watermark,
+                        watermark_pos=args.watermark_pos,
+                        custom_vf=args.custom_vf,
+                        custom_af=args.custom_af,
+                        image_lossless=args.image_lossless,
+                        image_resize=args.image_resize,
+                        strip_metadata=args.strip_metadata,
+                        max_image_mp=args.max_image_mp,
+                        max_frames=args.max_frames,
         )
 
 if __name__ == "__main__":

@@ -759,7 +759,8 @@ fn settings_from_map(values: &std::collections::HashMap<String, String>) -> Conv
             .unwrap_or_else(|| "320k".into()),
         sample_rate: values
             .get("sample_rate")
-            .and_then(|value| value.parse().ok())
+            .and_then(|value| value.trim().parse::<u32>().ok())
+            .filter(|rate| [0, 44100, 48000, 96000, 192000].contains(rate))
             .unwrap_or(48000),
         resolution: values
             .get("resolution")
@@ -795,8 +796,84 @@ fn settings_from_map(values: &std::collections::HashMap<String, String>) -> Conv
             .get("audio_bitrate")
             .cloned()
             .or_else(|| Some("original".into())),
+        video_codec: Some(
+            values
+                .get("video_codec")
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| "auto".into()),
+        ),
+        color_depth: Some(
+            values
+                .get("color_depth")
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| "auto".into()),
+        ),
+        hdr_mode: Some(
+            values
+                .get("hdr_mode")
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| "auto".into()),
+        ),
         advanced_mode: parse_bool(values, "advanced_mode", false),
         enable_performance_monitor: parse_bool(values, "enable_performance_monitor", false),
+        audio_tracks: Some(
+            values
+                .get("audio_tracks")
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| "default".into()),
+        ),
+        audio_channels: Some(
+            values
+                .get("audio_channels")
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| "preserve".into()),
+        ),
+        subtitle_mode: Some(
+            values
+                .get("subtitle_mode")
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| "auto".into()),
+        ),
+        fps: Some(
+            values
+                .get("fps")
+                .map(|value| value.trim().to_owned())
+                .unwrap_or_default(),
+        ),
+        rotate: Some(
+            values
+                .get("rotate")
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| "none".into()),
+        ),
+        deinterlace: Some(
+            values
+                .get("deinterlace")
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| "off".into()),
+        ),
+        crop: Some(
+            values
+                .get("crop")
+                .map(|value| value.trim().to_owned())
+                .unwrap_or_default(),
+        ),
+        image_lossless: parse_bool(values, "image_lossless", false),
+        image_resize: Some(
+            values
+                .get("image_resize")
+                .map(|value| value.trim().to_owned())
+                .unwrap_or_default(),
+        ),
+        strip_metadata: parse_bool(values, "strip_metadata", false),
     }
 }
 
@@ -855,6 +932,70 @@ fn serialize_settings_body(settings: &ConverterSettings) -> String {
             .clone()
             .unwrap_or_else(|| "original".into()),
     );
+    let video_codec = clean(
+        &settings
+            .video_codec
+            .clone()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| "auto".into()),
+    );
+    let color_depth = clean(
+        &settings
+            .color_depth
+            .clone()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| "auto".into()),
+    );
+    let hdr_mode = clean(
+        &settings
+            .hdr_mode
+            .clone()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| "auto".into()),
+    );
+    let audio_tracks = clean(
+        &settings
+            .audio_tracks
+            .clone()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "default".into()),
+    );
+    let audio_channels = clean(
+        &settings
+            .audio_channels
+            .clone()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "preserve".into()),
+    );
+    let subtitle_mode = clean(
+        &settings
+            .subtitle_mode
+            .clone()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "auto".into()),
+    );
+    let fps = clean(settings.fps.as_deref().unwrap_or("").trim());
+    let rotate = clean(
+        &settings
+            .rotate
+            .clone()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "none".into()),
+    );
+    let deinterlace = clean(
+        &settings
+            .deinterlace
+            .clone()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "off".into()),
+    );
+    let crop = clean(settings.crop.as_deref().unwrap_or("").trim());
+    let image_resize = clean(settings.image_resize.as_deref().unwrap_or("").trim());
     [
         ("output_dir", output_dir.as_str()),
         ("fetched_dir", fetched_dir.as_str()),
@@ -936,6 +1077,33 @@ fn serialize_settings_body(settings: &ConverterSettings) -> String {
         ("playlist_mode", playlist_mode.as_str()),
         ("concurrency", concurrency.as_str()),
         ("audio_bitrate", audio_bitrate.as_str()),
+        ("video_codec", video_codec.as_str()),
+        ("color_depth", color_depth.as_str()),
+        ("hdr_mode", hdr_mode.as_str()),
+        ("audio_tracks", audio_tracks.as_str()),
+        ("audio_channels", audio_channels.as_str()),
+        ("subtitle_mode", subtitle_mode.as_str()),
+        ("fps", fps.as_str()),
+        ("rotate", rotate.as_str()),
+        ("deinterlace", deinterlace.as_str()),
+        ("crop", crop.as_str()),
+        (
+            "image_lossless",
+            if settings.image_lossless {
+                "true"
+            } else {
+                "false"
+            },
+        ),
+        ("image_resize", image_resize.as_str()),
+        (
+            "strip_metadata",
+            if settings.strip_metadata {
+                "true"
+            } else {
+                "false"
+            },
+        ),
         (
             "advanced_mode",
             if settings.advanced_mode {
@@ -1108,5 +1276,75 @@ mod tests {
         let reparsed = parse_kv_str(&serialized);
         assert_eq!(reparsed.get("start_time").map(String::as_str), Some(""));
         assert_eq!(reparsed.get("end_time").map(String::as_str), Some(""));
+    }
+
+    #[test]
+    fn pro_video_settings_persist_and_default_to_auto() {
+        let defaults = settings_from_map(&parse_kv_str("category=Video\nformat=mp4\n"));
+        assert_eq!(defaults.video_codec.as_deref(), Some("auto"));
+        assert_eq!(defaults.color_depth.as_deref(), Some("auto"));
+        assert_eq!(defaults.hdr_mode.as_deref(), Some("auto"));
+
+        let mut settings = defaults;
+        settings.video_codec = Some("hevc".into());
+        settings.color_depth = Some("10bit".into());
+        settings.hdr_mode = Some("preserve".into());
+        let serialized = serialize_settings_body(&settings);
+        let reparsed = settings_from_map(&parse_kv_str(&serialized));
+        assert_eq!(reparsed.video_codec.as_deref(), Some("hevc"));
+        assert_eq!(reparsed.color_depth.as_deref(), Some("10bit"));
+        assert_eq!(reparsed.hdr_mode.as_deref(), Some("preserve"));
+    }
+
+    #[test]
+    fn phase_two_and_three_settings_persist_with_clean_defaults() {
+        let defaults = settings_from_map(&parse_kv_str("category=Image\nformat=webp\n"));
+        assert_eq!(defaults.audio_tracks.as_deref(), Some("default"));
+        assert_eq!(defaults.audio_channels.as_deref(), Some("preserve"));
+        assert_eq!(defaults.subtitle_mode.as_deref(), Some("auto"));
+        assert_eq!(defaults.fps.as_deref(), Some(""));
+        assert_eq!(defaults.rotate.as_deref(), Some("none"));
+        assert_eq!(defaults.deinterlace.as_deref(), Some("off"));
+        assert_eq!(defaults.crop.as_deref(), Some(""));
+        assert!(!defaults.image_lossless);
+        assert_eq!(defaults.image_resize.as_deref(), Some(""));
+        assert!(!defaults.strip_metadata);
+
+        assert_eq!(
+            settings_from_map(&parse_kv_str("sample_rate=0\n")).sample_rate,
+            0
+        );
+        assert_eq!(
+            settings_from_map(&parse_kv_str("sample_rate=192000\n")).sample_rate,
+            192000
+        );
+        assert_eq!(
+            settings_from_map(&parse_kv_str("sample_rate=12345\n")).sample_rate,
+            48000
+        );
+
+        let mut settings = defaults;
+        settings.audio_tracks = Some("0,1".into());
+        settings.audio_channels = Some("stereo".into());
+        settings.subtitle_mode = Some("burn".into());
+        settings.fps = Some("29.97".into());
+        settings.rotate = Some("90".into());
+        settings.deinterlace = Some("yadif".into());
+        settings.crop = Some("1920:1080:0:0".into());
+        settings.image_lossless = true;
+        settings.image_resize = Some("1920x1080:fit".into());
+        settings.strip_metadata = true;
+        let serialized = serialize_settings_body(&settings);
+        let reparsed = settings_from_map(&parse_kv_str(&serialized));
+        assert_eq!(reparsed.audio_tracks.as_deref(), Some("0,1"));
+        assert_eq!(reparsed.audio_channels.as_deref(), Some("stereo"));
+        assert_eq!(reparsed.subtitle_mode.as_deref(), Some("burn"));
+        assert_eq!(reparsed.fps.as_deref(), Some("29.97"));
+        assert_eq!(reparsed.rotate.as_deref(), Some("90"));
+        assert_eq!(reparsed.deinterlace.as_deref(), Some("yadif"));
+        assert_eq!(reparsed.crop.as_deref(), Some("1920:1080:0:0"));
+        assert!(reparsed.image_lossless);
+        assert_eq!(reparsed.image_resize.as_deref(), Some("1920x1080:fit"));
+        assert!(reparsed.strip_metadata);
     }
 }

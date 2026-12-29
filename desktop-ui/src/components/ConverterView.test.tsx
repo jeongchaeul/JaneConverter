@@ -24,6 +24,10 @@ const bridge = vi.hoisted(() => ({
   flpInspect: vi.fn(),
   chooseFlpFile: vi.fn(),
   chooseAlsFile: vi.fn(),
+  chooseUniversalFile: vi.fn(),
+  universalCapabilities: vi.fn(),
+  universalConvert: vi.fn(),
+  openFile: vi.fn(),
 }));
 
 vi.mock("../bridge", () => ({ bridge }));
@@ -354,6 +358,153 @@ describe("Converter account access feedback", () => {
     expect(view.container.querySelector<HTMLSelectElement>('select[aria-label="Video resolution"]')?.disabled).toBe(false);
     expect(view.container.querySelector<HTMLSelectElement>('select[aria-label="Audio bitrate"]')?.disabled).toBe(false);
     expect(view.container.querySelector<HTMLSelectElement>('select[aria-label="Audio sample rate"]')).toBeNull();
+
+    await act(async () => { view.root.unmount(); });
+    view.container.remove();
+  });
+
+  it("applies pro video presets with codec, color depth and HDR settings and restores on unselect", async () => {
+    const onSettings = vi.fn();
+    const view = renderView(undefined, undefined, undefined, null, onSettings, {
+      category: "Video",
+      format: "mp4",
+      bitrate: "original",
+      resolution: "1080p",
+      videoCodec: "h264",
+      colorDepth: "8bit",
+      hdrMode: "tonemap-sdr",
+    });
+
+    const presetButton = (name: string) =>
+      Array.from(view.container.querySelectorAll("button")).find((item) => item.textContent?.trim() === name);
+
+    const hevcButton = presetButton("HEVC 10-bit");
+    expect(hevcButton).toBeDefined();
+    await act(async () => { hevcButton?.click(); await Promise.resolve(); });
+    expect(onSettings).toHaveBeenLastCalledWith(expect.objectContaining({
+      category: "Video",
+      format: "mp4",
+      bitrate: "high",
+      videoCodec: "hevc",
+      colorDepth: "10bit",
+      hdrMode: "preserve",
+      useGpu: true,
+    }));
+
+    const proresButton = presetButton("ProRes 422 HQ");
+    expect(proresButton).toBeDefined();
+    await act(async () => { proresButton?.click(); await Promise.resolve(); });
+    expect(onSettings).toHaveBeenLastCalledWith(expect.objectContaining({
+      format: "mov",
+      bitrate: "best",
+      videoCodec: "prores",
+      colorDepth: "10bit",
+      hdrMode: "preserve",
+      useGpu: false,
+    }));
+
+    const ffv1Button = presetButton("FFV1 Lossless");
+    expect(ffv1Button).toBeDefined();
+    await act(async () => { ffv1Button?.click(); await Promise.resolve(); });
+    expect(onSettings).toHaveBeenLastCalledWith(expect.objectContaining({
+      format: "mkv",
+      bitrate: "best",
+      videoCodec: "ffv1",
+      colorDepth: "auto",
+      hdrMode: "preserve",
+      useGpu: false,
+    }));
+
+    // Unselecting restores the manual settings captured before the first preset.
+    await act(async () => { ffv1Button?.click(); await Promise.resolve(); });
+    expect(onSettings).toHaveBeenLastCalledWith(expect.objectContaining({
+      format: "mp4",
+      bitrate: "original",
+      videoCodec: "h264",
+      colorDepth: "8bit",
+      hdrMode: "tonemap-sdr",
+    }));
+
+    await act(async () => { view.root.unmount(); });
+    view.container.remove();
+  });
+
+  it("shows Pro Video & HDR dropdowns inside advanced settings for video formats", async () => {
+    const onSettings = vi.fn();
+    const view = renderView(undefined, undefined, undefined, null, onSettings, {
+      category: "Video",
+      format: "mp4",
+      bitrate: "original",
+    });
+
+    expect(view.container.querySelector('select[aria-label="Video codec"]')).toBeNull();
+    const advanced = view.container.querySelector<HTMLButtonElement>('button[aria-controls="advanced-conversion-parameters"]');
+    await act(async () => { advanced?.click(); await Promise.resolve(); });
+
+    expect(view.container.textContent).toContain("Pro Video & HDR");
+    const codecSelect = view.container.querySelector<HTMLSelectElement>('select[aria-label="Video codec"]');
+    const depthSelect = view.container.querySelector<HTMLSelectElement>('select[aria-label="Color depth"]');
+    const hdrSelect = view.container.querySelector<HTMLSelectElement>('select[aria-label="HDR handling"]');
+    expect(codecSelect).not.toBeNull();
+    expect(depthSelect).not.toBeNull();
+    expect(hdrSelect).not.toBeNull();
+
+    const codecValues = Array.from(codecSelect!.options).map((option) => option.value);
+    expect(codecValues).toContain("auto");
+    expect(codecValues).toContain("hevc");
+    expect(codecValues).not.toContain("prores");
+    expect(Array.from(depthSelect!.options).map((option) => option.value)).toEqual(["auto", "8bit", "10bit"]);
+    expect(Array.from(hdrSelect!.options).map((option) => option.value)).toEqual(["auto", "preserve", "tonemap-sdr"]);
+
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")?.set;
+      setter?.call(codecSelect, "hevc");
+      codecSelect?.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(onSettings).toHaveBeenLastCalledWith(expect.objectContaining({ videoCodec: "hevc" }));
+
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")?.set;
+      setter?.call(depthSelect, "10bit");
+      depthSelect?.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(onSettings).toHaveBeenLastCalledWith(expect.objectContaining({ colorDepth: "10bit" }));
+
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")?.set;
+      setter?.call(hdrSelect, "preserve");
+      hdrSelect?.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(onSettings).toHaveBeenLastCalledWith(expect.objectContaining({ hdrMode: "preserve" }));
+
+    await act(async () => { view.root.unmount(); });
+    view.container.remove();
+  });
+
+  it("resets an incompatible video codec when the container format changes", async () => {
+    const onSettings = vi.fn();
+    const view = renderView(undefined, undefined, undefined, null, onSettings, {
+      category: "Video",
+      format: "mp4",
+      bitrate: "original",
+      videoCodec: "hevc",
+      colorDepth: "10bit",
+      hdrMode: "preserve",
+    });
+
+    const formatSelect = view.container.querySelector<HTMLSelectElement>('select[aria-label="Container format"]');
+    expect(formatSelect).not.toBeNull();
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")?.set;
+      setter?.call(formatSelect, "webm");
+      formatSelect?.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(onSettings).toHaveBeenLastCalledWith(expect.objectContaining({
+      format: "webm",
+      videoCodec: "auto",
+      colorDepth: "10bit",
+      hdrMode: "preserve",
+    }));
 
     await act(async () => { view.root.unmount(); });
     view.container.remove();
@@ -1449,6 +1600,302 @@ describe("Converter tab bar", () => {
     });
 
     expect(dawTab?.getAttribute("aria-pressed")).toBe("true");
+
+    await act(async () => { view.root.unmount(); });
+    view.container.remove();
+  });
+
+  it("renders the Documents & Files tab and switches cleanly", async () => {
+    bridge.universalCapabilities.mockResolvedValue({
+      families: ["documents", "data", "archives", "fonts"],
+      pandoc: { available: true, path: "C:\\Tools\\pandoc.exe", version: "3.1.9" },
+      libreoffice: { available: false, path: "", version: "" },
+      fonttools: true,
+      brotli: true,
+      py7zr: true,
+      zstandard: true,
+    });
+
+    const view = renderView();
+    const buttons = () => Array.from(view.container.querySelectorAll("button"));
+
+    const mediaTab = buttons().find((item) => item.textContent?.trim() === "Media & Streams");
+    const renderWareTab = buttons().find((item) => item.textContent?.includes("3D / RenderWare"));
+    const universalTab = buttons().find((item) => item.textContent?.includes("Documents & Files"));
+
+    expect(universalTab).toBeDefined();
+    expect(universalTab?.parentElement).toBe(mediaTab?.parentElement);
+    expect(universalTab?.parentElement).toBe(renderWareTab?.parentElement);
+    expect(universalTab?.getAttribute("aria-pressed")).toBe("false");
+
+    await act(async () => {
+      universalTab?.click();
+      // Let the lazily imported Documents & Files view resolve inside this act
+      // pass so its capability probe lands before the assertions.
+      for (let attempt = 0; attempt < 50; attempt += 1) {
+        if (view.container.textContent?.includes("Documents & Files Studio")) break;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    });
+
+    expect(universalTab?.getAttribute("aria-pressed")).toBe("true");
+    expect(view.container.textContent).toContain("Documents & Files Studio");
+    expect(bridge.universalCapabilities).toHaveBeenCalled();
+
+    const mediaTabAgain = buttons().find((item) => item.textContent?.trim() === "Media & Streams");
+    await act(async () => {
+      mediaTabAgain?.click();
+    });
+    expect(mediaTabAgain?.getAttribute("aria-pressed")).toBe("true");
+    expect(view.container.textContent).not.toContain("Documents & Files Studio");
+
+    await act(async () => { view.root.unmount(); });
+    view.container.remove();
+  });
+
+  it("routes a dropped .csv file from the media workspace into Documents & Files", async () => {
+    bridge.universalCapabilities.mockResolvedValue({
+      families: ["documents", "data", "archives", "fonts"],
+      pandoc: { available: false, path: "", version: "" },
+      libreoffice: { available: false, path: "", version: "" },
+      fonttools: true,
+      brotli: true,
+      py7zr: true,
+      zstandard: true,
+    });
+
+    const view = renderView();
+    const dropSection = view.container.querySelector("section");
+    expect(dropSection).not.toBeNull();
+
+    await act(async () => {
+      const dropEvent = new Event("drop", { bubbles: true, cancelable: true });
+      Object.defineProperty(dropEvent, "dataTransfer", {
+        value: {
+          files: [{ path: "D:\\Data\\sales.csv", name: "sales.csv" }],
+          getData: () => "",
+        },
+      });
+      dropSection?.dispatchEvent(dropEvent);
+      for (let attempt = 0; attempt < 50; attempt += 1) {
+        if (view.container.textContent?.includes("Documents & Files Studio")) break;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    });
+
+    expect(view.container.textContent).toContain("Documents & Files Studio");
+    expect(view.container.textContent).toContain("D:\\Data\\sales.csv");
+    expect(view.onStatus).toHaveBeenCalledWith("Opened sales.csv in Documents & Files.");
+
+    await act(async () => { view.root.unmount(); });
+    view.container.remove();
+  });
+
+  it("keeps image quality selectable instead of hardcoding best and exposes image advanced controls", async () => {
+    for (const format of ["jpg", "webp", "avif"]) {
+      const onSettings = vi.fn();
+      const view = renderView(undefined, undefined, undefined, null, onSettings, {
+        category: "Image",
+        format,
+        bitrate: "high",
+      });
+      const advanced = view.container.querySelector<HTMLButtonElement>(
+        'button[aria-controls="advanced-conversion-parameters"]',
+      );
+      await act(async () => { advanced?.click(); await Promise.resolve(); });
+
+      const quality = view.container.querySelector<HTMLSelectElement>('select[aria-label="Image quality"]');
+      expect(quality).not.toBeNull();
+      expect(quality?.value).toBe("high");
+      expect(Array.from(quality!.options).map((option) => option.value)).toEqual([
+        "best",
+        "high",
+        "balanced",
+        "small",
+      ]);
+
+      await act(async () => {
+        const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")?.set;
+        setter?.call(quality, "small");
+        quality?.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      expect(onSettings).toHaveBeenLastCalledWith(expect.objectContaining({ bitrate: "small" }));
+
+      await act(async () => { view.root.unmount(); });
+      view.container.remove();
+    }
+
+    const onSettings = vi.fn();
+    const view = renderView(undefined, undefined, undefined, null, onSettings, {
+      category: "Image",
+      format: "webp",
+      bitrate: "best",
+    });
+    const advanced = view.container.querySelector<HTMLButtonElement>(
+      'button[aria-controls="advanced-conversion-parameters"]',
+    );
+    await act(async () => { advanced?.click(); await Promise.resolve(); });
+
+    const resizeInput = view.container.querySelector<HTMLInputElement>('input[aria-label="Resize"]');
+    expect(resizeInput).not.toBeNull();
+    expect(resizeInput?.getAttribute("placeholder")).toContain("1920x1080:fit");
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+      setter?.call(resizeInput, "1920x1080:fit");
+      resizeInput?.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(onSettings).toHaveBeenLastCalledWith(expect.objectContaining({ imageResize: "1920x1080:fit" }));
+
+    const lossless = Array.from(view.container.querySelectorAll("label")).find((item) =>
+      item.textContent?.includes("Lossless image encoding"),
+    );
+    expect(lossless).toBeDefined();
+    await act(async () => { lossless?.querySelector("input")?.click(); await Promise.resolve(); });
+    expect(onSettings).toHaveBeenLastCalledWith(expect.objectContaining({ imageLossless: true }));
+
+    const strip = Array.from(view.container.querySelectorAll("label")).find((item) =>
+      item.textContent?.includes("Strip EXIF/GPS metadata"),
+    );
+    expect(strip).toBeDefined();
+    await act(async () => { strip?.querySelector("input")?.click(); await Promise.resolve(); });
+    expect(onSettings).toHaveBeenLastCalledWith(expect.objectContaining({ stripMetadata: true }));
+
+    await act(async () => { view.root.unmount(); });
+    view.container.remove();
+  });
+
+  it("exposes audio channel, audio track, and original / 192 kHz sample rate controls", async () => {
+    const onSettings = vi.fn();
+    const view = renderView(undefined, undefined, undefined, null, onSettings, {
+      category: "Audio",
+      format: "mp3",
+      bitrate: "320k",
+      sampleRate: 48000,
+    });
+    const advanced = view.container.querySelector<HTMLButtonElement>(
+      'button[aria-controls="advanced-conversion-parameters"]',
+    );
+    await act(async () => { advanced?.click(); await Promise.resolve(); });
+
+    const sampleRate = view.container.querySelector<HTMLSelectElement>('select[aria-label="Audio sample rate"]');
+    expect(sampleRate).not.toBeNull();
+    expect(Array.from(sampleRate!.options).map((option) => Number(option.value))).toEqual([
+      0, 44100, 48000, 96000, 192000,
+    ]);
+    const sampleRateText = Array.from(sampleRate!.options).map((option) => option.textContent ?? "");
+    expect(sampleRateText.some((text) => text.includes("Original (preserve source)"))).toBe(true);
+    expect(sampleRateText.some((text) => text.includes("192 kHz"))).toBe(true);
+
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")?.set;
+      setter?.call(sampleRate, "0");
+      sampleRate?.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(onSettings).toHaveBeenLastCalledWith(expect.objectContaining({ sampleRate: 0 }));
+
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")?.set;
+      setter?.call(sampleRate, "192000");
+      sampleRate?.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(onSettings).toHaveBeenLastCalledWith(expect.objectContaining({ sampleRate: 192000 }));
+
+    const channels = view.container.querySelector<HTMLSelectElement>('select[aria-label="Audio channels"]');
+    expect(channels).not.toBeNull();
+    expect(Array.from(channels!.options).map((option) => option.value)).toEqual(["preserve", "stereo", "mono"]);
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")?.set;
+      setter?.call(channels, "stereo");
+      channels?.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(onSettings).toHaveBeenLastCalledWith(expect.objectContaining({ audioChannels: "stereo" }));
+
+    const tracks = view.container.querySelector<HTMLSelectElement>('select[aria-label="Audio tracks"]');
+    expect(tracks).not.toBeNull();
+    expect(Array.from(tracks!.options).map((option) => option.value)).toEqual(["default", "all"]);
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")?.set;
+      setter?.call(tracks, "all");
+      tracks?.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(onSettings).toHaveBeenLastCalledWith(expect.objectContaining({ audioTracks: "all" }));
+
+    await act(async () => { view.root.unmount(); });
+    view.container.remove();
+  });
+
+  it("shows subtitle, FPS, rotate, deinterlace, and crop controls in advanced settings for video", async () => {
+    const onSettings = vi.fn();
+    const view = renderView(undefined, undefined, undefined, null, onSettings, {
+      category: "Video",
+      format: "mp4",
+      bitrate: "original",
+    });
+
+    expect(view.container.querySelector('select[aria-label="Subtitles"]')).toBeNull();
+    expect(view.container.querySelector('input[aria-label="Frame rate (FPS)"]')).toBeNull();
+    expect(view.container.querySelector('select[aria-label="Rotate / flip"]')).toBeNull();
+    expect(view.container.querySelector('select[aria-label="Deinterlace"]')).toBeNull();
+    expect(view.container.querySelector('input[aria-label="Crop"]')).toBeNull();
+
+    const advanced = view.container.querySelector<HTMLButtonElement>(
+      'button[aria-controls="advanced-conversion-parameters"]',
+    );
+    await act(async () => { advanced?.click(); await Promise.resolve(); });
+
+    const subtitles = view.container.querySelector<HTMLSelectElement>('select[aria-label="Subtitles"]');
+    const rotate = view.container.querySelector<HTMLSelectElement>('select[aria-label="Rotate / flip"]');
+    const deinterlace = view.container.querySelector<HTMLSelectElement>('select[aria-label="Deinterlace"]');
+    const fps = view.container.querySelector<HTMLInputElement>('input[aria-label="Frame rate (FPS)"]');
+    const crop = view.container.querySelector<HTMLInputElement>('input[aria-label="Crop"]');
+    expect(subtitles).not.toBeNull();
+    expect(rotate).not.toBeNull();
+    expect(deinterlace).not.toBeNull();
+    expect(fps).not.toBeNull();
+    expect(crop).not.toBeNull();
+
+    expect(Array.from(subtitles!.options).map((option) => option.value)).toEqual([
+      "auto", "copy", "convert", "burn", "extract", "strip",
+    ]);
+    expect(Array.from(rotate!.options).map((option) => option.value)).toEqual([
+      "none", "90", "180", "270", "hflip", "vflip",
+    ]);
+    expect(Array.from(deinterlace!.options).map((option) => option.value)).toEqual(["off", "yadif", "bwdif"]);
+
+    await act(async () => {
+      const selectSetter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")?.set;
+      selectSetter?.call(subtitles, "burn");
+      subtitles?.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(onSettings).toHaveBeenLastCalledWith(expect.objectContaining({ subtitleMode: "burn" }));
+
+    await act(async () => {
+      const selectSetter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")?.set;
+      selectSetter?.call(rotate, "90");
+      rotate?.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(onSettings).toHaveBeenLastCalledWith(expect.objectContaining({ rotate: "90" }));
+
+    await act(async () => {
+      const selectSetter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")?.set;
+      selectSetter?.call(deinterlace, "yadif");
+      deinterlace?.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(onSettings).toHaveBeenLastCalledWith(expect.objectContaining({ deinterlace: "yadif" }));
+
+    await act(async () => {
+      const inputSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+      inputSetter?.call(fps, "29.97");
+      fps?.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(onSettings).toHaveBeenLastCalledWith(expect.objectContaining({ fps: "29.97" }));
+
+    await act(async () => {
+      const inputSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+      inputSetter?.call(crop, "auto");
+      crop?.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(onSettings).toHaveBeenLastCalledWith(expect.objectContaining({ crop: "auto" }));
 
     await act(async () => { view.root.unmount(); });
     view.container.remove();

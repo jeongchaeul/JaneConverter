@@ -41,6 +41,16 @@ pub struct ConverterSettings {
     pub concurrency: Option<u8>,
     #[serde(default)]
     pub audio_bitrate: Option<String>,
+    /// Pro video encoder override (`auto`, `h264`, `hevc`, `av1`, `vp9`,
+    /// `prores`, `dnxhr`, `ffv1`). `auto` or empty keeps the default encoder.
+    #[serde(default)]
+    pub video_codec: Option<String>,
+    /// Output color depth (`auto`, `8bit`, `10bit`).
+    #[serde(default)]
+    pub color_depth: Option<String>,
+    /// HDR handling (`auto`, `preserve`, `tonemap-sdr`).
+    #[serde(default)]
+    pub hdr_mode: Option<String>,
     /// When false, batch, playlist and story controls collapse behind a
     /// disclosure so the default view is one URL field and a convert button.
     #[serde(default)]
@@ -49,6 +59,36 @@ pub struct ConverterSettings {
     /// Changes take effect after restarting the app.
     #[serde(default)]
     pub enable_performance_monitor: bool,
+    /// Audio track selection (`default`, `all`, or a comma list such as `0,1`).
+    #[serde(default)]
+    pub audio_tracks: Option<String>,
+    /// Channel layout handling (`preserve`, `stereo`, `mono`).
+    #[serde(default)]
+    pub audio_channels: Option<String>,
+    /// Subtitle handling (`auto`, `copy`, `convert`, `burn`, `extract`, `strip`).
+    #[serde(default)]
+    pub subtitle_mode: Option<String>,
+    /// Target frame rate as a positive decimal string.
+    #[serde(default)]
+    pub fps: Option<String>,
+    /// Rotate or flip (`none`, `90`, `180`, `270`, `hflip`, `vflip`).
+    #[serde(default)]
+    pub rotate: Option<String>,
+    /// Deinterlace filter (`off`, `yadif`, `bwdif`).
+    #[serde(default)]
+    pub deinterlace: Option<String>,
+    /// Crop geometry (`auto` or `W:H:X:Y`).
+    #[serde(default)]
+    pub crop: Option<String>,
+    /// Lossless encoding for configurable image formats (`webp`, `avif`, `jxl`).
+    #[serde(default)]
+    pub image_lossless: bool,
+    /// Image resize specification (`WxH[:fit|:fill|:exact]`).
+    #[serde(default)]
+    pub image_resize: Option<String>,
+    /// Remove EXIF/GPS metadata from image outputs.
+    #[serde(default)]
+    pub strip_metadata: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -93,6 +133,32 @@ pub struct ConversionRequest {
     pub concurrency: Option<u8>,
     #[serde(default)]
     pub audio_bitrate: Option<String>,
+    #[serde(default)]
+    pub video_codec: Option<String>,
+    #[serde(default)]
+    pub color_depth: Option<String>,
+    #[serde(default)]
+    pub hdr_mode: Option<String>,
+    #[serde(default)]
+    pub audio_tracks: Option<String>,
+    #[serde(default)]
+    pub audio_channels: Option<String>,
+    #[serde(default)]
+    pub subtitle_mode: Option<String>,
+    #[serde(default)]
+    pub fps: Option<String>,
+    #[serde(default)]
+    pub rotate: Option<String>,
+    #[serde(default)]
+    pub deinterlace: Option<String>,
+    #[serde(default)]
+    pub crop: Option<String>,
+    #[serde(default)]
+    pub image_lossless: bool,
+    #[serde(default)]
+    pub image_resize: Option<String>,
+    #[serde(default)]
+    pub strip_metadata: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -477,4 +543,85 @@ pub struct RwAddonSetupResult {
     pub message: String,
     #[serde(default)]
     pub blender: RwBlenderInfo,
+}
+
+/// Outcome of a General 3D-to-3D mesh interchange conversion.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Mesh3dConvertResult {
+    pub success: bool,
+    #[serde(default)]
+    pub source_path: String,
+    #[serde(default)]
+    pub output_path: String,
+    #[serde(default)]
+    pub source_format: String,
+    #[serde(default)]
+    pub target_format: String,
+    #[serde(default)]
+    pub backend: String,
+    #[serde(default)]
+    pub vertex_count: u64,
+    #[serde(default)]
+    pub triangle_count: u64,
+    #[serde(default)]
+    pub output_size_bytes: u64,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// Detection status for an optional external universal conversion tool
+/// (Pandoc or LibreOffice).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UniversalToolStatus {
+    pub available: bool,
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub version: String,
+}
+
+/// Capabilities reported by the engine's `--universal-detect` probe.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UniversalCapabilities {
+    #[serde(default)]
+    pub families: Vec<String>,
+    #[serde(default)]
+    pub pandoc: UniversalToolStatus,
+    #[serde(default)]
+    pub libreoffice: UniversalToolStatus,
+    #[serde(default)]
+    pub fonttools: bool,
+    #[serde(default)]
+    pub brotli: bool,
+    #[serde(default)]
+    pub py7zr: bool,
+    #[serde(default)]
+    pub zstandard: bool,
+}
+
+/// Outcome of a universal Documents & Files conversion (documents, data,
+/// archives and fonts).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UniversalConvertResult {
+    pub success: bool,
+    #[serde(default)]
+    pub family: String,
+    #[serde(default)]
+    pub source_path: String,
+    #[serde(default)]
+    pub output_path: String,
+    #[serde(default)]
+    pub source_format: String,
+    #[serde(default)]
+    pub target_format: String,
+    #[serde(default)]
+    pub backend: String,
+    #[serde(default)]
+    pub output_size_bytes: u64,
+    #[serde(default)]
+    pub error: Option<String>,
 }

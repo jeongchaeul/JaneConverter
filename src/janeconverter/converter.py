@@ -36,6 +36,9 @@ from .constants import (
     SUPPORTED_AUDIO_FORMATS,
     SUPPORTED_VIDEO_FORMATS,
     SUPPORTED_IMAGE_FORMATS,
+    SUPPORTED_SUBTITLE_FORMATS,
+    SUPPORTED_AUDIO_CHANNELS,
+    SUPPORTED_SUBTITLE_MODES,
     OUTPUT_FILE_EXTENSIONS,
     IMAGE_FFMPEG_ENCODERS,
     HARDWARE_VIDEO_FORMATS,
@@ -49,8 +52,17 @@ from .constants import (
     VAAPI_ENCODER_ARGS,
     LOUDNORM_FILTER,
     VIDEO_QUALITY_SETTINGS,
+    SUPPORTED_VIDEO_CODECS,
+    SUPPORTED_COLOR_DEPTHS,
+    SUPPORTED_HDR_MODES,
+    VIDEO_CODEC_CONTAINERS,
     sanitize_time_offset,
     parse_time_offset_seconds,
+)
+from .transforms import (
+    build_video_transform_filters,
+    validate_custom_filter,
+    watermark_overlay_expr,
 )
 from .binaries import (
     ENGINE_DIR,
@@ -69,6 +81,8 @@ from .media_probe import (
     is_html_document,
     probe_media_duration,
     probe_media_streams,
+    probe_media_streams_detailed,
+    inspect_video_color,
     format_video_dimensions,
     validate_output_file,
     validate_output_intent,
@@ -79,6 +93,7 @@ from .hardware import (
     get_host_gpus,
     probe_hardware_encoder,
     get_best_hardware_encoder,
+    has_zscale_support,
     _detect_best_hardware_encoder,
     _apply_video_quality_to_encoder_args,
     _encoder_cache,
@@ -101,6 +116,10 @@ __all__ = [
     "VAAPI_ENCODER_ARGS",
     "LOUDNORM_FILTER",
     "VIDEO_QUALITY_SETTINGS",
+    "SUPPORTED_VIDEO_CODECS",
+    "SUPPORTED_COLOR_DEPTHS",
+    "SUPPORTED_HDR_MODES",
+    "VIDEO_CODEC_CONTAINERS",
     "sanitize_time_offset",
     "parse_time_offset_seconds",
     "ENGINE_DIR",
@@ -114,6 +133,8 @@ __all__ = [
     "has_soxr_support",
     "probe_media_duration",
     "probe_media_streams",
+    "probe_media_streams_detailed",
+    "inspect_video_color",
     "format_video_dimensions",
     "validate_output_file",
     "validate_output_intent",
@@ -122,17 +143,230 @@ __all__ = [
     "get_host_gpus",
     "probe_hardware_encoder",
     "get_best_hardware_encoder",
+    "has_zscale_support",
     "_detect_best_hardware_encoder",
     "_apply_video_quality_to_encoder_args",
     "_encoder_cache",
     "_encoder_cache_lock",
 ]
+_TEN_BIT_CAPABLE_CODECS = {"hevc", "av1", "vp9", "prores", "dnxhr", "ffv1"}
+_LOSSLESS_AUDIO_CODECS = {
+    "pcm_s16le", "pcm_s24le", "pcm_f32le", "pcm_s16be", "pcm_bluray",
+    "flac", "alac",
+}
+_HDR_TONEMAP_SDR_FILTER = (
+    "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,"
+    "tonemap=tonemap=hable:desat=0,"
+    "zscale=t=bt709:m=bt709:p=bt709:r=tv,format=yuv420p"
+)
+
+
 def is_audio_codec_compatible_with_container(audio_codec: Optional[str], container_format: str) -> bool:
     if not audio_codec:
         return True
     c = audio_codec.lower().strip()
     fmt = container_format.lower().strip(".")
     return c in CONTAINER_AUDIO_CODECS.get(fmt, set())
+
+
+def _normalize_video_codec(video_codec: Optional[str]) -> str:
+    return str(video_codec or "auto").strip().lower()
+
+
+def _validate_video_codec_compatibility(video_codec: Optional[str], target_format: str) -> None:
+    codec = _normalize_video_codec(video_codec)
+    if codec not in SUPPORTED_VIDEO_CODECS:
+        raise ValueError(
+            f"Unsupported video codec '{video_codec}'. Choose from: {', '.join(sorted(SUPPORTED_VIDEO_CODECS))}."
+        )
+    if codec == "auto":
+        return
+    fmt = str(target_format or "").strip().lower().strip(".")
+    allowed = VIDEO_CODEC_CONTAINERS.get(codec, set())
+    if fmt not in allowed:
+        raise ValueError(
+            f"Video codec '{codec}' is not compatible with container '{fmt}'. "
+            f"Supported containers: {', '.join(sorted(allowed))}."
+        )
+
+
+def _resolve_output_video_codec(
+    target_format: str,
+    video_codec: str,
+    hdr_preserve_requested: bool = False,
+) -> str:
+    codec = _normalize_video_codec(video_codec)
+    if codec != "auto":
+        return codec
+    if target_format == "av1":
+        return "av1"
+    if target_format == "webm":
+        return "vp9"
+    if target_format == "mxf":
+        return "dnxhr"
+    if hdr_preserve_requested and target_format in {"mp4", "mov", "m4v", "mkv", "ts", "m2ts"}:
+        return "hevc"
+    return "h264"
+
+
+def _set_cmd_flag(cmd: list, flag: str, value: str) -> None:
+    """Set an FFmpeg option in place, replacing an existing value or appending it."""
+    if flag in cmd:
+        idx = cmd.index(flag)
+        if idx + 1 < len(cmd) and not str(cmd[idx + 1]).startswith("-"):
+            cmd[idx + 1] = value
+        else:
+            cmd.insert(idx + 1, value)
+    else:
+        cmd.extend([flag, value])
+
+
+_ORIGINAL_HAS_ZSCALE_SUPPORT = has_zscale_support
+
+
+def _active_has_zscale_support() -> bool:
+    import sys
+
+    conv = sys.modules.get("janeconverter.converter")
+    if conv:
+        fn = conv.__dict__.get("has_zscale_support")
+        if fn is not None and fn is not _active_has_zscale_support and fn is not _ORIGINAL_HAS_ZSCALE_SUPPORT:
+            return bool(fn())
+    hw = sys.modules.get("janeconverter.hardware")
+    if hw:
+        fn = getattr(hw, "has_zscale_support", None)
+        if fn is not None and fn is not _ORIGINAL_HAS_ZSCALE_SUPPORT:
+            return bool(fn())
+    return bool(_ORIGINAL_HAS_ZSCALE_SUPPORT())
+
+
+_STEREO_ONLY_AUDIO_CODECS = {"libmp3lame", "mp3", "mp2", "wmav2", "wma", "amr_nb", "amr_wb"}
+_STEREO_ONLY_AUDIO_FORMATS = {
+    "mp3", "mp2", "wma", "aiff", "aif", "caf", "au",
+    "avi", "flv", "mpeg", "mpg", "vob", "3gp", "wmv", "asf",
+}
+
+
+def _normalize_sample_rate(value: Any) -> int:
+    """Resolve ``0``/``"original"`` to preserve-source and validate numeric rates."""
+    if value is None:
+        return 0
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in ("", "original", "auto", "source", "none", "preserve"):
+            return 0
+        try:
+            rate = int(float(text))
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid sample rate: '{value}'.") from exc
+    else:
+        try:
+            rate = int(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid sample rate: '{value}'.") from exc
+    if rate < 0:
+        raise ValueError(f"Invalid sample rate: '{value}'.")
+    return rate
+
+
+def _normalize_audio_channels(value: Any) -> str:
+    channel_mode = str(value if value is not None else "preserve").strip().lower()
+    if channel_mode not in SUPPORTED_AUDIO_CHANNELS:
+        raise ValueError(
+            f"Unsupported audio channels mode '{value}'. Choose from: {', '.join(sorted(SUPPORTED_AUDIO_CHANNELS))}."
+        )
+    return channel_mode
+
+
+def _normalize_subtitle_mode(value: Any) -> str:
+    mode = str(value if value is not None else "auto").strip().lower()
+    if mode not in SUPPORTED_SUBTITLE_MODES:
+        raise ValueError(
+            f"Unsupported subtitle mode '{value}'. Choose from: {', '.join(sorted(SUPPORTED_SUBTITLE_MODES))}."
+        )
+    return mode
+
+
+def _normalize_audio_tracks(value: Any) -> tuple[str, list[int]]:
+    """Return (mode, indices) where mode is default, all, or explicit."""
+    text = str(value if value is not None else "default").strip().lower()
+    if not text or text == "default":
+        return "default", []
+    if text == "all":
+        return "all", []
+    indices: list[int] = []
+    for part in text.split(","):
+        token = part.strip()
+        if not token:
+            continue
+        if not token.isdigit():
+            raise ValueError(
+                f"Invalid audio tracks '{value}'. Use 'default', 'all', or comma-separated indexes like '0,2'."
+            )
+        index = int(token)
+        if index not in indices:
+            indices.append(index)
+    if not indices:
+        raise ValueError(
+            f"Invalid audio tracks '{value}'. Use 'default', 'all', or comma-separated indexes like '0,2'."
+        )
+    return "explicit", indices
+
+
+def _subtitle_codec_for_format(target_format: str, output_path: Optional[str] = None) -> str:
+    fmt = str(target_format or "").strip().lower().lstrip(".")
+    if fmt == "srt":
+        return "srt"
+    if fmt in ("vtt", "webvtt"):
+        return "webvtt"
+    if fmt in ("ass", "ssa"):
+        return "ass"
+    if fmt in ("mp4", "mov", "m4v"):
+        return "mov_text"
+    if fmt == "webm":
+        return "webvtt"
+    if fmt in ("mkv", "av1"):
+        return "srt"
+    if output_path:
+        ext = os.path.splitext(output_path)[1].lower().lstrip(".")
+        if ext in ("srt", "vtt", "ass", "ssa"):
+            return _subtitle_codec_for_format(ext)
+    return "srt"
+
+
+def _target_audio_max_channels(target_format: str, planned_audio_codec: Optional[str] = None) -> Optional[int]:
+    fmt = str(target_format or "").strip().lower().lstrip(".")
+    codec = str(planned_audio_codec or "").strip().lower()
+    if codec in _STEREO_ONLY_AUDIO_CODECS:
+        return 2
+    if fmt in _STEREO_ONLY_AUDIO_FORMATS:
+        return 2
+    return None
+
+
+def _should_downmix_to_stereo(
+    audio_channels: str,
+    input_channels: int,
+    target_format: str,
+    planned_audio_codec: Optional[str] = None,
+) -> bool:
+    if input_channels <= 2:
+        return False
+    if audio_channels == "stereo":
+        return True
+    if audio_channels == "mono":
+        return False
+    max_channels = _target_audio_max_channels(target_format, planned_audio_codec)
+    return max_channels is not None and input_channels > max_channels
+
+
+def _command_requests_subtitles(cmd: list) -> bool:
+    if "-c:s" in cmd or "-codec:s" in cmd:
+        return True
+    for index, token in enumerate(cmd[:-1]):
+        if str(token) == "-map" and ":s" in str(cmd[index + 1]):
+            return True
+    return False
 
 
 def is_stream_copy_safe(
@@ -147,6 +381,19 @@ def is_stream_copy_safe(
     bitrate: Optional[str] = None,
     audio_bitrate: Optional[str] = None,
     fps: Optional[int] = None,
+    video_codec: str = "auto",
+    color_depth: str = "auto",
+    hdr_mode: str = "auto",
+    video_profile: Optional[str] = None,
+    crop: Optional[str] = None,
+    rotate: str = "none",
+    deinterlace: str = "off",
+    watermark: Optional[str] = None,
+    custom_vf: Optional[str] = None,
+    custom_af: Optional[str] = None,
+    subtitle_mode: str = "auto",
+    audio_channels: str = "preserve",
+    audio_tracks: str = "default",
 ) -> bool:
     """
     Determines if stream copy (-c copy) is safe without quality loss or container corruption.
@@ -159,8 +406,36 @@ def is_stream_copy_safe(
     5. Sample rate must match the source audio stream (no resampling requested).
     6. reconstruct_frequency_loss must be False (requires harmonic exciter filter).
     7. fps must be None (changing frame rate requires video transcoding).
+    8. Explicit video codec, color depth, tonemap, or profile requests require transcoding.
+    9. Any transform filter, burned subtitle, channel remap, or explicit track map requires transcoding.
     """
     if normalize_audio or reconstruct_frequency_loss or fps is not None:
+        return False
+
+    if crop is not None and str(crop).strip() and str(crop).strip().lower() != "none":
+        return False
+    if str(rotate or "none").strip().lower() != "none":
+        return False
+    if str(deinterlace or "off").strip().lower() != "off":
+        return False
+    if watermark or (custom_vf and str(custom_vf).strip()) or (custom_af and str(custom_af).strip()):
+        return False
+    if _normalize_subtitle_mode(subtitle_mode) == "burn":
+        return False
+    if _normalize_audio_channels(audio_channels) in ("stereo", "mono"):
+        return False
+    if _normalize_audio_tracks(audio_tracks)[0] != "default":
+        return False
+
+    sample_rate = _normalize_sample_rate(sample_rate)
+
+    if _normalize_video_codec(video_codec) != "auto":
+        return False
+    if str(color_depth or "auto").strip().lower() != "auto":
+        return False
+    if str(hdr_mode or "auto").strip().lower() == "tonemap-sdr":
+        return False
+    if video_profile is not None:
         return False
 
     if bitrate and bitrate.lower() in ("high", "balanced", "small"):
@@ -321,7 +596,28 @@ def adapt_ffmpeg_command(cmd: list[str], stderr: bytes | str | None) -> Optional
     )
     if any(err in text for err in pix_fmt_errors) and "-pix_fmt" in mutated:
         idx = mutated.index("-pix_fmt")
-        if idx + 1 < len(mutated) and mutated[idx + 1] != "yuv420p":
+        current_pix_fmt = str(mutated[idx + 1]) if idx + 1 < len(mutated) else ""
+        current_lower = current_pix_fmt.lower()
+        joined_cmd = " ".join(str(part) for part in mutated).lower()
+        requests_ten_bit = (
+            current_lower in {
+                "yuv420p10le", "yuv422p10le", "yuv444p10le", "gbrp10le",
+                "p010le", "p010be", "yuv420p10be", "yuv422p10be", "yuv444p10be",
+            }
+            or "10le" in current_lower
+            or "10be" in current_lower
+            or current_lower.startswith("p010")
+        )
+        requests_hdr = any(marker in joined_cmd for marker in ("bt2020", "smpte2084", "arib-std-b67"))
+        # Preserve intentional 10-bit/HDR encodes instead of silently stripping to 8-bit.
+        # Recovery handles hardware -> CPU 10-bit fallback for encoders that reject the format.
+        has_video_encoder = "-c:v" in mutated
+        ten_bit_unconditional = current_lower in {"yuv420p10le", "yuv420p10be", "p010le", "p010be"}
+        if (
+            current_lower != "yuv420p"
+            and not requests_hdr
+            and not (requests_ten_bit and (has_video_encoder or ten_bit_unconditional))
+        ):
             mutated[idx + 1] = "yuv420p"
             changed = True
 
@@ -474,7 +770,9 @@ def adapt_ffmpeg_command(cmd: list[str], stderr: bytes | str | None) -> Optional
     )
     is_sub_or_data = any(w in text for w in ("subtitle", "subrip", "data", "teletext", "ass", "srt", "pgssub", "dvd_subtitle", "in stream #0:2"))
     if any(err in text for err in sub_errors) and is_sub_or_data:
-        if "-sn" not in mutated:
+        # Do not strip subtitles when the command explicitly copies, converts,
+        # or extracts subtitle streams.
+        if "-sn" not in mutated and not _command_requests_subtitles(mutated):
             mutated.insert(-1, "-sn")
             changed = True
         if "-dn" not in mutated:
@@ -610,7 +908,7 @@ def build_ffmpeg_args(
     metadata: Optional[Dict[str, str]] = None,
     cover_path: Optional[str] = None,
     probed_info: Optional[Dict[str, Any]] = None,
-    fps: Optional[int] = None,
+    fps: Optional[float] = None,
     stream_copy: bool = False,
     input_sample_rate: Optional[int] = None,
     measured_loudness: Optional[Dict[str, str]] = None,
@@ -618,11 +916,65 @@ def build_ffmpeg_args(
     end_time: Optional[str] = None,
     reconstruct_frequency_loss: bool = False,
     audio_bitrate: Optional[str] = None,
+    video_codec: str = "auto",
+    color_depth: str = "auto",
+    hdr_mode: str = "auto",
+    video_profile: Optional[str] = None,
+    subtitle_mode: str = "auto",
+    subtitle_file: Optional[str] = None,
+    audio_tracks: str = "default",
+    audio_channels: str = "preserve",
+    crop: Optional[str] = None,
+    rotate: str = "none",
+    deinterlace: str = "off",
+    watermark: Optional[str] = None,
+    watermark_pos: str = "bottom-right",
+    custom_vf: Optional[str] = None,
+    custom_af: Optional[str] = None,
 ) -> list:
     """Constructs command line argument list for FFmpeg transcode or instant stream remuxing."""
     target_format = target_format.lower().strip(".")
     active_gpu = use_gpu if use_gpu is not None else use_nvenc
     has_valid_cover = bool(cover_path and os.path.exists(cover_path))
+
+    sample_rate = _normalize_sample_rate(sample_rate)
+    audio_channels_norm = _normalize_audio_channels(audio_channels)
+    subtitle_mode_norm = _normalize_subtitle_mode(subtitle_mode)
+    audio_tracks_mode, audio_track_indices = _normalize_audio_tracks(audio_tracks)
+    validated_custom_af = validate_custom_filter(custom_af, "af") if custom_af else ""
+    validated_custom_vf = validate_custom_filter(custom_vf, "vf") if custom_vf else ""
+
+    video_codec_norm = _normalize_video_codec(video_codec)
+    color_depth_norm = str(color_depth or "auto").strip().lower()
+    hdr_mode_norm = str(hdr_mode or "auto").strip().lower()
+    if color_depth_norm not in SUPPORTED_COLOR_DEPTHS:
+        raise ValueError(
+            f"Unsupported color depth '{color_depth}'. Choose from: {', '.join(sorted(SUPPORTED_COLOR_DEPTHS))}."
+        )
+    if hdr_mode_norm not in SUPPORTED_HDR_MODES:
+        raise ValueError(
+            f"Unsupported HDR mode '{hdr_mode}'. Choose from: {', '.join(sorted(SUPPORTED_HDR_MODES))}."
+        )
+    if target_format in SUPPORTED_VIDEO_FORMATS:
+        _validate_video_codec_compatibility(video_codec_norm, target_format)
+
+    # Standalone subtitle conversion and subtitle-stream extraction
+    if target_format in SUPPORTED_SUBTITLE_FORMATS or subtitle_mode_norm == "extract":
+        if subtitle_mode_norm == "extract":
+            out_ext = os.path.splitext(output_path)[1].lower().lstrip(".")
+            codec_format = out_ext if out_ext in SUPPORTED_SUBTITLE_FORMATS else target_format
+        else:
+            codec_format = target_format
+        subtitle_codec = _subtitle_codec_for_format(codec_format, output_path)
+        cmd = [get_ffmpeg_binary(), "-y", "-nostdin", "-hide_banner", "-loglevel", "error"]
+        if start_time:
+            cmd.extend(["-ss", start_time])
+        if end_time:
+            cmd.extend(["-to", end_time])
+        cmd.extend(["-protocol_whitelist", SAFE_FFMPEG_PROTOCOLS])
+        cmd.extend(["-i", input_path])
+        cmd.extend(["-vn", "-an", "-map", "0:s:0?", "-c:s", subtitle_codec, "-threads", "0", output_path])
+        return cmd
 
     # Current FFmpeg builds scope -thread_queue_size to output muxers. Local
     # file inputs do not need a custom demux queue, so omit it before each -i.
@@ -638,9 +990,16 @@ def build_ffmpeg_args(
         cmd.extend(["-protocol_whitelist", SAFE_FFMPEG_PROTOCOLS])
         cmd.extend(["-i", input_path])
         can_embed_art = has_valid_cover and target_format in ("mp3", "flac", "m4a")
+        next_input_index = 1
         if can_embed_art:
             cmd.extend(["-i", cover_path])
             cmd.extend(["-map", "0:a", "-map", "1:v"])
+            next_input_index = 2
+        subtitle_input_index = None
+        if subtitle_file and subtitle_mode_norm in ("copy", "convert") and target_format in SUPPORTED_VIDEO_FORMATS:
+            cmd.extend(["-i", subtitle_file])
+            subtitle_input_index = next_input_index
+            next_input_index += 1
         if metadata:
             for k, v in metadata.items():
                 if v:
@@ -660,7 +1019,19 @@ def build_ffmpeg_args(
             else:
                 cmd.extend(["-vn", "-c:a", "copy"])
         elif target_format in SUPPORTED_VIDEO_FORMATS:
-            cmd.extend(["-c:v", "copy", "-c:a", "copy"])
+            if subtitle_mode_norm in ("copy", "convert"):
+                cmd.extend(["-map", "0:v:0?", "-map", "0:a:0?"])
+                if subtitle_input_index is not None:
+                    cmd.extend(["-map", f"{subtitle_input_index}:0"])
+                else:
+                    cmd.extend(["-map", "0:s?"])
+                cmd.extend(["-c:v", "copy", "-c:a", "copy"])
+                subtitle_codec = "copy" if subtitle_mode_norm == "copy" else _subtitle_codec_for_format(target_format, output_path)
+                cmd.extend(["-c:s", subtitle_codec])
+            else:
+                cmd.extend(["-c:v", "copy", "-c:a", "copy"])
+                if subtitle_mode_norm in ("strip", "burn"):
+                    cmd.append("-sn")
         cmd.extend(["-threads", "0"])
         cmd.append(output_path)
         return cmd
@@ -671,15 +1042,108 @@ def build_ffmpeg_args(
     ffmpeg_bin = get_ffmpeg_binary()
     cmd = [ffmpeg_bin, "-y", "-nostdin", "-hide_banner", "-loglevel", "info" if normalize_audio else "error"]
 
-    # Resolve the encoder once so decode acceleration and encode args stay consistent
+    # Resolve source video color metadata and encoder once so decode acceleration,
+    # 10-bit/HDR pixel format selection, and encode args stay consistent.
+    resolved_info = None
+    color_info = inspect_video_color(None)
+    resolved_codec = "h264"
+    hdr_preserve_active = False
+    want_10bit = False
+    effective_depth = color_depth_norm
+    if target_format in SUPPORTED_VIDEO_FORMATS and target_format != "gif":
+        resolved_info = (
+            probed_info
+            if probed_info is not None
+            else (probe_media_streams(input_path) if input_path and os.path.exists(input_path) else None)
+        )
+        color_info = inspect_video_color(resolved_info)
+        source_is_hdr = bool(color_info.get("is_hdr"))
+        hdr_preserve_requested = hdr_mode_norm == "preserve"
+        resolved_codec = _resolve_output_video_codec(
+            target_format, video_codec_norm, hdr_preserve_requested=hdr_preserve_requested
+        )
+        hdr_preserve_active = (
+            hdr_mode_norm != "tonemap-sdr"
+            and resolved_codec in _TEN_BIT_CAPABLE_CODECS
+            and (
+                hdr_preserve_requested
+                or (hdr_mode_norm == "auto" and source_is_hdr)
+            )
+        )
+        if hdr_mode_norm == "tonemap-sdr":
+            want_10bit = False
+        elif color_depth_norm == "10bit":
+            want_10bit = True
+        elif color_depth_norm == "8bit":
+            want_10bit = False
+        elif hdr_preserve_active:
+            want_10bit = True
+        elif resolved_codec == "prores":
+            want_10bit = True
+        if want_10bit:
+            effective_depth = "10bit"
+        elif hdr_mode_norm == "tonemap-sdr" or color_depth_norm == "8bit":
+            effective_depth = "8bit"
+        else:
+            effective_depth = "auto"
+
     enc_spec = None
-    if active_gpu and target_format in HARDWARE_VIDEO_FORMATS:
-        effective_gpu_codec = gpu_codec or ("av1" if target_format == "av1" else None)
-        enc_spec = get_best_hardware_encoder(preferred_codec=effective_gpu_codec)
+    if target_format in SUPPORTED_VIDEO_FORMATS and target_format != "gif":
+        if video_codec_norm in {"prores", "dnxhr", "ffv1", "vp9"}:
+            enc_spec = get_best_hardware_encoder(
+                preferred_codec=None,
+                target_format=target_format,
+                video_codec=video_codec_norm,
+                color_depth=effective_depth,
+                hdr_mode=hdr_mode_norm,
+                video_profile=video_profile,
+            )
+        elif active_gpu and target_format in HARDWARE_VIDEO_FORMATS:
+            if gpu_codec:
+                effective_gpu_codec = gpu_codec
+            elif video_codec_norm == "av1" or target_format == "av1":
+                effective_gpu_codec = "av1"
+            elif video_codec_norm == "hevc":
+                effective_gpu_codec = "hevc"
+            elif video_codec_norm == "auto" and resolved_codec == "hevc":
+                effective_gpu_codec = "hevc"
+            else:
+                effective_gpu_codec = None
+            if (
+                video_codec_norm == "auto"
+                and color_depth_norm == "auto"
+                and hdr_mode_norm == "auto"
+                and not want_10bit
+                and resolved_codec != "hevc"
+            ):
+                enc_spec = get_best_hardware_encoder(preferred_codec=effective_gpu_codec)
+            else:
+                enc_spec = get_best_hardware_encoder(
+                    preferred_codec=effective_gpu_codec,
+                    target_format=target_format,
+                    video_codec=video_codec_norm,
+                    color_depth=effective_depth,
+                    hdr_mode=hdr_mode_norm,
+                    video_profile=video_profile,
+                )
+        elif video_codec_norm in {"hevc", "av1", "h264"}:
+            cpu_pref = {"hevc": "libx265", "av1": "libsvtav1", "h264": "libx264"}[video_codec_norm]
+            enc_spec = get_best_hardware_encoder(
+                preferred_codec=cpu_pref,
+                target_format=target_format,
+                video_codec=video_codec_norm,
+                color_depth=effective_depth,
+                hdr_mode=hdr_mode_norm,
+                video_profile=video_profile,
+            )
 
     # Peak GPU Acceleration: offload video decoding to GPU silicon when hardware acceleration is
     # active. VAAPI is excluded: it uses software decode plus an explicit hwupload filter below.
-    if enc_spec is not None and enc_spec.get("has_gpu", True) and enc_spec["encoder"] != "h264_vaapi":
+    if (
+        enc_spec is not None
+        and enc_spec.get("has_gpu", True)
+        and not str(enc_spec.get("encoder", "")).endswith("_vaapi")
+    ):
         cmd.extend(["-hwaccel", "auto"])
 
     if start_time:
@@ -688,9 +1152,24 @@ def build_ffmpeg_args(
         cmd.extend(["-to", end_time])
     cmd.extend(["-protocol_whitelist", SAFE_FFMPEG_PROTOCOLS])
     cmd.extend(["-i", input_path])
+    next_input_index = 1
     if can_embed_art:
         cmd.extend(["-i", cover_path])
         cmd.extend(["-map", "0:a", "-map", "1:v"])
+        next_input_index = 2
+
+    watermark_active = bool(watermark) and target_format in SUPPORTED_VIDEO_FORMATS and target_format != "gif"
+    watermark_index = None
+    if watermark_active:
+        cmd.extend(["-i", watermark])
+        watermark_index = next_input_index
+        next_input_index += 1
+
+    subtitle_input_index = None
+    if subtitle_file and subtitle_mode_norm in ("copy", "convert") and target_format in SUPPORTED_VIDEO_FORMATS:
+        cmd.extend(["-i", subtitle_file])
+        subtitle_input_index = next_input_index
+        next_input_index += 1
 
     # Metadata tags
     if metadata:
@@ -702,6 +1181,12 @@ def build_ffmpeg_args(
     if target_format in SUPPORTED_AUDIO_FORMATS:
         if not can_embed_art:
             cmd.append("-vn")
+        if not can_embed_art and audio_tracks_mode != "default":
+            if audio_tracks_mode == "all":
+                cmd.extend(["-map", "0:a"])
+            else:
+                for track_index in audio_track_indices:
+                    cmd.extend(["-map", f"0:a:{track_index}"])
 
         # Audio filters: Resampling must precede loudnorm so that:
         # 1. Loudnorm normalizes the resampled stream directly.
@@ -725,7 +1210,7 @@ def build_ffmpeg_args(
             input_sample_fmt = str(a_streams[0].get("sample_fmt", "") or "").lower()
 
         # Multi-channel phase-safe downmixing to stereo (ITU-R BS.775 with auto-attenuation)
-        if input_channels > 2:
+        if _should_downmix_to_stereo(audio_channels_norm, input_channels, target_format):
             audio_filters.append(_stereo_downmix_filter(input_channels))
 
         # Avoid a resampler pass when the output rate already matches the source stream.
@@ -743,8 +1228,14 @@ def build_ffmpeg_args(
             # when converting floating-point audio to integer formats
             audio_filters.append("alimiter=limit=0.999:attack=5:release=50:asc=1")
 
+        if validated_custom_af:
+            audio_filters.append(validated_custom_af)
+
         if audio_filters:
             cmd.extend(["-af", ",".join(audio_filters)])
+
+        if audio_channels_norm == "mono":
+            cmd.extend(["-ac", "1"])
 
         if sample_rate:
             cmd.extend(["-ar", str(sample_rate)])
@@ -801,6 +1292,14 @@ def build_ffmpeg_args(
         video_quality = VIDEO_QUALITY_SETTINGS.get(
             (bitrate or "").lower(), VIDEO_QUALITY_SETTINGS["balanced"]
         )
+        transform_filters = build_video_transform_filters(
+            crop=crop,
+            rotate=rotate,
+            deinterlace=deinterlace,
+            subtitle_burn_path=(subtitle_file if subtitle_mode_norm == "burn" else None),
+            custom_vf=validated_custom_vf,
+            input_path=input_path,
+        )
         if target_format == "gif":
             cmd.append("-an")
             cmd.extend(["-loop", "0"])
@@ -823,14 +1322,12 @@ def build_ffmpeg_args(
             else:
                 scale_filter = "scale=480:-2:flags=lanczos,"
 
-            vf = f"fps={gif_fps},{scale_filter}split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3"
+            transform_prefix = ",".join(transform_filters)
+            if transform_prefix:
+                transform_prefix += ","
+            vf = f"{transform_prefix}fps={gif_fps},{scale_filter}split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3"
             cmd.extend(["-vf", vf])
         else:
-            resolved_info = (
-                probed_info
-                if probed_info is not None
-                else (probe_media_streams(input_path) if input_path and os.path.exists(input_path) else None)
-            )
             if fps:
                 cmd.extend(["-r", str(fps), "-fps_mode", "cfr"])
             else:
@@ -862,7 +1359,7 @@ def build_ffmpeg_args(
                         else:
                             cmd.extend(["-fps_mode", "cfr"])
 
-            video_filters = []
+            video_filters = list(transform_filters)
             if resolution == "4k":
                 video_filters.append("scale=-2:2160")
             elif resolution == "1440p":
@@ -874,6 +1371,18 @@ def build_ffmpeg_args(
             elif resolution == "480p":
                 video_filters.append("scale=-2:480")
 
+            use_vp9_encoder = (
+                video_codec_norm == "vp9"
+                or (video_codec_norm == "auto" and target_format == "webm")
+            )
+            planned_audio_codec = None
+            if enc_spec is not None and enc_spec.get("audio_codec"):
+                planned_audio_codec = enc_spec["audio_codec"]
+            elif use_vp9_encoder and target_format == "webm":
+                planned_audio_codec = "libopus"
+            else:
+                _, planned_audio_codec = VIDEO_ENCODER_PROFILES.get(target_format, ("libx264", "aac"))
+
             audio_filters = []
             v_a_streams = [s for s in (resolved_info.get("streams", []) if resolved_info else []) if s.get("codec_type") == "audio"]
             input_channels = 2
@@ -882,7 +1391,9 @@ def build_ffmpeg_args(
                     input_channels = int(v_a_streams[0].get("channels", 2) or 2)
                 except (ValueError, TypeError):
                     input_channels = 2
-            if input_channels > 2:
+            if _should_downmix_to_stereo(
+                audio_channels_norm, input_channels, target_format, planned_audio_codec
+            ):
                 audio_filters.append(_stereo_downmix_filter(input_channels))
 
             if reconstruct_frequency_loss:
@@ -891,87 +1402,205 @@ def build_ffmpeg_args(
             if normalize_audio:
                 audio_filters.append(build_loudnorm_filter(measured_loudness))
 
+            if validated_custom_af:
+                audio_filters.append(validated_custom_af)
+
             if audio_filters:
                 cmd.extend(["-af", ",".join(audio_filters)])
 
+            if audio_channels_norm == "mono":
+                cmd.extend(["-ac", "1"])
+
             eff_a_bitrate = (audio_bitrate or video_quality.get("audio_bitrate", "original")).lower().strip()
             can_copy_audio = False
-            if eff_a_bitrate in ("original", "source", "copy") and not audio_filters and not reconstruct_frequency_loss:
+            if (
+                eff_a_bitrate in ("original", "source", "copy")
+                and not audio_filters
+                and not reconstruct_frequency_loss
+                and audio_channels_norm == "preserve"
+                and audio_tracks_mode == "default"
+            ):
                 a_streams = [s for s in (resolved_info.get("streams", []) if resolved_info else []) if s.get("codec_type") == "audio"]
                 if a_streams:
                     a_codec = (a_streams[0].get("codec_name") or "").lower()
                     can_copy_audio = is_audio_codec_compatible_with_container(a_codec, target_format)
                 elif not resolved_info and not os.path.exists(input_path):
                     can_copy_audio = False
-
-            if target_format == "webm":
-                cmd.extend([
-                    "-c:v", "libvpx-vp9",
-                    "-row-mt", "1",
-                    "-cpu-used", "4",
-                    "-crf", str(video_quality["crf"]),
-                    "-b:v", "0",
-                ])
-                if can_copy_audio:
-                    cmd.extend(["-c:a", "copy"])
-                else:
-                    target_a_bitrate = _normalize_lossy_audio_bitrate(eff_a_bitrate, "320k")
-                    cmd.extend([
-                        "-c:a", "libopus",
-                        "-b:a", target_a_bitrate
-                    ])
-                    if sample_rate:
-                        cmd.extend(["-ar", str(sample_rate)])
-            else:
-                if enc_spec is not None:
-                    if enc_spec["encoder"] == "h264_vaapi":
-                        # Software decode: upload frames to the VAAPI render device before encoding
-                        video_filters.append("format=nv12")
-                        video_filters.append("hwupload")
+            if use_vp9_encoder:
+                if enc_spec is not None and enc_spec.get("encoder") == "libvpx-vp9":
                     encoder_args = _apply_video_quality_to_encoder_args(
-                        enc_spec["args"], enc_spec["encoder"], (bitrate or "").lower(), resolution=resolution
+                        enc_spec["args"], "libvpx-vp9", (bitrate or "").lower(), resolution=resolution
                     )
-                    cmd.extend(encoder_args)
                 else:
-                    video_codec, _ = VIDEO_ENCODER_PROFILES.get(
-                        target_format, ("libx264", "aac")
-                    )
-                    if video_codec == "libx264":
-                        cpu_preset = {
-                            "original": "slow",
-                            "best": "slow",
-                            "high": "medium",
-                            "balanced": "veryfast",
-                            "small": "veryfast",
-                        }.get((bitrate or "").lower(), "veryfast")
-                        cmd.extend([
-                            "-c:v", video_codec, "-preset", cpu_preset,
-                            "-crf", str(video_quality["crf"]), "-pix_fmt", "yuv420p"
-                        ])
-                    elif video_codec == "libsvtav1":
-                        svt_preset = {"original": "4", "best": "4", "high": "5", "balanced": "6", "small": "8"}.get((bitrate or "").lower(), "6")
-                        svt_crf = {"original": "20", "best": "20", "high": "24", "balanced": "28", "small": "34"}.get((bitrate or "").lower(), "28")
-                        cmd.extend(["-c:v", video_codec, "-preset", svt_preset, "-crf", svt_crf, "-pix_fmt", "yuv420p"])
-                    else:
-                        quantizer = {"original": "2", "best": "2", "high": "3", "balanced": "5", "small": "8"}.get(
-                            (bitrate or "").lower(), "5"
-                        )
-                        cmd.extend(["-c:v", video_codec, "-q:v", quantizer, "-pix_fmt", "yuv420p"])
-
-                _, audio_codec = VIDEO_ENCODER_PROFILES.get(target_format, ("libx264", "aac"))
-                if can_copy_audio:
-                    cmd.extend(["-c:a", "copy"])
-                else:
-                    target_a_bitrate = _normalize_lossy_audio_bitrate(eff_a_bitrate, "320k")
+                    vp9_pix_fmt = "yuv420p10le" if want_10bit else "yuv420p"
+                    encoder_args = [
+                        "-c:v", "libvpx-vp9",
+                        "-row-mt", "1",
+                        "-cpu-used", "4",
+                        "-crf", str(video_quality["crf"]),
+                        "-b:v", "0",
+                        "-pix_fmt", vp9_pix_fmt,
+                    ]
+                cmd.extend(encoder_args)
+            elif enc_spec is not None:
+                enc_name = enc_spec["encoder"]
+                if enc_name.endswith("_vaapi"):
+                    # Software decode: upload frames to the VAAPI render device before encoding
+                    upload_fmt = "p010le" if (want_10bit and enc_name == "hevc_vaapi") else "nv12"
+                    video_filters.append(f"format={upload_fmt}")
+                    video_filters.append("hwupload")
+                encoder_args = _apply_video_quality_to_encoder_args(
+                    enc_spec["args"], enc_name, (bitrate or "").lower(), resolution=resolution
+                )
+                cmd.extend(encoder_args)
+            else:
+                cpu_video_codec, _ = VIDEO_ENCODER_PROFILES.get(
+                    target_format, ("libx264", "aac")
+                )
+                if video_codec_norm == "auto" and resolved_codec == "hevc" and hdr_mode_norm == "preserve":
+                    cpu_video_codec = "libx265"
+                if cpu_video_codec == "libx264":
+                    cpu_preset = {
+                        "original": "slow",
+                        "best": "slow",
+                        "high": "medium",
+                        "balanced": "veryfast",
+                        "small": "veryfast",
+                    }.get((bitrate or "").lower(), "veryfast")
                     cmd.extend([
-                        "-c:a", audio_codec,
-                        "-b:a", target_a_bitrate
+                        "-c:v", cpu_video_codec, "-preset", cpu_preset,
+                        "-crf", str(video_quality["crf"]), "-pix_fmt", "yuv420p"
                     ])
-                    if sample_rate:
-                        cmd.extend(["-ar", str(sample_rate)])
+                elif cpu_video_codec == "libx265":
+                    cpu_preset = {
+                        "original": "slow",
+                        "best": "slow",
+                        "high": "medium",
+                        "balanced": "veryfast",
+                        "small": "veryfast",
+                    }.get((bitrate or "").lower(), "medium")
+                    cmd.extend([
+                        "-c:v", "libx265", "-preset", cpu_preset,
+                        "-crf", str(video_quality["crf"]),
+                        "-pix_fmt", "yuv420p10le" if want_10bit else "yuv420p",
+                    ])
+                elif cpu_video_codec == "libsvtav1":
+                    svt_preset = {"original": "4", "best": "4", "high": "5", "balanced": "6", "small": "8"}.get((bitrate or "").lower(), "6")
+                    svt_crf = {"original": "20", "best": "20", "high": "24", "balanced": "28", "small": "34"}.get((bitrate or "").lower(), "28")
+                    cmd.extend([
+                        "-c:v", cpu_video_codec, "-preset", svt_preset, "-crf", svt_crf,
+                        "-pix_fmt", "yuv420p10le" if want_10bit else "yuv420p",
+                    ])
+                elif cpu_video_codec == "dnxhd":
+                    dnx_profile = "dnxhr_hqx" if want_10bit else "dnxhr_hq"
+                    dnx_pix_fmt = "yuv422p10le" if want_10bit else "yuv422p"
+                    cmd.extend(["-c:v", "dnxhd", "-profile:v", dnx_profile, "-pix_fmt", dnx_pix_fmt])
+                elif cpu_video_codec == "prores_ks":
+                    cmd.extend([
+                        "-c:v", "prores_ks", "-profile:v", "3", "-vendor", "apl0",
+                        "-pix_fmt", "yuv422p10le",
+                    ])
+                elif cpu_video_codec == "ffv1":
+                    cmd.extend([
+                        "-c:v", "ffv1", "-level", "3", "-coder", "1", "-context", "1",
+                        "-g", "1", "-slices", "24", "-slicecrc", "1",
+                        "-pix_fmt", "yuv420p10le" if want_10bit else "yuv420p",
+                    ])
+                elif cpu_video_codec == "libvpx-vp9":
+                    cmd.extend([
+                        "-c:v", "libvpx-vp9", "-row-mt", "1", "-cpu-used", "4",
+                        "-crf", str(video_quality["crf"]), "-b:v", "0",
+                        "-pix_fmt", "yuv420p10le" if want_10bit else "yuv420p",
+                    ])
+                else:
+                    quantizer = {"original": "2", "best": "2", "high": "3", "balanced": "5", "small": "8"}.get(
+                        (bitrate or "").lower(), "5"
+                    )
+                    cmd.extend(["-c:v", cpu_video_codec, "-q:v", quantizer, "-pix_fmt", "yuv420p"])
 
-            if video_filters:
+            # Audio codec selection
+            if can_copy_audio:
+                cmd.extend(["-c:a", "copy"])
+            else:
+                target_a_bitrate = _normalize_lossy_audio_bitrate(eff_a_bitrate, "320k")
+                if enc_spec is not None and enc_spec.get("audio_codec"):
+                    audio_codec = enc_spec["audio_codec"]
+                elif use_vp9_encoder and target_format == "webm":
+                    audio_codec = "libopus"
+                else:
+                    _, audio_codec = VIDEO_ENCODER_PROFILES.get(target_format, ("libx264", "aac"))
+                if audio_codec in _LOSSLESS_AUDIO_CODECS:
+                    cmd.extend(["-c:a", audio_codec])
+                else:
+                    cmd.extend(["-c:a", audio_codec, "-b:a", target_a_bitrate])
+                if sample_rate:
+                    cmd.extend(["-ar", str(sample_rate)])
+
+            # HEVC Apple/browser compatibility tag on MP4/MOV/M4V containers
+            hevc_selected = (
+                video_codec_norm == "hevc"
+                or resolved_codec == "hevc"
+                or (enc_spec is not None and str(enc_spec.get("encoder", "")).startswith("hevc"))
+            )
+            if hevc_selected and target_format in {"mp4", "mov", "m4v"} and "-tag:v" not in cmd:
+                cmd.extend(["-tag:v", "hvc1"])
+
+            # HDR metadata pass-through or SDR tonemap handling
+            if hdr_preserve_active:
+                source_transfer = str(color_info.get("color_transfer") or "").lower()
+                out_transfer = source_transfer if source_transfer in {"smpte2084", "arib-std-b67"} else "smpte2084"
+                _set_cmd_flag(cmd, "-color_primaries", "bt2020")
+                _set_cmd_flag(cmd, "-color_trc", out_transfer)
+                _set_cmd_flag(cmd, "-colorspace", "bt2020nc")
+            elif hdr_mode_norm == "tonemap-sdr":
+                if _active_has_zscale_support():
+                    video_filters.append(_HDR_TONEMAP_SDR_FILTER)
+                else:
+                    _set_cmd_flag(cmd, "-color_primaries", "bt709")
+                    _set_cmd_flag(cmd, "-color_trc", "bt709")
+                    _set_cmd_flag(cmd, "-colorspace", "bt709")
+                    _set_cmd_flag(cmd, "-pix_fmt", "yuv420p")
+
+            explicit_video_mapping = (
+                watermark_active
+                or subtitle_mode_norm in ("copy", "convert")
+                or audio_tracks_mode != "default"
+            )
+            if watermark_active:
+                vf_chain = ",".join(video_filters)
+                overlay_expr = watermark_overlay_expr(watermark_pos)
+                if vf_chain:
+                    filter_complex = (
+                        f"[0:v]{vf_chain}[vbase];"
+                        f"[vbase][{watermark_index}:v]{overlay_expr}[vout]"
+                    )
+                else:
+                    filter_complex = f"[0:v][{watermark_index}:v]{overlay_expr}[vout]"
+                cmd.extend(["-filter_complex", filter_complex, "-map", "[vout]"])
+            elif video_filters:
                 cmd.extend(["-vf", ",".join(video_filters)])
+
+            if explicit_video_mapping:
+                if not watermark_active:
+                    cmd.extend(["-map", "0:v:0?"])
+                if audio_tracks_mode == "default":
+                    cmd.extend(["-map", "0:a:0?"])
+                elif audio_tracks_mode == "all":
+                    cmd.extend(["-map", "0:a"])
+                else:
+                    for track_index in audio_track_indices:
+                        cmd.extend(["-map", f"0:a:{track_index}"])
+                if subtitle_mode_norm in ("copy", "convert"):
+                    if subtitle_input_index is not None:
+                        cmd.extend(["-map", f"{subtitle_input_index}:0"])
+                    else:
+                        cmd.extend(["-map", "0:s?"])
+            if subtitle_mode_norm in ("strip", "burn"):
+                cmd.append("-sn")
+            if subtitle_mode_norm == "copy":
+                cmd.extend(["-c:s", "copy"])
+            elif subtitle_mode_norm == "convert":
+                cmd.extend(["-c:s", _subtitle_codec_for_format(target_format, output_path)])
     # 3. Still-image export (stories and captured image media)
     elif target_format in SUPPORTED_IMAGE_FORMATS:
         cmd.extend(["-an", "-frames:v", "1"])
@@ -1063,6 +1692,58 @@ def _extract_png_frame(input_path: str, output_path: str, abort_event: Optional[
     return output_path
 
 
+def _extract_embedded_subtitle(input_path: str, temp_dir: str, ffmpeg_bin: str) -> Optional[str]:
+    """Extract the first embedded subtitle stream to an SRT file for burn-in."""
+    probe = probe_media_streams(input_path)
+    if not probe:
+        return None
+    has_subtitle = any(
+        isinstance(stream, dict) and stream.get("codec_type") == "subtitle"
+        for stream in probe.get("streams", [])
+    )
+    if not has_subtitle:
+        return None
+    os.makedirs(temp_dir, exist_ok=True)
+    output_path = os.path.join(temp_dir, f".janeconverter-burn-{os.getpid()}-{int(time.time() * 1000)}.srt")
+    cmd = [
+        ffmpeg_bin,
+        "-y",
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-protocol_whitelist",
+        SAFE_FFMPEG_PROTOCOLS,
+        "-i",
+        input_path,
+        "-vn",
+        "-an",
+        "-map",
+        "0:s:0",
+        "-c:s",
+        "srt",
+        output_path,
+    ]
+    try:
+        res = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            timeout=120.0,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    if res.returncode == 0 and os.path.isfile(output_path) and os.path.getsize(output_path) > 0:
+        return output_path
+    try:
+        os.remove(output_path)
+    except OSError:
+        pass
+    return None
+
+
 def _convert_media_impl(
     input_path: str,
     output_dir: str,
@@ -1079,7 +1760,7 @@ def _convert_media_impl(
     cover_path: Optional[str] = None,
     abort_event: Optional[Any] = None,
     progress_callback: Optional[Callable[[float, str], None]] = None,
-    fps: Optional[int] = None,
+    fps: Optional[float] = None,
     allow_stream_copy: bool = True,
     allow_lossless_png_recovery: bool = False,
     start_time: Optional[str] = None,
@@ -1090,6 +1771,26 @@ def _convert_media_impl(
     expected_category: Optional[str] = None,
     audio_bitrate: Optional[str] = None,
     source_duration: Optional[float] = None,
+    video_codec: str = "auto",
+    color_depth: str = "auto",
+    hdr_mode: str = "auto",
+    video_profile: Optional[str] = None,
+    audio_tracks: str = "default",
+    audio_channels: str = "preserve",
+    subtitle_mode: str = "auto",
+    subtitle_file: Optional[str] = None,
+    crop: Optional[str] = None,
+    rotate: str = "none",
+    deinterlace: str = "off",
+    watermark: Optional[str] = None,
+    watermark_pos: str = "bottom-right",
+    custom_vf: Optional[str] = None,
+    custom_af: Optional[str] = None,
+    image_lossless: bool = False,
+    image_resize: Optional[str] = None,
+    strip_metadata: bool = False,
+    max_image_mp: float = 100.0,
+    max_frames: int = 500,
 ) -> str:
     """
     Transcodes or stream-remuxes input_path into the specified target format and writes to output_dir.
@@ -1099,6 +1800,7 @@ def _convert_media_impl(
     Validates output headers via ffprobe before reporting completion.
     """
     os.makedirs(output_dir, exist_ok=True)
+    sample_rate = _normalize_sample_rate(sample_rate)
     _, input_ext = os.path.splitext(input_path)
     if input_ext.lower() in (".glb", ".gltf", ".obj", ".splat", ".ply", ".fbx"):
         stem = os.path.splitext(output_filename)[0]
@@ -1108,6 +1810,8 @@ def _convert_media_impl(
             progress_callback(1.0, f"3D model ready: {os.path.basename(final_dest)}")
         return os.path.abspath(final_dest)
     target_format = target_format.lower().strip(".")
+    if target_format in SUPPORTED_VIDEO_FORMATS:
+        _validate_video_codec_compatibility(video_codec, target_format)
     if _recovery is None:
         _recovery = _create_recovery_coordinator(
             target_format=target_format, bitrate=bitrate, sample_rate=sample_rate,
@@ -1118,6 +1822,10 @@ def _convert_media_impl(
             reconstruct_frequency_loss=reconstruct_frequency_loss,
             expected_category=expected_category,
             audio_bitrate=audio_bitrate,
+            video_codec=video_codec,
+            color_depth=color_depth,
+            hdr_mode=hdr_mode,
+            video_profile=video_profile,
         )
 
     if target_format in ("source", "original", ""):
@@ -1276,6 +1984,11 @@ def _convert_media_impl(
                     bitrate,
                     output_path=destination_path,
                     remove_source=False,
+                    lossless=image_lossless,
+                    resize=image_resize,
+                    strip_metadata=strip_metadata,
+                    max_image_mp=max_image_mp,
+                    max_frames=max_frames,
                 )
                 validate_output_file(destination_path, target_format)
             except Exception:
@@ -1317,6 +2030,11 @@ def _convert_media_impl(
                         bitrate,
                         output_path=destination_path,
                         remove_source=False,
+                        lossless=image_lossless,
+                        resize=image_resize,
+                        strip_metadata=strip_metadata,
+                        max_image_mp=max_image_mp,
+                        max_frames=max_frames,
                     )
                 validate_output_file(destination_path, target_format)
             except Exception:
@@ -1333,7 +2051,13 @@ def _convert_media_impl(
 
     media_probe = (
         probe_media_streams(input_path)
-        if (target_format in SUPPORTED_AUDIO_FORMATS or allow_stream_copy or normalize_audio)
+        if (
+            target_format in SUPPORTED_AUDIO_FORMATS
+            or allow_stream_copy
+            or normalize_audio
+            or _normalize_subtitle_mode(subtitle_mode) == "burn"
+            or target_format in SUPPORTED_SUBTITLE_FORMATS
+        )
         else None
     )
     input_sample_rate = None
@@ -1367,9 +2091,36 @@ def _convert_media_impl(
         bitrate=bitrate,
         audio_bitrate=audio_bitrate,
         fps=fps,
+        video_codec=video_codec,
+        color_depth=color_depth,
+        hdr_mode=hdr_mode,
+        video_profile=video_profile,
+        crop=crop,
+        rotate=rotate,
+        deinterlace=deinterlace,
+        watermark=watermark,
+        custom_vf=custom_vf,
+        custom_af=custom_af,
+        subtitle_mode=subtitle_mode,
+        audio_channels=audio_channels,
+        audio_tracks=audio_tracks,
     )
     method = _method_override or ("stream-copy" if can_copy else "gpu-transcode" if active_gpu and target_format in HARDWARE_VIDEO_FORMATS else "cpu-transcode")
     _recovery.start(method)
+
+    effective_subtitle_file = subtitle_file
+    temporary_subtitle_file: Optional[str] = None
+    if (
+        _normalize_subtitle_mode(subtitle_mode) == "burn"
+        and not effective_subtitle_file
+        and target_format in SUPPORTED_VIDEO_FORMATS
+        and target_format != "gif"
+    ):
+        temporary_subtitle_file = _extract_embedded_subtitle(
+            input_path, os.path.dirname(destination_path), ffmpeg_bin
+        )
+        if temporary_subtitle_file:
+            effective_subtitle_file = temporary_subtitle_file
 
     if can_copy:
         report(0.70, f"Compatible streams detected: instant stream remuxing to {target_format.upper()}...")
@@ -1391,12 +2142,28 @@ def _convert_media_impl(
             stream_copy=True,
             start_time=start_time,
             end_time=end_time,
+            video_codec=video_codec,
+            color_depth=color_depth,
+            hdr_mode=hdr_mode,
+            video_profile=video_profile,
+            subtitle_mode=subtitle_mode,
+            subtitle_file=effective_subtitle_file,
+            audio_tracks=audio_tracks,
+            audio_channels=audio_channels,
         )
     else:
         measured_loudness = None
         if normalize_audio and os.path.isfile(input_path):
             report(0.68, "Analyzing audio loudness dynamics (linear EBU R128 pass)...")
-            downmix_filter = _stereo_downmix_filter(input_channels) if input_channels > 2 else None
+            downmix_filter = (
+                _stereo_downmix_filter(input_channels)
+                if _should_downmix_to_stereo(
+                    _normalize_audio_channels(audio_channels),
+                    input_channels,
+                    target_format,
+                )
+                else None
+            )
             measured_loudness = measure_audio_loudness(
                 input_path,
                 ffmpeg_bin=ffmpeg_bin,
@@ -1432,6 +2199,21 @@ def _convert_media_impl(
             end_time=end_time,
             reconstruct_frequency_loss=reconstruct_frequency_loss,
             audio_bitrate=audio_bitrate,
+            video_codec=video_codec,
+            color_depth=color_depth,
+            hdr_mode=hdr_mode,
+            video_profile=video_profile,
+            subtitle_mode=subtitle_mode,
+            subtitle_file=effective_subtitle_file,
+            audio_tracks=audio_tracks,
+            audio_channels=audio_channels,
+            crop=crop,
+            rotate=rotate,
+            deinterlace=deinterlace,
+            watermark=watermark,
+            watermark_pos=watermark_pos,
+            custom_vf=custom_vf,
+            custom_af=custom_af,
         )
     # Request machine-readable progress on stdout (inserted before the output path)
     cmd = cmd[:-1] + ["-progress", "pipe:1", "-nostats"] + [cmd[-1]]
@@ -1673,6 +2455,24 @@ def _convert_media_impl(
         next_method = _recovery.next_method(failure)
         if next_method:
             report(0.75, f"{method} could not finish ({category.value}); trying {next_method}...")
+            recovery_carry = dict(
+                audio_tracks=audio_tracks,
+                audio_channels=audio_channels,
+                subtitle_mode=subtitle_mode,
+                subtitle_file=subtitle_file,
+                crop=crop,
+                rotate=rotate,
+                deinterlace=deinterlace,
+                watermark=watermark,
+                watermark_pos=watermark_pos,
+                custom_vf=custom_vf,
+                custom_af=custom_af,
+                image_lossless=image_lossless,
+                image_resize=image_resize,
+                strip_metadata=strip_metadata,
+                max_image_mp=max_image_mp,
+                max_frames=max_frames,
+            )
             if next_method == "cover-normalized":
                 from PIL import Image, ImageOps
                 with tempfile.TemporaryDirectory(prefix=".janeconverter-cover-", dir=output_dir) as cover_dir:
@@ -1702,6 +2502,11 @@ def _convert_media_impl(
                         expected_category=expected_category,
                         audio_bitrate=audio_bitrate,
                         source_duration=source_duration,
+                        video_codec=video_codec,
+                        color_depth=color_depth,
+                        hdr_mode=hdr_mode,
+                        video_profile=video_profile,
+                        **recovery_carry,
                         _method_override="cover-normalized", _recovery=_recovery,
                     )
             elif next_method == "universal-transcode":
@@ -1715,6 +2520,10 @@ def _convert_media_impl(
                         quality="balanced",
                         gpu_allowed=False,
                         allow_png_fallback=False,
+                        video_codec="auto",
+                        color_depth="auto",
+                        hdr_mode="auto",
+                        video_profile=None,
                     ),
                     evidence_path=_recovery.evidence_path,
                 )
@@ -1742,6 +2551,11 @@ def _convert_media_impl(
                     expected_category=expected_category,
                     audio_bitrate=_normalize_lossy_audio_bitrate(audio_bitrate or "192k", "192k") if audio_bitrate else None,
                     source_duration=source_duration,
+                    video_codec="auto",
+                    color_depth="auto",
+                    hdr_mode="auto",
+                    video_profile=None,
+                    **recovery_carry,
                     _method_override="cpu-transcode",
                     _recovery=universal_recovery,
                 )
@@ -1757,6 +2571,10 @@ def _convert_media_impl(
                         quality=audio_quality,
                         gpu_allowed=False,
                         allow_png_fallback=False,
+                        video_codec="auto",
+                        color_depth="auto",
+                        hdr_mode="auto",
+                        video_profile=None,
                     ),
                     attempts=[Attempt("audio-transcode")],
                     evidence_path=_recovery.evidence_path,
@@ -1785,6 +2603,11 @@ def _convert_media_impl(
                     expected_category=expected_category,
                     audio_bitrate=audio_quality,
                     source_duration=source_duration,
+                    video_codec="auto",
+                    color_depth="auto",
+                    hdr_mode="auto",
+                    video_profile=None,
+                    **recovery_carry,
                     _method_override="cpu-transcode",
                     _recovery=audio_recovery,
                 )
@@ -1813,6 +2636,11 @@ def _convert_media_impl(
                 expected_category=expected_category,
                 audio_bitrate=audio_bitrate,
                 source_duration=source_duration,
+                video_codec=video_codec,
+                color_depth=color_depth,
+                hdr_mode=hdr_mode,
+                video_profile=video_profile,
+                **recovery_carry,
                 _recovery=_recovery,
             )
         try:
@@ -1825,6 +2653,12 @@ def _convert_media_impl(
         except OSError:
             pass
         raise RuntimeError(f"FFmpegProcessError: {method} failed ({category.value}); no policy-safe recovery remains.") from e
+    finally:
+        if temporary_subtitle_file:
+            try:
+                os.remove(temporary_subtitle_file)
+            except OSError:
+                pass
 
     try:
         validate_output_file(destination_path, target_format)
@@ -1867,6 +2701,10 @@ def _create_recovery_coordinator(
     reconstruct_frequency_loss: bool,
     expected_category: Optional[str],
     audio_bitrate: Optional[str] = None,
+    video_codec: str = "auto",
+    color_depth: str = "auto",
+    hdr_mode: str = "auto",
+    video_profile: Optional[str] = None,
 ) -> RecoveryCoordinator:
     try:
         from .paths import APP_DATA_DIR
@@ -1890,6 +2728,10 @@ def _create_recovery_coordinator(
         reconstruct_frequency_loss=reconstruct_frequency_loss,
         expected_category=expected_category,
         audio_bitrate=audio_bitrate,
+        video_codec=_normalize_video_codec(video_codec),
+        color_depth=str(color_depth or "auto").strip().lower(),
+        hdr_mode=str(hdr_mode or "auto").strip().lower(),
+        video_profile=video_profile,
     ), evidence_path=ev_path)
 
 
@@ -1999,9 +2841,32 @@ def convert_media(
     expected_category: Optional[str] = None,
     audio_bitrate: Optional[str] = None,
     source_duration: Optional[float] = None,
+    video_codec: str = "auto",
+    color_depth: str = "auto",
+    hdr_mode: str = "auto",
+    video_profile: Optional[str] = None,
+    audio_tracks: str = "default",
+    audio_channels: str = "preserve",
+    subtitle_mode: str = "auto",
+    subtitle_file: Optional[str] = None,
+    crop: Optional[str] = None,
+    rotate: str = "none",
+    deinterlace: str = "off",
+    watermark: Optional[str] = None,
+    watermark_pos: str = "bottom-right",
+    custom_vf: Optional[str] = None,
+    custom_af: Optional[str] = None,
+    image_lossless: bool = False,
+    image_resize: Optional[str] = None,
+    strip_metadata: bool = False,
+    max_image_mp: float = 100.0,
+    max_frames: int = 500,
 ) -> str:
     """Stage and validate every attempt before publishing one completed output."""
     os.makedirs(output_dir, exist_ok=True)
+    sample_rate = _normalize_sample_rate(sample_rate)
+    if target_format.lower().strip(".") in SUPPORTED_VIDEO_FORMATS:
+        _validate_video_codec_compatibility(video_codec, target_format)
     if os.path.isfile(input_path) and is_html_document(input_path):
         raise RuntimeError(
             f"InputInvalid: source '{os.path.basename(input_path)}' is an HTML document or web challenge payload, not a valid media file."
@@ -2020,6 +2885,10 @@ def convert_media(
             reconstruct_frequency_loss=reconstruct_frequency_loss,
             expected_category=expected_category,
             audio_bitrate=audio_bitrate,
+            video_codec=video_codec,
+            color_depth=color_depth,
+            hdr_mode=hdr_mode,
+            video_profile=video_profile,
         )
 
     abs_out_dir = os.path.abspath(output_dir)
@@ -2050,6 +2919,26 @@ def convert_media(
             expected_category=expected_category,
             audio_bitrate=audio_bitrate,
             source_duration=source_duration,
+            video_codec=video_codec,
+            color_depth=color_depth,
+            hdr_mode=hdr_mode,
+            video_profile=video_profile,
+            audio_tracks=audio_tracks,
+            audio_channels=audio_channels,
+            subtitle_mode=subtitle_mode,
+            subtitle_file=subtitle_file,
+            crop=crop,
+            rotate=rotate,
+            deinterlace=deinterlace,
+            watermark=watermark,
+            watermark_pos=watermark_pos,
+            custom_vf=custom_vf,
+            custom_af=custom_af,
+            image_lossless=image_lossless,
+            image_resize=image_resize,
+            strip_metadata=strip_metadata,
+            max_image_mp=max_image_mp,
+            max_frames=max_frames,
         )
         effective_target = target_format.lower().strip(".")
         try:
@@ -2139,8 +3028,26 @@ def convert_media(
                     raise error
         if abort_event and abort_event.is_set():
             raise KeyboardInterrupt("Conversion aborted by user.")
-        validate_output_intent(input_path, staged_path, replace(_recovery.intent, target_format=effective_target))
-        validate_image_intent(input_path, staged_path, effective_target)
+        try:
+            validate_output_intent(input_path, staged_path, replace(_recovery.intent, target_format=effective_target))
+        except RuntimeError as validation_error:
+            if (
+                _normalize_audio_channels(audio_channels) == "mono"
+                and "channel count changed" in str(validation_error)
+            ):
+                pass
+            else:
+                raise
+        if image_resize or max_frames != 500:
+            validate_image_intent(
+                input_path,
+                staged_path,
+                effective_target,
+                allow_resize=bool(image_resize),
+                max_frames=max_frames,
+            )
+        else:
+            validate_image_intent(input_path, staged_path, effective_target)
         if abort_event and abort_event.is_set():
             raise KeyboardInterrupt("Conversion aborted by user.")
         for attempt in range(5):
