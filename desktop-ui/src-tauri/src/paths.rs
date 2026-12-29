@@ -4,6 +4,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
 
@@ -799,16 +800,20 @@ fn settings_from_map(values: &std::collections::HashMap<String, String>) -> Conv
     }
 }
 
+static WRITE_ATOMIC_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+
 fn write_atomic(path: &Path, body: &str) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
+    let sequence = WRITE_ATOMIC_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let tmp_name = format!(
-        ".{}.tmp.{}",
+        ".{}.tmp.{}.{}",
         path.file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("native.settings"),
-        std::process::id()
+        std::process::id(),
+        sequence
     );
     let tmp_path = path.with_file_name(tmp_name);
     if fs::write(&tmp_path, body).is_ok() {

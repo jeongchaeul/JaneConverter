@@ -180,7 +180,9 @@ export function RenderWareConverterView({ onStatus, initialFilePath }: RenderWar
   const [showBlenderPath, setShowBlenderPath] = useState<boolean>(false);
   const [customBlenderPath, setCustomBlenderPath] = useState<string>("");
   const [blender, setBlender] = useState<RwBlenderInfo | null>(null);
-  const [detectingBlender, setDetectingBlender] = useState<boolean>(false);
+  const [detectingBlender, setDetectingBlender] = useState<boolean>(true);
+  const [detectingPath, setDetectingPath] = useState<string>("");
+  const detectRequestIdRef = useRef<number>(0);
   const [settingUpAddons, setSettingUpAddons] = useState<boolean>(false);
   const [addonSetup, setAddonSetup] = useState<RwAddonSetupResult | null>(null);
   const [converting, setConverting] = useState<boolean>(false);
@@ -221,11 +223,15 @@ export function RenderWareConverterView({ onStatus, initialFilePath }: RenderWar
   }, []);
 
   async function detectBlender(customPath?: string) {
-    if (isMountedRef.current) setDetectingBlender(true);
+    const trimmed = (customPath ?? "").trim();
+    const requestId = ++detectRequestIdRef.current;
+    if (isMountedRef.current) {
+      setDetectingBlender(true);
+      setDetectingPath(trimmed);
+    }
     try {
-      const trimmed = (customPath ?? "").trim();
-      const info = await bridge.rwDetectBlender(trimmed ? trimmed : undefined);
-      if (!isMountedRef.current) return;
+      const info = await bridge.rwDetectBlender(trimmed ? trimmed : undefined, true);
+      if (!isMountedRef.current || detectRequestIdRef.current !== requestId) return;
       setBlender(info);
       if (trimmed) {
         onStatus(
@@ -235,14 +241,17 @@ export function RenderWareConverterView({ onStatus, initialFilePath }: RenderWar
         );
       }
     } catch (err) {
-      if (!isMountedRef.current) return;
+      if (!isMountedRef.current || detectRequestIdRef.current !== requestId) return;
       setBlender(UNKNOWN_BLENDER);
       if (customPath) {
         const msg = err instanceof Error ? err.message : String(err);
         onStatus(`Blender detection failed: ${msg}`);
       }
     } finally {
-      if (isMountedRef.current) setDetectingBlender(false);
+      if (isMountedRef.current && detectRequestIdRef.current === requestId) {
+        setDetectingBlender(false);
+        setDetectingPath("");
+      }
     }
   }
 
@@ -286,14 +295,26 @@ export function RenderWareConverterView({ onStatus, initialFilePath }: RenderWar
   // the first conversion attempt.
   useEffect(() => {
     let active = true;
+    const requestId = ++detectRequestIdRef.current;
     async function probe() {
+      if (isMountedRef.current) {
+        setDetectingBlender(true);
+        setDetectingPath("");
+      }
       try {
         const info = await bridge.rwDetectBlender();
-        if (active && isMountedRef.current) setBlender(info);
+        if (active && isMountedRef.current && detectRequestIdRef.current === requestId) {
+          setBlender(info);
+        }
       } catch (err) {
-        if (active && isMountedRef.current) {
+        if (active && isMountedRef.current && detectRequestIdRef.current === requestId) {
           setBlender(UNKNOWN_BLENDER);
           console.warn("Could not detect Blender for the RenderWare pipeline:", err);
+        }
+      } finally {
+        if (active && isMountedRef.current && detectRequestIdRef.current === requestId) {
+          setDetectingBlender(false);
+          setDetectingPath("");
         }
       }
     }
@@ -856,28 +877,40 @@ export function RenderWareConverterView({ onStatus, initialFilePath }: RenderWar
         <div className="flex min-w-0 items-center gap-3">
           <div
             className={`flex size-9 shrink-0 items-center justify-center rounded-lg border ${
-              blenderReady
-                ? "border-emerald-500/30 bg-emerald-500/15 text-emerald-300"
-                : "border-amber-500/30 bg-amber-500/10 text-amber-300"
+              detectingBlender
+                ? "border-cyan-500/30 bg-cyan-500/10 text-cyan-300"
+                : blenderReady
+                  ? "border-emerald-500/30 bg-emerald-500/15 text-emerald-300"
+                  : "border-amber-500/30 bg-amber-500/10 text-amber-300"
             }`}
           >
-            <HardDrive size={17} />
+            {detectingBlender ? (
+              <LoaderCircle size={17} className="animate-spin" />
+            ) : (
+              <HardDrive size={17} />
+            )}
           </div>
           <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2" role="status" aria-live="polite">
               <span className="text-xs font-semibold text-white">
                 {detectingBlender
-                  ? "Checking Blender environment..."
+                  ? "Scanning for Blender..."
                   : blenderReady
                     ? "Blender ready"
                     : "Blender not detected"}
               </span>
-              {blender?.version && (
+              {detectingBlender && (
+                <span className="inline-flex animate-pulse items-center gap-1 rounded border border-cyan-500/30 bg-cyan-500/10 px-1.5 py-0.5 text-[9px] font-medium text-cyan-300">
+                  <span className="size-1.5 rounded-full bg-cyan-300" />
+                  Searching
+                </span>
+              )}
+              {!detectingBlender && blender?.version && (
                 <span className="rounded border border-white/[0.08] bg-white/[0.04] px-1.5 py-0.5 text-[10px] text-zinc-300">
                   {blender.version}
                 </span>
               )}
-              {blenderReady && (
+              {!detectingBlender && blenderReady && (
                 <span
                   className={`rounded border px-1.5 py-0.5 text-[9px] font-medium ${
                     blender?.mmdTools
@@ -888,7 +921,7 @@ export function RenderWareConverterView({ onStatus, initialFilePath }: RenderWar
                   mmd_tools {blender?.mmdTools ? "installed" : "missing"}
                 </span>
               )}
-              {blenderReady && (
+              {!detectingBlender && blenderReady && (
                 <span
                   className={`rounded border px-1.5 py-0.5 text-[9px] font-medium ${
                     blender?.dragonff
@@ -901,7 +934,11 @@ export function RenderWareConverterView({ onStatus, initialFilePath }: RenderWar
               )}
             </div>
             <p className="mt-0.5 truncate text-[11px] text-zinc-500">
-              {blender?.path || "Set BLENDER_PATH or point at blender.exe below."}
+              {detectingBlender
+                ? detectingPath
+                  ? `Checking ${detectingPath} and installed add-ons...`
+                  : "Scanning local installs, BLENDER_PATH, and add-ons..."
+                : blender?.path || "Set BLENDER_PATH or point at blender.exe below."}
             </p>
           </div>
         </div>
@@ -949,7 +986,7 @@ export function RenderWareConverterView({ onStatus, initialFilePath }: RenderWar
             className="subtle-button flex items-center gap-1.5 px-3 py-1.5 text-xs disabled:opacity-50"
           >
             <RefreshCw size={12} className={detectingBlender ? "animate-spin text-zinc-400" : "text-zinc-400"} />
-            Re-detect
+            {detectingBlender ? "Scanning..." : "Re-detect"}
           </button>
         </div>
 

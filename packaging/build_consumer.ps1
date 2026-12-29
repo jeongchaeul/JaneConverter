@@ -148,6 +148,8 @@ $installerOutput = Join-Path $OutputDirectory "JaneConverter-$Version-windows-x6
 $portableOutput = Join-Path $OutputDirectory "JaneConverter-$Version-windows-x64-portable.zip"
 $updaterOutput = Join-Path $OutputDirectory "JaneConverter-continuous-windows-x64-setup.exe"
 $updaterSignature = "$updaterOutput.sig"
+$usingCachedEngine = $engineCacheDir -and (Test-Path -LiteralPath (Join-Path $engineCacheDir "JaneConverterEngine.exe") -PathType Leaf)
+$fastCachedUpdater = $UpdaterOnly -and $usingCachedEngine
 
 New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
 if (Test-Path -LiteralPath $buildRoot) { Remove-Item -LiteralPath $buildRoot -Recurse -Force }
@@ -166,23 +168,29 @@ trap {
 }
 New-Item -ItemType Directory -Path $runtimeEngine,$runtimeBin,$pyinstallerRoot -Force | Out-Null
 
-$uv = Resolve-Tool "" "uv.exe" "uv"
+if ($fastCachedUpdater) {
+    $uv = ""
+} else {
+    $uv = Resolve-Tool "" "uv.exe" "uv"
+}
 $ffmpeg = Resolve-Tool $FFmpegPath "ffmpeg.exe" "FFmpeg"
 $ffprobe = Resolve-Tool $FFprobePath "ffprobe.exe" "FFprobe"
 $node = Resolve-Tool $NodePath "node.exe" "Node.js"
 $npm = Resolve-Tool "" "npm.cmd" "npm"
 $cargo = Resolve-Tool "" "cargo.exe" "Rust/Cargo"
 
-$env:UV_PYTHON_PREFERENCE = "only-managed"
-Invoke-Checked { & $uv sync --locked --python 3.12 } "Locked Python environment sync"
-Invoke-Checked { & $uv run --locked pyinstaller --version | Out-Null } "PyInstaller validation"
+if (-not $fastCachedUpdater) {
+    $env:UV_PYTHON_PREFERENCE = "only-managed"
+    Invoke-Checked { & $uv sync --locked --python 3.12 } "Locked Python environment sync"
+    Invoke-Checked { & $uv run --locked pyinstaller --version | Out-Null } "PyInstaller validation"
+}
 Invoke-Checked { & $ffmpeg -version | Out-Null } "FFmpeg validation"
 Invoke-Checked { & $ffprobe -version | Out-Null } "FFprobe validation"
 Invoke-Checked { & $node --version | Out-Null } "Node.js validation"
 Invoke-Checked { & $cargo --version | Out-Null } "Cargo validation"
 
 $engineDist = Join-Path $pyinstallerRoot "dist"
-if ($engineCacheDir -and (Test-Path -LiteralPath (Join-Path $engineCacheDir "JaneConverterEngine.exe") -PathType Leaf)) {
+if ($usingCachedEngine) {
     Write-Host "Reusing cached frozen engine from $engineCacheDir..." -ForegroundColor Cyan
     Copy-Item -Path (Join-Path $engineCacheDir "*") -Destination $runtimeEngine -Recurse -Force
 } else {
@@ -265,9 +273,30 @@ $engineSmokeArguments = @(
     "--runtime-bin", $runtimeBin,
     "--work-directory", (Join-Path $pyinstallerRoot "smoke")
 )
-Invoke-Checked {
-    & $uv run --locked python (Join-Path $repoRoot "packaging\smoke_test_engine.py") @engineSmokeArguments
-} "Packaged engine conversion smoke test"
+if ($fastCachedUpdater) {
+    # The frozen engine is already cached and the smoke test is stdlib-only, so
+    # the cached updater path runs it with the runner's Python instead of uv.
+    $smokePython = $null
+    if (Get-Command "python.exe" -ErrorAction SilentlyContinue) {
+        $smokePython = Resolve-Tool "" "python.exe" "Python"
+    } elseif (Get-Command "python" -ErrorAction SilentlyContinue) {
+        try { $smokePython = Resolve-Tool "" "python" "Python" } catch { $smokePython = $null }
+    }
+    if ($smokePython) {
+        Invoke-Checked {
+            & $smokePython (Join-Path $repoRoot "packaging\smoke_test_engine.py") @engineSmokeArguments
+        } "Packaged engine conversion smoke test"
+    } else {
+        $uv = Resolve-Tool "" "uv.exe" "uv"
+        Invoke-Checked {
+            & $uv run --locked python (Join-Path $repoRoot "packaging\smoke_test_engine.py") @engineSmokeArguments
+        } "Packaged engine conversion smoke test"
+    }
+} else {
+    Invoke-Checked {
+        & $uv run --locked python (Join-Path $repoRoot "packaging\smoke_test_engine.py") @engineSmokeArguments
+    } "Packaged engine conversion smoke test"
+}
 
 $forbiddenRuntimeNames = @("JaneConverterPython.exe", "JaneConverterNative.exe", "Program.cs", "pip.exe", "npm.exe", "cargo.exe", "rustc.exe")
 foreach ($name in $forbiddenRuntimeNames) {

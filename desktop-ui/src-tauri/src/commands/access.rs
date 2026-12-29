@@ -92,6 +92,7 @@ pub async fn fetched_media_thumbnail(
 #[tauri::command]
 pub async fn discard_fetched_media(state: State<'_, AppState>, path: String) -> Result<(), String> {
     let storage_operation = std::sync::Arc::clone(&state.storage_operation);
+    let settings_gate = std::sync::Arc::clone(&state.settings_gate);
     let active_job = std::sync::Arc::clone(&state.active_job);
     let access = std::sync::Arc::clone(&state.access);
     tauri::async_runtime::spawn_blocking(move || {
@@ -101,6 +102,9 @@ pub async fn discard_fetched_media(state: State<'_, AppState>, path: String) -> 
                 "The storage operation registry is unavailable."
             }
         })?;
+        let _gate_guard = settings_gate
+            .write()
+            .map_err(|_| "The storage operation registry is unavailable.")?;
         if active_job
             .lock()
             .map_err(|_| "The conversion registry is unavailable.")?

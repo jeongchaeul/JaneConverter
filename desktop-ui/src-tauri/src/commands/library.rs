@@ -189,6 +189,7 @@ pub async fn move_library(
     destination_parent: String,
 ) -> Result<library::MoveDirectoryResult, String> {
     let storage_operation = std::sync::Arc::clone(&state.storage_operation);
+    let settings_gate = std::sync::Arc::clone(&state.settings_gate);
     let active_job = std::sync::Arc::clone(&state.active_job);
     tauri::async_runtime::spawn_blocking(move || {
         let _storage_guard = storage_operation.try_lock().map_err(|error| match error {
@@ -197,6 +198,9 @@ pub async fn move_library(
                 "The storage operation registry is unavailable."
             }
         })?;
+        let _gate_guard = settings_gate
+            .write()
+            .map_err(|_| "The storage operation registry is unavailable.")?;
         if active_job
             .lock()
             .map_err(|_| "The conversion registry is unavailable.")?
@@ -236,6 +240,7 @@ pub async fn move_fetched_folder(
     destination_parent: String,
 ) -> Result<library::MoveDirectoryResult, String> {
     let storage_operation = std::sync::Arc::clone(&state.storage_operation);
+    let settings_gate = std::sync::Arc::clone(&state.settings_gate);
     let active_job = std::sync::Arc::clone(&state.active_job);
     let access = std::sync::Arc::clone(&state.access);
     tauri::async_runtime::spawn_blocking(move || {
@@ -245,6 +250,9 @@ pub async fn move_fetched_folder(
                 "The storage operation registry is unavailable."
             }
         })?;
+        let _gate_guard = settings_gate
+            .write()
+            .map_err(|_| "The storage operation registry is unavailable.")?;
         if active_job
             .lock()
             .map_err(|_| "The conversion registry is unavailable.")?
@@ -424,6 +432,7 @@ pub async fn delete_library_entry(
     path: String,
 ) -> Result<(), String> {
     let storage_operation = std::sync::Arc::clone(&state.storage_operation);
+    let settings_gate = std::sync::Arc::clone(&state.settings_gate);
     let active_job = std::sync::Arc::clone(&state.active_job);
     tauri::async_runtime::spawn_blocking(move || {
         let _storage_guard = storage_operation.try_lock().map_err(|error| match error {
@@ -432,6 +441,9 @@ pub async fn delete_library_entry(
                 "The storage operation registry is unavailable."
             }
         })?;
+        let _gate_guard = settings_gate
+            .write()
+            .map_err(|_| "The storage operation registry is unavailable.")?;
         let settings = settings_get_internal();
         let has_active_job = active_job
             .lock()

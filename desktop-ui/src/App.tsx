@@ -1,5 +1,5 @@
 import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { AlertCircle, CheckCircle2, Clock, FolderOpen, GripVertical, HardDrive, Play, RotateCcw, X } from "lucide-react";
+import { AlertCircle, Bug, CheckCircle2, Clock, FolderOpen, GripVertical, HardDrive, Play, RotateCcw, X } from "lucide-react";
 import { bridge, type AccessStatus, type ConversionHistoryItem, type ConverterEvent, type ConverterSettings, type FetchedMedia, type RuntimeInfo, type UpdateCheckResult } from "./bridge";
 import { Sidebar, type ViewKey } from "./components/Sidebar";
 import { Topbar } from "./components/Topbar";
@@ -175,6 +175,9 @@ export default function App() {
   settingsRef.current = settings;
   const settingsLoadedRef = useRef(false);
   const pendingSettingsPatchRef = useRef<Partial<ConverterSettings> | null>(null);
+  const settingsSaveInFlightRef = useRef(false);
+  const queuedSettingsSaveRef = useRef<ConverterSettings | null>(null);
+  const mountedRef = useRef(true);
   const [events, setEvents] = useState<ConverterEvent[]>([]);
   const [rawEvents, setRawEvents] = useState<ConverterEvent[]>([]);
   const rawEventsRef = useRef<ConverterEvent[]>([]);
@@ -631,6 +634,39 @@ export default function App() {
     statusMessage("Appearance settings saved.");
   }
 
+  function enqueueSettingsSave(snapshot: ConverterSettings) {
+    if (settingsSaveInFlightRef.current) {
+      queuedSettingsSaveRef.current = snapshot;
+      return;
+    }
+    settingsSaveInFlightRef.current = true;
+    void (async () => {
+      let next: ConverterSettings | null = snapshot;
+      try {
+        while (next) {
+          try {
+            await bridge.settingsSave(next);
+          } catch (error) {
+            if (mountedRef.current) {
+              errorMessage(error instanceof Error ? error.message : String(error));
+            }
+          }
+          next = queuedSettingsSaveRef.current;
+          queuedSettingsSaveRef.current = null;
+        }
+      } finally {
+        settingsSaveInFlightRef.current = false;
+      }
+    })();
+  }
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   useEffect(() => {
     let mounted = true;
     void bridge.settingsGet().then((nextSettings) => {
@@ -642,7 +678,7 @@ export default function App() {
       settingsRef.current = merged;
       setSettings(merged);
       if (pendingPatch) {
-        void bridge.settingsSave(merged).catch((error) => errorMessage(error instanceof Error ? error.message : String(error)));
+        enqueueSettingsSave(merged);
       }
     }).catch((error) => {
       if (mounted) errorMessage(error instanceof Error ? error.message : String(error));
@@ -1052,7 +1088,7 @@ export default function App() {
     }
     settingsRef.current = next;
     setSettings(next);
-    void bridge.settingsSave(next).catch((error) => errorMessage(error instanceof Error ? error.message : String(error)));
+    enqueueSettingsSave(next);
   }
 
   const handleNavigateToProgress = useCallback((source?: string) => {
@@ -1655,6 +1691,8 @@ export default function App() {
             <div className="mt-4 rounded-xl border border-white/[0.08] bg-white/[0.035] p-3 text-xs leading-relaxed text-zinc-300">
               {/returned (?:a non-image response|an unsupported image (?:type|format)) for photo \d+/i.test(failure.message)
                 ? "The photo download failed before conversion. Retry the link when the public post is accessible."
+                : /(?:library|fetched-folder|storage).*?(?:already running|in progress)/i.test(failure.message)
+                ? "Wait for the active library or folder operation to finish, then try again."
                 : /already running/i.test(failure.message)
                 ? "Wait for the active operation to complete, or click Abort to stop it before starting a new conversion."
                 : /timed out|capture|guest session|no public photos/i.test(failure.message)
@@ -1687,9 +1725,11 @@ export default function App() {
                   setFailure(null);
                   setBugReportOpen(true);
                 }}
-                className="subtle-button px-3 py-2 text-xs text-zinc-300 hover:text-white"
+                aria-label="Report this bug"
+                title="Report this bug"
+                className="subtle-button inline-flex size-9 items-center justify-center text-zinc-400 hover:text-white"
               >
-                Report this bug
+                <Bug className="size-4" strokeWidth={1.8} />
               </button>
               <div className="flex items-center gap-2">
               <button type="button" onClick={() => setFailure(null)} className="subtle-button px-3 py-2 text-xs">Close</button>

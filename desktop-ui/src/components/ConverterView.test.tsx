@@ -2,6 +2,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ConverterView, groupIndexesByPreset } from "./ConverterView";
+import { formatsFor } from "../options";
 import type { AccessStatus, ConverterSettings, FetchedMedia } from "../bridge";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -795,6 +796,23 @@ describe("Converter account access feedback", () => {
     expect(imageButton).toBeDefined();
     await act(async () => { imageButton?.click(); });
     expect(view.onSettings).toHaveBeenCalledWith(expect.objectContaining({ category: "Image" }));
+
+    await act(async () => { view.root.unmount(); });
+    view.container.remove();
+  });
+  it("switches category with a compatible format in a single onSettings call", async () => {
+    const view = renderView();
+    const imageButton = Array.from(view.container.querySelectorAll("button")).find((item) => item.textContent === "Image");
+    expect(imageButton).toBeDefined();
+    await act(async () => { imageButton?.click(); });
+
+    expect(view.onSettings).toHaveBeenCalledTimes(1);
+    const saved = view.onSettings.mock.calls[0]?.[0] as ConverterSettings;
+    expect(saved.category).toBe("Image");
+    expect(formatsFor("Image")).toContain(saved.format);
+
+    view.updateProps({ settings: saved });
+    expect(view.onSettings).toHaveBeenCalledTimes(1);
 
     await act(async () => { view.root.unmount(); });
     view.container.remove();

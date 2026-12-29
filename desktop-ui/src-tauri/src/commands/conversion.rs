@@ -203,7 +203,7 @@ fn start_conversion_sync(
 
     let retry_manifest = facebook_manifest.clone();
     let retry_social_manifest = social_manifest.clone();
-    let storage_guard = match state.storage_operation.try_lock() {
+    let storage_guard = match state.settings_gate.try_read() {
         Ok(guard) => guard,
         Err(std::sync::TryLockError::WouldBlock) => {
             if let Some((_, session)) = &facebook_session {

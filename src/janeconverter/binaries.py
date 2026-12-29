@@ -186,6 +186,13 @@ BLENDER_ADDON_PROBE_EXPRESSION = (
     "print('" + BLENDER_ADDON_PROBE_MARKER + "' + json.dumps("
     "sorted({m.module for m in bpy.context.preferences.addons})))"
 )
+BLENDER_COMBINED_PROBE_MARKER = "JCN_BLENDER_INFO:"
+BLENDER_COMBINED_PROBE_EXPRESSION = (
+    "import bpy, json; "
+    "print('" + BLENDER_COMBINED_PROBE_MARKER + "' + json.dumps({"
+    "'version': getattr(bpy.app, 'version_string', ''), "
+    "'addons': sorted({m.module for m in bpy.context.preferences.addons})}))"
+)
 # Addon modules Blender may expose for MMD (.pmx/.pmd) and DFF import/export.
 BLENDER_MMD_ADDONS = (
     "mmd_tools",
@@ -538,7 +545,7 @@ def _scan_blender_addon_folders() -> list[str]:
 def _query_blender_addons(blender_path: str) -> list[str]:
     """Ask Blender for its enabled addon module names, with a folder-scan fallback."""
     code, stdout, stderr = run_subprocess_binary(
-        [blender_path, "--background", "--python-expr", BLENDER_ADDON_PROBE_EXPRESSION],
+        [blender_path, "--background", "-noaudio", "--python-expr", BLENDER_ADDON_PROBE_EXPRESSION],
         timeout=BLENDER_ADDON_TIMEOUT,
     )
     names: list[str] = []
@@ -558,6 +565,60 @@ def _query_blender_addons(blender_path: str) -> list[str]:
     if names:
         return names
     return _scan_blender_addon_folders()
+
+
+def _probe_blender_combined(blender_path: str) -> dict:
+    """Probe version and enabled addons in a single Blender process.
+
+    Returns a dict with ``returncode`` (int or None), ``output`` (combined
+    stdout/stderr), ``parsed`` (bool: marker JSON was decoded), ``version``
+    and ``addons`` (list or None when the marker was absent/unusable).
+    """
+    result: dict = {
+        "returncode": None,
+        "output": "",
+        "parsed": False,
+        "version": "",
+        "addons": None,
+    }
+    try:
+        code, stdout, stderr = run_subprocess_binary(
+            [
+                blender_path,
+                "--background",
+                "-noaudio",
+                "--python-expr",
+                BLENDER_COMBINED_PROBE_EXPRESSION,
+            ],
+            timeout=BLENDER_ADDON_TIMEOUT,
+        )
+    except OSError:
+        return result
+    combined = f"{stdout}\n{stderr}"
+    result["returncode"] = code
+    result["output"] = combined
+    for line in combined.splitlines():
+        index = line.find(BLENDER_COMBINED_PROBE_MARKER)
+        if index == -1:
+            continue
+        payload = line[index + len(BLENDER_COMBINED_PROBE_MARKER):].strip()
+        if not payload:
+            continue
+        try:
+            parsed = json.loads(payload)
+        except ValueError:
+            continue
+        if not isinstance(parsed, dict):
+            continue
+        result["parsed"] = True
+        version = parsed.get("version")
+        if isinstance(version, str):
+            result["version"] = version
+        addons = parsed.get("addons")
+        if isinstance(addons, list):
+            result["addons"] = [str(item) for item in addons]
+        break
+    return result
 
 
 def _addon_present(addon_names: list[str], candidates: tuple[str, ...]) -> bool:
@@ -594,23 +655,40 @@ def detect_blender_info(custom_path: Optional[str] = None) -> dict:
         return info
     info["path"] = blender_path
 
-    try:
-        code, stdout, stderr = run_subprocess_binary(
-            [blender_path, "--version"], timeout=BLENDER_VERSION_TIMEOUT
-        )
-    except OSError:
-        return info
+    # Single-process probe: one Blender launch reports version + addons.
+    probe = _probe_blender_combined(blender_path)
+    addon_names: Optional[list[str]] = None
+    version = ""
+    if probe["parsed"]:
+        info["available"] = True
+        version = _parse_blender_version(probe["version"] or probe["output"])
+        addon_names = probe["addons"]
+    elif probe["returncode"] == 0:
+        version = _parse_blender_version(probe["output"])
+        if version:
+            info["available"] = True
 
-    version = _parse_blender_version(f"{stdout}\n{stderr}")
-    if code != 0 and not version:
-        return info
-    info["available"] = True
+    if not info["available"]:
+        # Fallback: combined probe could not confirm Blender runs.
+        try:
+            code, stdout, stderr = run_subprocess_binary(
+                [blender_path, "--version"], timeout=BLENDER_VERSION_TIMEOUT
+            )
+        except OSError:
+            return info
+        version = _parse_blender_version(f"{stdout}\n{stderr}")
+        if code != 0 and not version:
+            return info
+        info["available"] = True
+        addon_names = None
+
     info["version"] = version
 
-    try:
-        addon_names = _query_blender_addons(blender_path)
-    except (OSError, ValueError):
-        addon_names = []
+    if not addon_names:
+        try:
+            addon_names = _scan_blender_addon_folders()
+        except (OSError, ValueError):
+            addon_names = []
     info["addons"]["mmd_tools"] = _addon_present(addon_names, BLENDER_MMD_ADDONS)
     info["addons"]["dragonff"] = _addon_present(addon_names, BLENDER_DFF_ADDONS)
     return info

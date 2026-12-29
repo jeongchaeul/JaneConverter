@@ -24,6 +24,13 @@ on:
           fix. macOS is still validated on every push by standalone CI.
         type: string
         default: ""
+      python_versions:
+        description: >-
+          JSON array of Python versions for the test matrix. Leave empty to
+          validate all supported versions (3.10 and 3.12). Continuous update
+          validation passes Python 3.12 only to match the bundled engine.
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -43,7 +50,7 @@ jobs:
       fail-fast: false
       matrix:
         os: ${{ fromJSON(inputs.matrix_os || '["windows-latest","ubuntu-latest","macos-latest"]') }}
-        python-version: ["3.10", "3.12"]
+        python-version: ${{ fromJSON(inputs.python_versions || '["3.10","3.12"]') }}
 
     steps:
       - uses: actions/checkout@v4
@@ -58,18 +65,41 @@ jobs:
         with:
           enable-cache: true
 
+      - name: Cache static FFmpeg (Windows)
+        if: runner.os == 'Windows'
+        uses: actions/cache@v4
+        with:
+          path: ffmpeg-static
+          key: ffmpeg-v1-windows-x64-85c4a4636b93d681a07588ffa6f1d8f5c064d9c3fb0622066662906b6fd718a1
+
+      - name: Cache static FFmpeg (Linux)
+        if: runner.os == 'Linux'
+        uses: actions/cache@v4
+        with:
+          path: ffmpeg-static
+          key: ffmpeg-v1-linux-x86_64-3a2a94e704752287833604501a79505c2319ad1d8b2f5577c63f2b1b7a6f2b66
+
+      - name: Cache static FFmpeg (macOS)
+        if: runner.os == 'macOS'
+        uses: actions/cache@v4
+        with:
+          path: ffmpeg-static
+          key: ffmpeg-v1-macos-${{ runner.arch }}-a90e3db6a3fd35f6074b013f948b1aa45b31c6375489d39e572bea3f18336584-bb2db6f5d8cef919da12fbf592119a987202a8c060a886f3cab091f9cab90b64
+
       - name: Install FFmpeg (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $tag = "autobuild-2026-09-30-13-08"
-          $name = "ffmpeg-N-127021-ge0c94b2d1c-win64-gpl.zip"
-          $expected = "85c4a4636b93d681a07588ffa6f1d8f5c064d9c3fb0622066662906b6fd718a1"
-          $url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/$tag/$name"
-          Invoke-WebRequest -Uri $url -OutFile $name
-          $actual = (Get-FileHash -Algorithm SHA256 $name).Hash.ToLowerInvariant()
-          if ($actual -ne $expected) { throw "FFmpeg SHA256 verification failed." }
-          Expand-Archive -LiteralPath $name -DestinationPath ffmpeg-static
+          if (-not (Test-Path -LiteralPath "ffmpeg-static")) {
+            $tag = "autobuild-2026-09-30-13-08"
+            $name = "ffmpeg-N-127021-ge0c94b2d1c-win64-gpl.zip"
+            $expected = "85c4a4636b93d681a07588ffa6f1d8f5c064d9c3fb0622066662906b6fd718a1"
+            $url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/$tag/$name"
+            Invoke-WebRequest -Uri $url -OutFile $name
+            $actual = (Get-FileHash -Algorithm SHA256 $name).Hash.ToLowerInvariant()
+            if ($actual -ne $expected) { throw "FFmpeg SHA256 verification failed." }
+            Expand-Archive -LiteralPath $name -DestinationPath ffmpeg-static
+          }
           $ffmpeg = (Get-ChildItem ffmpeg-static -Recurse -Filter ffmpeg.exe -File | Select-Object -First 1).FullName
           if (-not $ffmpeg) { throw "Verified FFmpeg archive did not contain ffmpeg.exe." }
           $binDir = Split-Path $ffmpeg
@@ -79,8 +109,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           set -euo pipefail
-          if ! command -v ffmpeg >/dev/null 2>&1; then
-            mkdir -p "$HOME/.local/bin"
+          if [ ! -d ffmpeg-static ]; then
             tag=autobuild-2026-09-30-13-08
             name=ffmpeg-N-127021-ge0c94b2d1c-linux64-gpl.tar.xz
             expected=3a2a94e704752287833604501a79505c2319ad1d8b2f5577c63f2b1b7a6f2b66
@@ -90,32 +119,43 @@ jobs:
             test "$actual" = "$expected"
             mkdir -p ffmpeg-static
             tar -xJf "$name" -C ffmpeg-static
-            ffmpeg_bin="$(find "$PWD/ffmpeg-static" -type f -name ffmpeg -perm -111 -print -quit)"
-            ffprobe_bin="$(find "$PWD/ffmpeg-static" -type f -name ffprobe -perm -111 -print -quit)"
-            test -n "$ffmpeg_bin" && test -n "$ffprobe_bin"
-            install -m 0755 "$ffmpeg_bin" "$HOME/.local/bin/ffmpeg"
-            install -m 0755 "$ffprobe_bin" "$HOME/.local/bin/ffprobe"
-            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           fi
+          ffmpeg_bin="$(find "$PWD/ffmpeg-static" -type f -name ffmpeg -perm -111 -print -quit)"
+          ffprobe_bin="$(find "$PWD/ffmpeg-static" -type f -name ffprobe -perm -111 -print -quit)"
+          test -n "$ffmpeg_bin" && test -n "$ffprobe_bin"
+          mkdir -p "$HOME/.local/bin"
+          install -m 0755 "$ffmpeg_bin" "$HOME/.local/bin/ffmpeg"
+          install -m 0755 "$ffprobe_bin" "$HOME/.local/bin/ffprobe"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
       - name: Install FFmpeg (macOS)
         if: runner.os == 'macOS'
         run: |
           set -euo pipefail
           arch="$(uname -m)"
-          mkdir -p "$HOME/.local/bin"
+          mkdir -p ffmpeg-static "$HOME/.local/bin"
           if [ "$arch" = "arm64" ]; then
-            curl -fsSL --retry 3 https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/ffmpeg-darwin-arm64 -o "$HOME/.local/bin/ffmpeg"
-            curl -fsSL --retry 3 https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/ffprobe-darwin-arm64 -o "$HOME/.local/bin/ffprobe"
-            test "$(shasum -a 256 "$HOME/.local/bin/ffmpeg" | awk '{print $1}')" = "a90e3db6a3fd35f6074b013f948b1aa45b31c6375489d39e572bea3f18336584"
-            test "$(shasum -a 256 "$HOME/.local/bin/ffprobe" | awk '{print $1}')" = "bb2db6f5d8cef919da12fbf592119a987202a8c060a886f3cab091f9cab90b64"
+            asset_ffmpeg=ffmpeg-darwin-arm64
+            asset_ffprobe=ffprobe-darwin-arm64
+            sha_ffmpeg=a90e3db6a3fd35f6074b013f948b1aa45b31c6375489d39e572bea3f18336584
+            sha_ffprobe=bb2db6f5d8cef919da12fbf592119a987202a8c060a886f3cab091f9cab90b64
           else
-            curl -fsSL --retry 3 https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/ffmpeg-darwin-x64 -o "$HOME/.local/bin/ffmpeg"
-            curl -fsSL --retry 3 https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/ffprobe-darwin-x64 -o "$HOME/.local/bin/ffprobe"
-            test "$(shasum -a 256 "$HOME/.local/bin/ffmpeg" | awk '{print $1}')" = "ebdddc936f61e14049a2d4b549a412b8a40deeff6540e58a9f2a2da9e6b18894"
-            test "$(shasum -a 256 "$HOME/.local/bin/ffprobe" | awk '{print $1}')" = "fa3add0ce901f7241abe0dfc0155d958fc834aca3f8ce61f87cc712ae669c1e0"
+            asset_ffmpeg=ffmpeg-darwin-x64
+            asset_ffprobe=ffprobe-darwin-x64
+            sha_ffmpeg=ebdddc936f61e14049a2d4b549a412b8a40deeff6540e58a9f2a2da9e6b18894
+            sha_ffprobe=fa3add0ce901f7241abe0dfc0155d958fc834aca3f8ce61f87cc712ae669c1e0
           fi
-          chmod +x "$HOME/.local/bin/ffmpeg" "$HOME/.local/bin/ffprobe"
+          ffmpeg="ffmpeg-static/$asset_ffmpeg"
+          ffprobe="ffmpeg-static/$asset_ffprobe"
+          if [ ! -x "$ffmpeg" ] || [ ! -x "$ffprobe" ]; then
+            curl --fail --location --retry 3 --output "$ffmpeg" "https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/$asset_ffmpeg"
+            curl --fail --location --retry 3 --output "$ffprobe" "https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/$asset_ffprobe"
+            printf '%s  %s\n' "$sha_ffmpeg" "$ffmpeg" | shasum -a 256 -c -
+            printf '%s  %s\n' "$sha_ffprobe" "$ffprobe" | shasum -a 256 -c -
+            chmod 0755 "$ffmpeg" "$ffprobe"
+          fi
+          install -m 0755 "$ffmpeg" "$HOME/.local/bin/ffmpeg"
+          install -m 0755 "$ffprobe" "$HOME/.local/bin/ffprobe"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
       - name: Verify FFmpeg

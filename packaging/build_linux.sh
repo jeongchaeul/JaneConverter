@@ -116,9 +116,26 @@ NODE_PATH="$(resolve_executable "$NODE_PATH" node Node.js)"
 cargo --version >/dev/null
 
 cd -- "$REPO_ROOT"
-uv sync --locked --python 3.12
-uv run --locked pyinstaller --version >/dev/null
-VERSION="$(uv run --locked python -c 'from janeconverter.version import __version__; print(__version__)' 2>/dev/null)"
+ENGINE_CACHE_DIR="${JANECONVERTER_ENGINE_CACHE_DIR:-}"
+USING_CACHED_ENGINE=0
+if [[ -n "$ENGINE_CACHE_DIR" && -x "$ENGINE_CACHE_DIR/JaneConverterEngine" ]]; then
+  USING_CACHED_ENGINE=1
+fi
+FAST_CACHED_UPDATER=0
+if ((UPDATER_ONLY)) && ((USING_CACHED_ENGINE)); then
+  FAST_CACHED_UPDATER=1
+fi
+if ((FAST_CACHED_UPDATER)); then
+  # The frozen engine is already cached and every helper below is stdlib-only,
+  # so the cached updater path skips uv sync and PyInstaller entirely.
+  PYTHON_CMD=(python3)
+  VERSION="$(PYTHONPATH="$REPO_ROOT/src" python3 -c 'from janeconverter.version import __version__; print(__version__)')"
+else
+  PYTHON_CMD=(uv run --locked python)
+  uv sync --locked --python 3.12
+  uv run --locked pyinstaller --version >/dev/null
+  VERSION="$(uv run --locked python -c 'from janeconverter.version import __version__; print(__version__)' 2>/dev/null)"
+fi
 if [[ -z "$VERSION" ]]; then
   echo "Could not determine the version from src/janeconverter/version.py." >&2
   exit 1
@@ -161,7 +178,6 @@ RUNTIME_ENGINE="$RUNTIME_ROOT/engine"
 RUNTIME_BIN="$RUNTIME_ROOT/bin"
 PYINSTALLER_ROOT="$BUILD_ROOT/pyinstaller"
 TAURI_TARGET="${CARGO_TARGET_DIR:-$BUILD_ROOT/tauri-target}"
-ENGINE_CACHE_DIR="${JANECONVERTER_ENGINE_CACHE_DIR:-}"
 if ((UPDATER_ONLY)); then
   UPDATER_ARTIFACT="$OUTPUT_DIR/JaneConverter-continuous-linux-x86_64.AppImage"
 else
@@ -250,10 +266,17 @@ BtbN build source: https://github.com/BtbN/FFmpeg-Builds/tree/autobuild-2026-09-
 BtbN release: https://github.com/BtbN/FFmpeg-Builds/releases/tag/autobuild-2026-09-30-13-08
 EOF
 "$FFMPEG_PATH" -version > "$PAYLOAD_ROOT/FFMPEG-BUILD-INFO.txt"
-uv run --locked python "$REPO_ROOT/packaging/smoke_test_engine.py" \
-  --engine "$RUNTIME_ENGINE/JaneConverterEngine" \
-  --runtime-bin "$RUNTIME_BIN" \
-  --work-directory "$PYINSTALLER_ROOT/smoke"
+if ((FAST_CACHED_UPDATER)); then
+  python3 "$REPO_ROOT/packaging/smoke_test_engine.py" \
+    --engine "$RUNTIME_ENGINE/JaneConverterEngine" \
+    --runtime-bin "$RUNTIME_BIN" \
+    --work-directory "$PYINSTALLER_ROOT/smoke"
+else
+  uv run --locked python "$REPO_ROOT/packaging/smoke_test_engine.py" \
+    --engine "$RUNTIME_ENGINE/JaneConverterEngine" \
+    --runtime-bin "$RUNTIME_BIN" \
+    --work-directory "$PYINSTALLER_ROOT/smoke"
+fi
 
 if find "$RUNTIME_ROOT" -type f \( \
   -name 'JaneConverterPython*' -o -name 'JaneConverterNative*' -o \
@@ -274,7 +297,7 @@ write_tauri_config() {
   export JANECONVERTER_RELEASE_VERSION="$TAURI_VERSION"
   export JANECONVERTER_TAURI_CONFIG="$TAURI_CONFIG"
   export JANECONVERTER_ENABLE_UPDATER="$ENABLE_UPDATER"
-  uv run --locked python - <<'PY'
+  "${PYTHON_CMD[@]}" - <<'PY'
 import json
 import os
 from pathlib import Path

@@ -25,6 +25,8 @@ jobs:
       # which would withhold a Windows or Linux fix from the feed. macOS is
       # still validated on every push by standalone CI and by tagged releases.
       matrix_os: '["windows-latest","ubuntu-latest"]'
+      # Matches the bundled Python 3.12 engine and halves validate runners.
+      python_versions: '["3.12"]'
 
   prepare:
     # Packaging deliberately starts as soon as the push lands instead of waiting
@@ -39,10 +41,6 @@ jobs:
       commit: ${{ steps.build-info.outputs.commit }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - uses: astral-sh/setup-uv@v6
       - name: Verify update signing configuration
         env:
           JANECONVERTER_UPDATER_PUBKEY: ${{ vars.JANECONVERTER_UPDATER_PUBKEY }}
@@ -59,8 +57,7 @@ jobs:
       - name: Compute the commit build version
         id: build-info
         run: |
-          uv sync --locked
-          version="$(uv run --locked python -c 'from janeconverter.version import __version__; print(__version__)')+build.${GITHUB_RUN_NUMBER}.g${GITHUB_SHA}"
+          version="$(PYTHONPATH=src python3 -c 'from janeconverter.version import __version__; print(__version__)')+build.${GITHUB_RUN_NUMBER}.g${GITHUB_SHA}"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "commit=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
 
@@ -89,10 +86,7 @@ jobs:
           cache: npm
           cache-dependency-path: desktop-ui/package-lock.json
       - name: Set up Rust
-        shell: pwsh
-        run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
+        uses: dtolnay/rust-toolchain@stable
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
         with:
@@ -110,8 +104,6 @@ jobs:
         with:
           path: ffmpeg-static
           key: ffmpeg-v1-windows-x64-85c4a4636b93d681a07588ffa6f1d8f5c064d9c3fb0622066662906b6fd718a1
-      - name: Install Python build dependencies
-        run: uv sync --locked
       - name: Download and verify static FFmpeg
         id: ffmpeg
         shell: pwsh
@@ -146,7 +138,7 @@ jobs:
             -FFprobePath "${{ steps.ffmpeg.outputs.ffprobe }}" `
             -NodePath (Get-Command node.exe).Source `
             -CargoProfile continuous `
-            -NsisCompression bzip2
+            -NsisCompression zlib
       - name: Package standalone CLI engine
         shell: pwsh
         run: |
@@ -156,7 +148,7 @@ jobs:
             throw "Cached frozen engine is missing: $engineExe"
           }
           $archive = "dist\JaneConverterEngine-continuous-windows-x64.zip"
-          Compress-Archive -Path (Join-Path $engineDir "*") -DestinationPath $archive -CompressionLevel Optimal -Force
+          Compress-Archive -Path (Join-Path $engineDir "*") -DestinationPath $archive -CompressionLevel Fastest -Force
           $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash.ToLowerInvariant()
           Set-Content -LiteralPath "$archive.sha256" -Value "$hash  $(Split-Path $archive -Leaf)" -Encoding ascii
       - uses: actions/upload-artifact@v4
@@ -205,9 +197,7 @@ jobs:
             build-essential curl file libayatana-appindicator3-dev libfuse2 libssl-dev \
             libwebkit2gtk-4.1-dev libxdo-dev librsvg2-dev patchelf wget xz-utils
       - name: Set up Rust
-        run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
+        uses: dtolnay/rust-toolchain@stable
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
         with:
@@ -225,8 +215,6 @@ jobs:
         with:
           path: ffmpeg-static
           key: ffmpeg-v1-linux-x86_64-3a2a94e704752287833604501a79505c2319ad1d8b2f5577c63f2b1b7a6f2b66
-      - name: Install Python build dependencies
-        run: uv sync --locked
       - name: Download and verify static FFmpeg
         id: ffmpeg
         run: |
@@ -281,6 +269,7 @@ jobs:
 
   macos:
     needs: prepare
+    timeout-minutes: 20
     name: updater-macos-${{ matrix.arch }}
     strategy:
       fail-fast: false
@@ -296,16 +285,6 @@ jobs:
             ffprobe-asset: ffprobe-darwin-arm64
             ffprobe-url: https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/ffprobe-darwin-arm64
             ffprobe-sha256: bb2db6f5d8cef919da12fbf592119a987202a8c060a886f3cab091f9cab90b64
-          - arch: x86_64
-            runner: macos-15-intel
-            python-architecture: x64
-            node-architecture: x64
-            ffmpeg-asset: ffmpeg-darwin-x64
-            ffmpeg-url: https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/ffmpeg-darwin-x64
-            ffmpeg-sha256: ebdddc936f61e14049a2d4b549a412b8a40deeff6540e58a9f2a2da9e6b18894
-            ffprobe-asset: ffprobe-darwin-x64
-            ffprobe-url: https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/ffprobe-darwin-x64
-            ffprobe-sha256: fa3add0ce901f7241abe0dfc0155d958fc834aca3f8ce61f87cc712ae669c1e0
     runs-on: ${{ matrix.runner }}
     env:
       JANECONVERTER_BUILD_COMMIT: ${{ needs.prepare.outputs.commit }}
@@ -330,9 +309,7 @@ jobs:
       - name: Verify native runner architecture
         run: test "$(uname -m)" = "${{ matrix.arch }}"
       - name: Set up Rust
-        run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
+        uses: dtolnay/rust-toolchain@stable
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
         with:
@@ -350,8 +327,6 @@ jobs:
         with:
           path: ffmpeg-static
           key: ffmpeg-v1-macos-${{ matrix.arch }}-${{ matrix.ffmpeg-sha256 }}-${{ matrix.ffprobe-sha256 }}
-      - name: Install Python build dependencies
-        run: uv sync --locked
       - name: Download and verify FFmpeg tools
         id: ffmpeg
         run: |
@@ -417,16 +392,12 @@ jobs:
         with:
           path: artifacts
           merge-multiple: true
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - uses: astral-sh/setup-uv@v6
       - name: Create and validate the complete signed update feed
         env:
           UPDATER_VERSION: ${{ needs.prepare.outputs.version }}
           SOURCE_COMMIT: ${{ needs.prepare.outputs.commit }}
         run: |
-          uv run --locked --no-sync python packaging/create_updater_manifest.py \
+          python3 packaging/create_updater_manifest.py \
             --version "$UPDATER_VERSION" \
             --commit "$SOURCE_COMMIT" \
             --repository "$GITHUB_REPOSITORY" \

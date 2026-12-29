@@ -45,6 +45,55 @@ describe("Application shell", () => {
     container.remove();
   });
 
+  it("serializes and coalesces rapid settings saves while the first save is pending", async () => {
+    const pending: Array<() => void> = [];
+    vi.spyOn(bridge, "settingsGet").mockResolvedValue({
+      outputDir: "converted", fetchedDir: "fetched", category: "Music", format: "mp3",
+      bitrate: "320k", sampleRate: 48000, resolution: "original", normalize: false,
+      useGpu: false, saveCover: true, saveMetadata: true, retries: 2,
+    });
+    const saveSpy = vi.spyOn(bridge, "settingsSave").mockImplementation(
+      () => new Promise<void>((resolve) => { pending.push(resolve); })
+    );
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    await act(async () => { root.render(<App />); });
+
+    const clickCategory = async (label: string) => {
+      const button = Array.from(
+        container.querySelectorAll<HTMLButtonElement>('[aria-label="Preset categories"] button')
+      ).find((item) => item.textContent?.trim() === label);
+      expect(button).toBeDefined();
+      await act(async () => { button?.click(); });
+    };
+
+    await clickCategory("Image");
+    expect(saveSpy).toHaveBeenCalledTimes(1);
+    await clickCategory("Video");
+    await clickCategory("Audio");
+    expect(saveSpy).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      pending.shift()?.();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(saveSpy).toHaveBeenCalledTimes(2);
+    expect(saveSpy).toHaveBeenLastCalledWith(expect.objectContaining({ category: "Audio" }));
+
+    await act(async () => {
+      pending.shift()?.();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(saveSpy).toHaveBeenCalledTimes(2);
+
+    await act(async () => { root.unmount(); });
+    container.remove();
+  });
+
   it("shows a photo download failure with time elapsed without suggesting another preset", async () => {
     let deliverEvent: ((event: ConverterEvent) => void) | undefined;
     vi.spyOn(bridge, "settingsGet").mockResolvedValue({

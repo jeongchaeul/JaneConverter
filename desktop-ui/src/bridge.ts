@@ -422,7 +422,7 @@ export interface JaneBridge {
   /** Expands a chosen folder into the models a batch run should convert. */
   rwDiscoverBatchSources(path: string): Promise<string[]>;
   chooseRwFile(): Promise<string | null>;
-  rwDetectBlender(customPath?: string): Promise<RwBlenderInfo>;
+  rwDetectBlender(customPath?: string, force?: boolean): Promise<RwBlenderInfo>;
   rwInspect(path: string): Promise<RwInspectResult>;
   rwConvert(source: string, outputDir?: string, maxSizeMb?: number, blenderPath?: string, verifyPreview?: boolean, preset?: string): Promise<RwConvertResult>;
   rwSetupAddons(customPath?: string): Promise<RwAddonSetupResult>;
@@ -592,7 +592,7 @@ const demoBridge: JaneBridge = {
   async choose3dModelFiles() { return []; },
   async rwDiscoverBatchSources(path: string) { return [path]; },
   async chooseRwFile() { return null; },
-  async rwDetectBlender() {
+  async rwDetectBlender(_customPath?: string, _force?: boolean) {
     return {
       available: true,
       path: "C:\\Program Files\\Blender Foundation\\Blender 4.2\\blender.exe",
@@ -739,8 +739,11 @@ const tauriBridge: JaneBridge = {
   rwDiscoverBatchSources: (path: string) =>
     invoke<string[]>("rw_discover_batch_sources", { path }),
   chooseRwFile: () => invoke<string | null>("choose_rw_file"),
-  rwDetectBlender: (customPath?: string) =>
-    invoke<RwBlenderInfo>("rw_detect_blender", { customPath: customPath ?? null }),
+  rwDetectBlender: (customPath?: string, force?: boolean) =>
+    invoke<RwBlenderInfo>("rw_detect_blender", {
+      customPath: customPath ?? null,
+      force: force ?? false,
+    }),
   rwInspect: (path: string) => invoke<RwInspectResult>("rw_inspect", { path }),
   rwConvert: (
     source: string,

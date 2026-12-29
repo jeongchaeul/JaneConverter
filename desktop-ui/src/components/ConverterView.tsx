@@ -628,7 +628,16 @@ export function ConverterView({
     }
     presetBaselineRef.current = null;
     setSelectedPresetId(null);
-    onSettings({ ...settings, ...patch });
+    const next = { ...settings, ...patch };
+    if ("category" in patch && !("format" in patch)) {
+      const nextCategory = next.category === "Music" ? "Audio" : next.category;
+      const nextFormats = formatsFor(nextCategory);
+      if (!nextFormats.includes(next.format)) {
+        next.format = nextFormats[0];
+        next.bitrate = qualitiesFor(nextFormats[0], nextCategory)[0];
+      }
+    }
+    onSettings(next);
   };
 
   // Opening the extra controls is a preference, so it is written back to

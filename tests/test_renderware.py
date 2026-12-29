@@ -2241,6 +2241,72 @@ def test_samp_skin_mmd_source_ignores_blender_when_rig_is_needed(tmp_path, monke
     assert calls, "rigless MMD conversion should still consider mmd_tools"
 
 
+def test_detect_blender_info_uses_single_combined_probe(monkeypatch):
+    from janeconverter import binaries
+
+    calls: list = []
+    marker_line = binaries.BLENDER_COMBINED_PROBE_MARKER + json.dumps(
+        {"version": "5.2.3", "addons": ["mmd_tools", "io_scene_dragonff"]}
+    )
+
+    def _runner(argv, timeout=None):
+        calls.append(list(argv))
+        return 0, "Blender 5.2.3 LTS\n" + marker_line + "\n", ""
+
+    def _fail_scan():
+        raise AssertionError("folder scan must not run when probe reported addons")
+
+    monkeypatch.setattr(binaries, "get_blender_binary", lambda *_a, **_k: "blender")
+    monkeypatch.setattr(binaries, "run_subprocess_binary", _runner)
+    monkeypatch.setattr(binaries, "_scan_blender_addon_folders", _fail_scan)
+
+    info = binaries.detect_blender_info()
+
+    assert len(calls) == 1
+    argv = calls[0]
+    assert argv[0] == "blender"
+    assert "--background" in argv
+    assert "-noaudio" in argv
+    assert "--python-expr" in argv
+    assert "--version" not in argv
+    assert info == {
+        "available": True,
+        "path": "blender",
+        "version": "5.2.3",
+        "addons": {"mmd_tools": True, "dragonff": True},
+    }
+
+
+def test_detect_blender_info_falls_back_to_version_and_folder_scan(monkeypatch):
+    from janeconverter import binaries
+
+    calls: list = []
+
+    def _runner(argv, timeout=None):
+        calls.append(list(argv))
+        if "--version" in argv:
+            return 0, "Blender 4.2.1 LTS\n", ""
+        return 1, "", "Error: background probe failed\n"
+
+    monkeypatch.setattr(binaries, "get_blender_binary", lambda *_a, **_k: "blender")
+    monkeypatch.setattr(binaries, "run_subprocess_binary", _runner)
+    monkeypatch.setattr(binaries, "_scan_blender_addon_folders", lambda: ["mmd_tools"])
+
+    info = binaries.detect_blender_info()
+
+    assert len(calls) == 2
+    assert "--background" in calls[0] and "-noaudio" in calls[0]
+    assert "--python-expr" in calls[0]
+    assert "--version" in calls[1]
+    assert "-noaudio" not in calls[1]
+    assert info == {
+        "available": True,
+        "path": "blender",
+        "version": "4.2.1",
+        "addons": {"mmd_tools": True, "dragonff": False},
+    }
+
+
 # --- 7. CLI bridge schema ------------------------------------------------
 
 

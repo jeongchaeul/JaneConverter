@@ -19,7 +19,7 @@ pub use instances::{
 use model::{FacebookPhotoManifest, SocialPhotoManifest};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, RwLock};
 use std::time::Instant;
 use tauri::WebviewWindow;
 
@@ -62,6 +62,12 @@ pub struct AppState {
     pub(crate) active_paused: Arc<AtomicBool>,
     pub(crate) active_job: Arc<Mutex<Option<String>>>,
     pub(crate) storage_operation: Arc<Mutex<()>>,
+    // Lock ordering across the backend: storage_operation -> settings_gate ->
+    // (settings_write | active_job). Storage operations take the write side of
+    // settings_gate; settings_save takes a read side plus settings_write; and
+    // start_conversion takes a read side while claiming active_job.
+    pub(crate) settings_gate: Arc<RwLock<()>>,
+    pub(crate) settings_write: Arc<Mutex<()>>,
     pub(crate) sequence: Arc<AtomicU64>,
     pub(crate) access: Arc<Mutex<Option<access::AccessServer>>>,
     pub(crate) facebook_captures:
@@ -83,6 +89,8 @@ impl Default for AppState {
             active_paused: Arc::new(AtomicBool::new(false)),
             active_job: Arc::new(Mutex::new(None)),
             storage_operation: Arc::new(Mutex::new(())),
+            settings_gate: Arc::new(RwLock::new(())),
+            settings_write: Arc::new(Mutex::new(())),
             sequence: Arc::new(AtomicU64::new(1)),
             access: Arc::new(Mutex::new(None)),
             facebook_captures: Arc::new(Mutex::new(std::collections::HashMap::new())),

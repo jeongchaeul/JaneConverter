@@ -1,12 +1,18 @@
 use crate::model::{RwAddonSetupResult, RwBlenderInfo, RwConvertResult, RwInspectResult};
-use crate::paths::{find_python, packaged_engine, project_root};
+use crate::paths::{find_executable_in_path, find_python, packaged_engine, project_root};
 use rfd::FileDialog;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 const RW_DETECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// A plain `blender --version` banner answers in under a second, so the
+/// fallback probe after a failed background launch gets a shorter deadline
+/// than the combined probe that boots Blender's Python interpreter.
+const RW_BLENDER_VERSION_TIMEOUT: Duration = Duration::from_secs(8);
 const RW_INSPECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Headless Blender start-up, import, decimation and the DFF/TXD write run for
 /// minutes on heavy models, so this mirrors `BLENDER_EXTRACT_TIMEOUT = 900.0`
@@ -366,22 +372,879 @@ fn rw_convert_args(
     args
 }
 
-#[tauri::command]
-pub async fn rw_detect_blender(custom_path: Option<String>) -> Result<RwBlenderInfo, String> {
-    let mut args = vec!["--rw-blender-detect".to_string()];
-    if let Some(ref path) = custom_path {
-        if !path.trim().is_empty() {
-            args.push(format!("--rw-blender-path={}", path.trim()));
+/// Process-wide detector cache keyed by the trimmed `custom_path` hint. A hit
+/// is only trusted while the recorded binary still exists on disk, so an
+/// uninstalled or moved Blender re-runs discovery instead of serving a ghost.
+static BLENDER_DETECT_CACHE: OnceLock<Mutex<HashMap<String, RwBlenderInfo>>> = OnceLock::new();
+
+const RW_BLENDER_ENV_VAR: &str = "JANECONVERTER_BLENDER_PATH";
+const RW_BLENDER_PROBE_MARKER: &str = "JC_RW_BLENDER_JSON:";
+/// One background Blender launch reports both the version and the enabled
+/// addon module list as a marked JSON line, mirroring the Python detector's
+/// combined probe while replacing its separate `--version` spawn.
+const RW_BLENDER_PROBE_EXPRESSION: &str = "import bpy, json; print('JC_RW_BLENDER_JSON:' + json.dumps({'version': bpy.app.version_string, 'addons': sorted({m.module for m in bpy.context.preferences.addons})}))";
+
+/// Addon module aliases Blender may expose for MMD (.pmx/.pmd) and DFF
+/// import/export. Mirrors `BLENDER_MMD_ADDONS` / `BLENDER_DFF_ADDONS` in
+/// `src/janeconverter/binaries.py`, including the Blender 4.2+ extension
+/// repository prefixes.
+const RW_MMD_ADDONS: &[&str] = &[
+    "mmd_tools",
+    "bl_ext.blender_org.mmd_tools",
+    "bl_ext.user_default.mmd_tools",
+    "cats_blender_plugin",
+];
+const RW_DFF_ADDONS: &[&str] = &[
+    "io_scene_dragonff",
+    "dragonff",
+    "bl_ext.blender_org.io_scene_dragonff",
+    "bl_ext.user_default.io_scene_dragonff",
+];
+
+fn blender_detect_cache() -> &'static Mutex<HashMap<String, RwBlenderInfo>> {
+    BLENDER_DETECT_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn blender_cache_key(custom_path: Option<&str>) -> String {
+    custom_path.unwrap_or("").trim().to_string()
+}
+
+fn cached_blender_info(key: &str) -> Option<RwBlenderInfo> {
+    let guard = blender_detect_cache().lock().ok()?;
+    let entry = guard.get(key)?;
+    if entry.available && !entry.path.is_empty() && Path::new(&entry.path).is_file() {
+        Some(entry.clone())
+    } else {
+        None
+    }
+}
+
+/// Cache lookup that honours `force`; force skips the cache entirely so the
+/// caller always pays for a fresh probe.
+fn cached_blender_info_for(key: &str, force: bool) -> Option<RwBlenderInfo> {
+    if force {
+        return None;
+    }
+    cached_blender_info(key)
+}
+
+fn store_blender_info(key: &str, info: &RwBlenderInfo) {
+    if let Ok(mut guard) = blender_detect_cache().lock() {
+        guard.insert(key.to_string(), info.clone());
+    }
+}
+
+fn clear_blender_cache() {
+    if let Ok(mut guard) = blender_detect_cache().lock() {
+        guard.clear();
+    }
+}
+
+fn blender_executable_names() -> &'static [&'static str] {
+    if cfg!(target_os = "windows") {
+        &["blender.exe", "blender"]
+    } else {
+        &["blender", "Blender"]
+    }
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    if path.as_os_str().is_empty() || !path.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path)
+            .map(|metadata| metadata.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn expand_percent_vars(input: &str) -> String {
+    let mut output = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find('%') {
+        output.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        if let Some(end) = after.find('%') {
+            let name = &after[..end];
+            if !name.is_empty() {
+                if let Ok(value) = std::env::var(name) {
+                    output.push_str(&value);
+                    rest = &after[end + 1..];
+                    continue;
+                }
+            }
+        }
+        output.push('%');
+        rest = after;
+    }
+    output.push_str(rest);
+    output
+}
+
+fn expand_dollar_vars(input: &str) -> String {
+    let mut output = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == b'$' && index + 1 < bytes.len() {
+            let next = index + 1;
+            let (name, after): (&str, usize) = if bytes[next] == b'{' {
+                let name_start = next + 1;
+                match bytes[name_start..].iter().position(|&byte| byte == b'}') {
+                    Some(offset) => (
+                        &input[name_start..name_start + offset],
+                        name_start + offset + 1,
+                    ),
+                    None => (&input[name_start..], bytes.len()),
+                }
+            } else {
+                let name_start = next;
+                let mut end = name_start;
+                while end < bytes.len()
+                    && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
+                {
+                    end += 1;
+                }
+                (&input[name_start..end], end)
+            };
+            if !name.is_empty() {
+                if let Ok(value) = std::env::var(name) {
+                    output.push_str(&value);
+                    index = after;
+                    continue;
+                }
+            }
+        }
+        let character = input[index..].chars().next().unwrap_or('\u{0}');
+        output.push(character);
+        index += character.len_utf8();
+    }
+    output
+}
+
+/// Normalises a user-supplied binary path or folder hint: trims whitespace and
+/// wrapping quotes, expands `~` and environment variables.
+fn clean_binary_hint(value: Option<&str>) -> String {
+    let Some(raw) = value else {
+        return String::new();
+    };
+    let trimmed = raw.trim().trim_matches('"').trim_matches('\'').trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut expanded = expand_dollar_vars(&expand_percent_vars(trimmed))
+        .trim()
+        .to_string();
+    if expanded == "~" {
+        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+            expanded = PathBuf::from(home).display().to_string();
+        }
+    } else if let Some(rest) = expanded
+        .strip_prefix("~/")
+        .or_else(|| expanded.strip_prefix("~\\"))
+    {
+        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+            expanded = format!(
+                "{}{}{}",
+                PathBuf::from(home).display(),
+                std::path::MAIN_SEPARATOR,
+                rest
+            );
         }
     }
-    run_rw_engine_json(
-        args,
-        RW_DETECT_TIMEOUT,
-        "Could not detect Blender for the RenderWare pipeline",
-        "RenderWare Blender detector",
-        "Could not read RenderWare Blender detector output",
+    expanded
+}
+
+/// Resolves a file path, install folder, or macOS `.app` bundle to Blender.
+fn resolve_blender_hint(value: Option<&str>) -> Option<PathBuf> {
+    let cleaned = clean_binary_hint(value);
+    if cleaned.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(&cleaned);
+    if path.is_file() {
+        return if is_executable_file(&path) {
+            Some(path)
+        } else {
+            None
+        };
+    }
+    if !path.is_dir() {
+        return None;
+    }
+    for name in blender_executable_names() {
+        let candidate = path.join(name);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    for relative in [
+        "Contents/MacOS/Blender",
+        "blender.app/Contents/MacOS/Blender",
+        "Blender.app/Contents/MacOS/Blender",
+    ] {
+        let candidate = relative
+            .split('/')
+            .fold(path.clone(), |accumulated, part| accumulated.join(part));
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn parse_version_number(bytes: &[u8], start: usize) -> Option<String> {
+    let mut index = start;
+    let begin = index;
+    if index >= bytes.len() || !bytes[index].is_ascii_digit() {
+        return None;
+    }
+    while index < bytes.len() && bytes[index].is_ascii_digit() {
+        index += 1;
+    }
+    if index >= bytes.len() || bytes[index] != b'.' {
+        return None;
+    }
+    index += 1;
+    let minor_start = index;
+    while index < bytes.len() && bytes[index].is_ascii_digit() {
+        index += 1;
+    }
+    if index == minor_start {
+        return None;
+    }
+    let mut end = index;
+    if index < bytes.len() && bytes[index] == b'.' {
+        let patch_start = index + 1;
+        let mut patch_end = patch_start;
+        while patch_end < bytes.len() && bytes[patch_end].is_ascii_digit() {
+            patch_end += 1;
+        }
+        if patch_end > patch_start {
+            end = patch_end;
+        }
+    }
+    Some(String::from_utf8_lossy(&bytes[begin..end]).into_owned())
+}
+
+/// Extracts a `major.minor[.patch]` version from `blender --version` output or
+/// a plain version string like `4.2.3 LTS`, without pulling in a regex crate.
+fn parse_blender_version(text: &str) -> String {
+    let lowered: Vec<u8> = text.bytes().map(|byte| byte.to_ascii_lowercase()).collect();
+    let mut index = 0usize;
+    while index + 7 <= lowered.len() {
+        if &lowered[index..index + 7] != b"blender" {
+            index += 1;
+            continue;
+        }
+        let mut after = index + 7;
+        let mut saw_space = false;
+        while after < lowered.len() && lowered[after].is_ascii_whitespace() {
+            saw_space = true;
+            after += 1;
+        }
+        if saw_space {
+            if let Some(version) = parse_version_number(&lowered, after) {
+                return version;
+            }
+        }
+        index = after.max(index + 1);
+    }
+    for position in 0..lowered.len() {
+        if let Some(version) = parse_version_number(&lowered, position) {
+            return version;
+        }
+    }
+    String::new()
+}
+
+/// Numeric sort key putting the newest Blender install directory first, e.g.
+/// `Blender 5.2` > `Blender 4.2` > `Blender 3.6`.
+fn version_sort_key(name: &str) -> (u64, u64, u64) {
+    let mut parts = name
+        .split(|character: char| !character.is_ascii_digit())
+        .filter(|chunk| !chunk.is_empty())
+        .take(3)
+        .map(|chunk| chunk.parse::<u64>().unwrap_or(0));
+    let major = parts.next().unwrap_or(0);
+    let minor = parts.next().unwrap_or(0);
+    let patch = parts.next().unwrap_or(0);
+    (major, minor, patch)
+}
+
+#[cfg(target_os = "windows")]
+fn env_dir(name: &str) -> Option<PathBuf> {
+    let value = std::env::var_os(name)?;
+    if value.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(value))
+}
+
+#[cfg(target_os = "windows")]
+fn versioned_blender_subdirs(parent: &Path, prefix: Option<&str>) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = fs::read_dir(parent)
+        .map(|reader| {
+            reader
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.is_dir())
+                .filter(|path| match prefix {
+                    Some(prefix) => entry_label(path).to_ascii_lowercase().starts_with(prefix),
+                    None => true,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    dirs.sort_by_key(|path| std::cmp::Reverse(version_sort_key(&entry_label(path))));
+    dirs
+}
+
+/// OS-specific directories that may contain Blender installations. Mirrors
+/// `_blender_install_roots` in `binaries.py`.
+#[cfg(target_os = "windows")]
+fn blender_install_roots() -> Vec<PathBuf> {
+    let program_files =
+        env_dir("ProgramFiles").unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
+    let program_files_x86 =
+        env_dir("ProgramFiles(x86)").unwrap_or_else(|| PathBuf::from(r"C:\Program Files (x86)"));
+    let program_w6432 =
+        env_dir("ProgramW6432").unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
+    let mut roots = vec![
+        program_files.join("Blender Foundation"),
+        program_files_x86.join("Blender Foundation"),
+        program_w6432.join("Blender Foundation"),
+    ];
+    if let Some(local_app_data) = env_dir("LOCALAPPDATA") {
+        roots.push(local_app_data.join("Programs").join("Blender Foundation"));
+    }
+    let mut unique: Vec<PathBuf> = Vec::new();
+    for root in roots {
+        if root.is_dir() && !unique.contains(&root) {
+            unique.push(root);
+        }
+    }
+    unique
+}
+
+/// Portable locations inside the JaneConverter install folder.
+fn bundled_blender_locations() -> Vec<PathBuf> {
+    let root = project_root();
+    let mut locations = Vec::new();
+    for folder in ["blender", "bin"] {
+        for name in blender_executable_names() {
+            locations.push(root.join(folder).join(name));
+        }
+    }
+    for name in blender_executable_names() {
+        locations.push(root.join(name));
+    }
+    locations
+}
+
+/// Known system install locations, newest version first.
+fn standard_blender_locations() -> Vec<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        let mut found = Vec::new();
+        for root in blender_install_roots() {
+            for entry in versioned_blender_subdirs(&root, Some("blender")) {
+                for name in blender_executable_names() {
+                    found.push(entry.join(name));
+                }
+            }
+            for name in blender_executable_names() {
+                found.push(root.join(name));
+            }
+        }
+        found
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut locations = vec![PathBuf::from(
+            "/Applications/Blender.app/Contents/MacOS/Blender",
+        )];
+        if let Some(home) = std::env::var_os("HOME") {
+            locations.push(
+                PathBuf::from(home)
+                    .join("Applications")
+                    .join("Blender.app")
+                    .join("Contents")
+                    .join("MacOS")
+                    .join("Blender"),
+            );
+        }
+        locations.extend([
+            PathBuf::from("/opt/homebrew/bin/blender"),
+            PathBuf::from("/opt/homebrew/opt/blender/blender"),
+        ]);
+        locations
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        vec![
+            PathBuf::from("/usr/bin/blender"),
+            PathBuf::from("/snap/bin/blender"),
+            PathBuf::from("/usr/local/bin/blender"),
+            PathBuf::from("/opt/blender/blender"),
+            PathBuf::from("/var/lib/flatpak/exports/bin/org.blender.Blender"),
+        ]
+    }
+}
+
+/// Turns an uninstall entry's location fields into a Blender executable path.
+#[cfg(target_os = "windows")]
+fn blender_from_registry_entry(install_location: &str, display_icon: &str) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let location = install_location.trim().trim_matches('"').trim();
+    if !location.is_empty() {
+        let directory = Path::new(location);
+        for name in blender_executable_names() {
+            candidates.push(directory.join(name));
+        }
+    }
+    let raw_icon = display_icon.trim().trim_matches('"').trim();
+    if !raw_icon.is_empty() {
+        // DisplayIcon is often `C:\path\blender.exe,0` or a bare executable path.
+        let icon_text = match raw_icon.rsplit_once(',') {
+            Some((prefix, suffix)) if suffix.trim().parse::<i32>().is_ok() => {
+                prefix.trim().trim_matches('"')
+            }
+            _ => raw_icon,
+        };
+        let icon_path = PathBuf::from(icon_text.trim().trim_matches('"'));
+        if icon_text.trim().to_ascii_lowercase().ends_with(".exe") {
+            candidates.push(icon_path.clone());
+        }
+        for name in blender_executable_names() {
+            candidates.push(icon_path.join(name));
+        }
+        // Walk up a few ancestors in case the icon lives in a subfolder of the
+        // install tree rather than beside blender.exe itself.
+        let mut ancestor = icon_path.parent();
+        for _ in 0..3 {
+            let Some(directory) = ancestor else {
+                break;
+            };
+            for name in blender_executable_names() {
+                candidates.push(directory.join(name));
+            }
+            ancestor = directory.parent();
+        }
+    }
+    candidates
+        .into_iter()
+        .find(|candidate| is_executable_file(candidate))
+}
+
+/// Blender executables recorded in the Windows uninstall registry, covering
+/// custom and portable installs outside the standard Program Files roots.
+#[cfg(target_os = "windows")]
+fn registry_blender_locations() -> Vec<PathBuf> {
+    use std::collections::HashSet;
+    use winreg::enums::{
+        HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY,
+    };
+    use winreg::RegKey;
+
+    let uninstall_keys = [
+        (
+            HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+            false,
+        ),
+        (
+            HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+            true,
+        ),
+        (
+            HKEY_CURRENT_USER,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+            false,
+        ),
+    ];
+
+    let mut found: Vec<PathBuf> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for (hive, subkey, wow6432node) in uninstall_keys {
+        let root_key = RegKey::predef(hive);
+        let accesses: Vec<u32> = if wow6432node {
+            vec![KEY_READ]
+        } else {
+            vec![KEY_READ | KEY_WOW64_64KEY, KEY_READ | KEY_WOW64_32KEY]
+        };
+        for access in accesses {
+            let Ok(root) = root_key.open_subkey_with_flags(subkey, access) else {
+                continue;
+            };
+            for child_name in root.enum_keys().flatten() {
+                let Ok(child) = root.open_subkey_with_flags(&child_name, access) else {
+                    continue;
+                };
+                let display_name: String = child.get_value("DisplayName").unwrap_or_default();
+                if !display_name.to_ascii_lowercase().contains("blender") {
+                    continue;
+                }
+                let install_location: String =
+                    child.get_value("InstallLocation").unwrap_or_default();
+                let display_icon: String = child.get_value("DisplayIcon").unwrap_or_default();
+                if let Some(executable) =
+                    blender_from_registry_entry(&install_location, &display_icon)
+                {
+                    let identity = executable.display().to_string().to_ascii_lowercase();
+                    if seen.insert(identity) {
+                        found.push(executable);
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Last-resort Windows search for unpacked or non-standard Blender folders.
+#[cfg(target_os = "windows")]
+fn last_resort_blender_locations() -> Vec<PathBuf> {
+    let program_files =
+        env_dir("ProgramFiles").unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
+    let mut found = Vec::new();
+    for directory in versioned_blender_subdirs(&program_files, Some("blender")) {
+        for name in blender_executable_names() {
+            found.push(directory.join(name));
+        }
+    }
+    for directory in versioned_blender_subdirs(&program_files.join("Blender Foundation"), None) {
+        for name in blender_executable_names() {
+            found.push(directory.join(name));
+        }
+    }
+    found
+}
+
+/// Resolves the Blender executable natively in Rust, or `None` when Blender
+/// is not installed. Resolution order mirrors `get_blender_binary` in
+/// `binaries.py`: explicit hint, environment variable, bundled folders, PATH,
+/// standard OS install roots, then the Windows uninstall registry.
+fn find_blender_binary(custom_path: Option<&str>) -> Option<PathBuf> {
+    if let Some(resolved) = resolve_blender_hint(custom_path) {
+        return Some(resolved);
+    }
+    if let Ok(environment) = std::env::var(RW_BLENDER_ENV_VAR) {
+        if let Some(resolved) = resolve_blender_hint(Some(&environment)) {
+            return Some(resolved);
+        }
+    }
+    for candidate in bundled_blender_locations() {
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    for name in blender_executable_names() {
+        if let Some(found) = find_executable_in_path(name) {
+            if is_executable_file(&found) {
+                return Some(found);
+            }
+        }
+    }
+    for candidate in standard_blender_locations() {
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        for candidate in registry_blender_locations() {
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+        for candidate in last_resort_blender_locations() {
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn blender_addon_config_root() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        let app_data = std::env::var_os("APPDATA")?;
+        if app_data.is_empty() {
+            return None;
+        }
+        return Some(
+            PathBuf::from(app_data)
+                .join("Blender Foundation")
+                .join("Blender"),
+        );
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var_os("HOME")?;
+        return Some(
+            PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("Blender"),
+        );
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+            if !xdg.is_empty() {
+                return Some(PathBuf::from(xdg).join("blender"));
+            }
+        }
+        let home = std::env::var_os("HOME")?;
+        Some(PathBuf::from(home).join(".config").join("blender"))
+    }
+}
+
+/// Per-version Blender addon folders in the user configuration directory,
+/// newest Blender version first and with Blender 4.2+ extension repository
+/// subfolders included.
+fn blender_addon_config_dirs() -> Vec<PathBuf> {
+    let Some(base) = blender_addon_config_root() else {
+        return Vec::new();
+    };
+    if !base.is_dir() {
+        return Vec::new();
+    }
+    let mut versions: Vec<PathBuf> = fs::read_dir(&base)
+        .map(|reader| {
+            reader
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.is_dir())
+                .collect()
+        })
+        .unwrap_or_default();
+    versions.sort_by_key(|path| std::cmp::Reverse(version_sort_key(&entry_label(path))));
+    let mut directories = Vec::new();
+    for version in versions {
+        for relative in ["scripts/addons", "scripts/addons_core", "extensions"] {
+            let folder = relative
+                .split('/')
+                .fold(version.clone(), |accumulated, part| accumulated.join(part));
+            if !folder.is_dir() {
+                continue;
+            }
+            directories.push(folder.clone());
+            if let Ok(entries) = fs::read_dir(&folder) {
+                for entry in entries.flatten() {
+                    let nested = entry.path();
+                    if nested.is_dir() {
+                        directories.push(nested);
+                    }
+                }
+            }
+        }
+    }
+    directories
+}
+
+/// Fallback addon discovery when Blender could not report enabled addons.
+fn scan_blender_addon_folders() -> Vec<String> {
+    let mut names = Vec::new();
+    for folder in blender_addon_config_dirs() {
+        if let Ok(entries) = fs::read_dir(&folder) {
+            for entry in entries.flatten() {
+                if let Some(name) = entry.file_name().to_str() {
+                    names.push(name.to_string());
+                }
+            }
+        }
+    }
+    names
+}
+
+/// Matches enabled addon module names against known module aliases, mirroring
+/// `_addon_present` in `binaries.py` (substring match after lowercasing and
+/// normalising dashes to underscores).
+fn addon_present(addon_names: &[String], candidates: &[&str]) -> bool {
+    if addon_names.is_empty() {
+        return false;
+    }
+    let lowered_candidates: Vec<String> = candidates
+        .iter()
+        .map(|candidate| candidate.to_ascii_lowercase())
+        .collect();
+    addon_names.iter().any(|name| {
+        let lowered = name.to_ascii_lowercase().replace('-', "_");
+        lowered_candidates
+            .iter()
+            .any(|candidate| lowered.contains(candidate.as_str()))
+    })
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+struct BlenderProbeOutput {
+    version: String,
+    addons: Vec<String>,
+}
+
+/// Parses the marked JSON payload emitted by the combined background probe.
+fn parse_blender_probe_output(text: &str) -> Option<BlenderProbeOutput> {
+    let mut version = String::new();
+    let mut addons: Vec<String> = Vec::new();
+    let mut saw_marker = false;
+    for line in text.lines() {
+        let Some(index) = line.find(RW_BLENDER_PROBE_MARKER) else {
+            continue;
+        };
+        let payload = line[index + RW_BLENDER_PROBE_MARKER.len()..].trim();
+        if payload.is_empty() {
+            continue;
+        }
+        let Ok(parsed) = serde_json::from_str::<serde_json::Value>(payload) else {
+            continue;
+        };
+        saw_marker = true;
+        if version.is_empty() {
+            if let Some(raw) = parsed.get("version").and_then(|value| value.as_str()) {
+                let parsed_version = parse_blender_version(raw);
+                version = if parsed_version.is_empty() {
+                    raw.trim().to_string()
+                } else {
+                    parsed_version
+                };
+            }
+        }
+        if let Some(items) = parsed.get("addons").and_then(|value| value.as_array()) {
+            for item in items {
+                if let Some(name) = item.as_str() {
+                    addons.push(name.to_string());
+                }
+            }
+        }
+    }
+    if !saw_marker {
+        return None;
+    }
+    Some(BlenderProbeOutput { version, addons })
+}
+
+fn blender_info_from_parts(
+    blender_path: &str,
+    version: String,
+    addons: &[String],
+) -> RwBlenderInfo {
+    RwBlenderInfo {
+        available: true,
+        path: blender_path.to_string(),
+        version,
+        mmd_tools: addon_present(addons, RW_MMD_ADDONS),
+        dragonff: addon_present(addons, RW_DFF_ADDONS),
+    }
+}
+
+/// Runs Blender through the shared bounded-output helper so Windows applies
+/// `CREATE_NO_WINDOW` (via `prepare_command`) and the process never flashes a
+/// console window, with a hard deadline on every probe.
+fn run_blender_command(
+    blender_path: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<std::process::Output, String> {
+    let mut command = Command::new(blender_path);
+    command.args(args);
+    crate::process::bounded_output(
+        &mut command,
+        timeout,
+        &std::sync::atomic::AtomicBool::new(false),
     )
-    .await
+}
+
+/// Detects Blender and its RenderWare addons natively in Rust. Returns an
+/// unavailable `RwBlenderInfo` immediately (no process spawned) when no
+/// Blender binary can be located.
+fn detect_blender_info_sync(custom_path: Option<&str>) -> RwBlenderInfo {
+    let mut info = RwBlenderInfo::default();
+    let Some(blender_path) = find_blender_binary(custom_path) else {
+        return info;
+    };
+    let path_text = blender_path.display().to_string();
+    info.path = path_text.clone();
+
+    // Preferred: one background launch reports version and enabled addons.
+    // `-noaudio` is Blender's single-dash flag; `--noaudio` is rejected as an
+    // unknown argument by Blender 4.x/5.x and would abort the probe.
+    let probe = run_blender_command(
+        &path_text,
+        &[
+            "--background",
+            "-noaudio",
+            "--python-expr",
+            RW_BLENDER_PROBE_EXPRESSION,
+        ],
+        RW_DETECT_TIMEOUT,
+    );
+    if let Ok(output) = probe {
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if let Some(parsed) = parse_blender_probe_output(&combined) {
+            if !parsed.version.is_empty() {
+                let addons = if parsed.addons.is_empty() {
+                    scan_blender_addon_folders()
+                } else {
+                    parsed.addons
+                };
+                return blender_info_from_parts(&path_text, parsed.version, &addons);
+            }
+        }
+    }
+
+    // Fallback: a plain `--version` banner plus an addon folder scan.
+    let version_output =
+        run_blender_command(&path_text, &["--version"], RW_BLENDER_VERSION_TIMEOUT);
+    let Ok(output) = version_output else {
+        return info;
+    };
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let version = parse_blender_version(&combined);
+    if !output.status.success() && version.is_empty() {
+        return info;
+    }
+    let addons = scan_blender_addon_folders();
+    blender_info_from_parts(&path_text, version, &addons)
+}
+
+fn resolve_blender_info(custom_path: Option<String>, force: bool) -> Result<RwBlenderInfo, String> {
+    let key = blender_cache_key(custom_path.as_deref());
+    if let Some(cached) = cached_blender_info_for(&key, force) {
+        return Ok(cached);
+    }
+    let info = detect_blender_info_sync(custom_path.as_deref());
+    store_blender_info(&key, &info);
+    Ok(info)
+}
+
+#[tauri::command]
+pub async fn rw_detect_blender(
+    custom_path: Option<String>,
+    force: Option<bool>,
+) -> Result<RwBlenderInfo, String> {
+    let force = force.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || resolve_blender_info(custom_path, force))
+        .await
+        .map_err(|error| format!("Could not detect Blender for the RenderWare pipeline: {error}"))?
 }
 
 #[tauri::command]
@@ -401,20 +1264,28 @@ pub async fn rw_inspect(path: String) -> Result<RwInspectResult, String> {
 /// detected or supplied Blender install.
 #[tauri::command]
 pub async fn rw_setup_addons(custom_path: Option<String>) -> Result<RwAddonSetupResult, String> {
+    let cache_key = blender_cache_key(custom_path.as_deref());
     let mut args = vec!["--rw-setup-addons".to_string()];
     if let Some(ref path) = custom_path {
         if !path.trim().is_empty() {
             args.push(format!("--rw-blender-path={}", path.trim()));
         }
     }
-    run_rw_engine_json(
+    let result: RwAddonSetupResult = run_rw_engine_json(
         args,
         RW_ADDON_SETUP_TIMEOUT,
         "Could not set up the Blender add-ons for the RenderWare pipeline",
         "RenderWare add-on setup",
         "Could not read RenderWare add-on setup output",
     )
-    .await
+    .await?;
+    // The addon set just changed inside Blender, so drop every cached probe
+    // result and seed the fresh one for this hint so the next detect is instant.
+    clear_blender_cache();
+    if result.blender.available {
+        store_blender_info(&cache_key, &result.blender);
+    }
+    Ok(result)
 }
 
 #[tauri::command]
@@ -765,5 +1636,133 @@ mod tests {
         }
         assert!(!is_asset_dir("Miku"));
         assert!(!is_asset_dir("model"));
+    }
+
+    #[test]
+    fn blender_probe_output_parses_version_and_bl_ext_addons() {
+        let output = "JC_RW_BLENDER_JSON:{\"version\":\"4.2.3 LTS\",\"addons\":[\"bl_ext.blender_org.mmd_tools\",\"bl_ext.blender_org.io_scene_dragonff\",\"cycles\"]}\nBlender 4.2.3 LTS (hash abc)\n";
+        let parsed = parse_blender_probe_output(output).expect("marker payload should parse");
+        assert_eq!(parsed.version, "4.2.3");
+
+        let info = blender_info_from_parts(
+            "C:\\Program Files\\Blender Foundation\\Blender 4.2\\blender.exe",
+            parsed.version.clone(),
+            &parsed.addons,
+        );
+        assert!(info.available);
+        assert!(info.mmd_tools);
+        assert!(info.dragonff);
+        assert_eq!(info.version, "4.2.3");
+
+        assert!(parse_blender_probe_output("Blender quit\n").is_none());
+        let legacy = parse_blender_probe_output(
+            "JC_RW_BLENDER_JSON:{\"version\":\"4.2.3\",\"addons\":[\"mmd_tools\"]}\n",
+        )
+        .expect("legacy marker payload should parse");
+        assert!(addon_present(&legacy.addons, RW_MMD_ADDONS));
+        assert!(!addon_present(&legacy.addons, RW_DFF_ADDONS));
+    }
+
+    #[test]
+    fn blender_addon_alias_matching_covers_legacy_and_extension_modules() {
+        for names in [
+            vec!["mmd_tools".to_string()],
+            vec!["CATS_Blender_Plugin".to_string()],
+            vec!["bl_ext.user_default.mmd_tools".to_string()],
+            vec!["bl_ext.blender_org.mmd_tools".to_string()],
+        ] {
+            assert!(
+                addon_present(&names, RW_MMD_ADDONS),
+                "{names:?} must match mmd_tools"
+            );
+        }
+        for names in [
+            vec!["io_scene_dragonff".to_string()],
+            vec!["dragonff".to_string()],
+            vec!["DragonFF".to_string()],
+            vec!["bl_ext.user_default.io_scene_dragonff".to_string()],
+            vec!["bl_ext.blender_org.io_scene_dragonff".to_string()],
+        ] {
+            assert!(
+                addon_present(&names, RW_DFF_ADDONS),
+                "{names:?} must match dragonff"
+            );
+        }
+        assert!(!addon_present(&["cycles".to_string()], RW_MMD_ADDONS));
+        assert!(!addon_present(&["cycles".to_string()], RW_DFF_ADDONS));
+        assert!(!addon_present(&[], RW_DFF_ADDONS));
+    }
+
+    #[test]
+    fn blender_version_parsing_handles_banner_and_plain_strings() {
+        assert_eq!(
+            parse_blender_version("Blender 4.2.3 LTS (hash abc)"),
+            "4.2.3"
+        );
+        assert_eq!(parse_blender_version("Blender 5.2"), "5.2");
+        assert_eq!(parse_blender_version("4.2.3 LTS"), "4.2.3");
+        assert_eq!(parse_blender_version("blender 3.6.5"), "3.6.5");
+        assert_eq!(parse_blender_version("no version here"), "");
+    }
+
+    #[test]
+    fn blender_version_sort_prefers_newest_install() {
+        assert!(version_sort_key("Blender 5.2") > version_sort_key("Blender 4.2"));
+        assert!(version_sort_key("Blender 4.2") > version_sort_key("Blender 3.6"));
+        assert!(version_sort_key("Blender 4.2.1") > version_sort_key("Blender 4.2"));
+        let mut names = vec!["Blender 3.6", "Blender 5.2", "Blender 4.2", "Blender 4.2.1"];
+        names.sort_by_key(|name| std::cmp::Reverse(version_sort_key(name)));
+        assert_eq!(
+            names,
+            vec!["Blender 5.2", "Blender 4.2.1", "Blender 4.2", "Blender 3.6"]
+        );
+    }
+
+    #[test]
+    fn blender_detect_cache_hits_invalidates_and_force_bypasses() {
+        let tree = TempTree::new("blender-cache");
+        let fake = tree.file("blender.exe");
+        let key = format!("cache-test-{}", std::process::id());
+        let info = RwBlenderInfo {
+            available: true,
+            path: fake.display().to_string(),
+            version: "4.2.3".into(),
+            mmd_tools: true,
+            dragonff: false,
+        };
+        store_blender_info(&key, &info);
+
+        // Cache hit while the recorded binary still exists on disk.
+        let hit = cached_blender_info_for(&key, false).expect("cache should hit");
+        assert_eq!(hit.version, "4.2.3");
+        assert!(hit.mmd_tools);
+        assert!(!hit.dragonff);
+        assert_eq!(hit.path, info.path);
+
+        // resolve_blender_info returns the cached entry without probing: the
+        // custom_path is not a real binary, so a cache miss would come back
+        // unavailable instead.
+        let resolved = resolve_blender_info(Some(key.clone()), false).expect("resolve from cache");
+        assert_eq!(resolved.version, "4.2.3");
+
+        // force bypasses the cache lookup entirely.
+        assert!(cached_blender_info_for(&key, true).is_none());
+
+        // Stale entry: once the cached binary is gone, lookup rejects it.
+        fs::remove_file(&fake).expect("remove fake blender");
+        assert!(cached_blender_info_for(&key, false).is_none());
+
+        // rw_setup_addons clears the cache and re-seeds the fresh entry.
+        fs::write(&fake, b"stub").expect("restore fake blender");
+        store_blender_info(&key, &info);
+        assert!(cached_blender_info(&key).is_some());
+        clear_blender_cache();
+        assert!(cached_blender_info(&key).is_none());
+
+        assert_eq!(
+            blender_cache_key(Some("  C:\\Blender\\blender.exe  ")),
+            "C:\\Blender\\blender.exe"
+        );
+        assert_eq!(blender_cache_key(None), "");
     }
 }

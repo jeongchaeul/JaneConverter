@@ -231,7 +231,9 @@ def test_macos_build_is_native_arch_specific_and_ad_hoc_signed():
     assert "macos-$ARCH.dmg" in script
     assert "shasum -a 256" in script
     assert "uv run --locked python" in script
-    assert "python3" not in script and "pip " not in script
+    # python3 is reserved for the cached-updater fast path, whose helpers are
+    # stdlib-only; the full build still goes through uv and never pip.
+    assert "pip " not in script
 
 
 def test_tauri_runtime_paths_support_frozen_windows_linux_and_macos_engines():
@@ -601,10 +603,16 @@ def test_packaging_scripts_accept_a_cargo_profile_without_changing_the_default()
 def test_continuous_workflow_builds_early_but_still_gates_on_validation():
     workflow = read(".github/workflows/continuous-updates.yml")
 
+    validate = workflow.split("\n  validate:", 1)[1].split("\n  prepare:", 1)[0]
+    # The bundled engine is Python 3.12, so the gate only runs that interpreter.
+    assert "python_versions: '[\"3.12\"]'" in validate
+
     prepare = workflow.split("\n  prepare:", 1)[1].split("\n  windows-x64:", 1)[0]
     # Packaging starts on push instead of after the whole test matrix.
     assert "\n    needs:" not in prepare
     assert "github.ref == 'refs/heads/main'" in prepare
+    # Version computation uses the runner's stdlib python3, not a synced env.
+    assert "uv sync" not in prepare
 
     for job in ("windows-x64:", "linux-x86_64:", "macos:"):
         body = workflow.split(f"\n  {job}", 1)[1]
@@ -619,8 +627,12 @@ def test_continuous_workflow_builds_early_but_still_gates_on_validation():
 
     # The speedups apply to the continuous feed only.
     assert "-CargoProfile continuous" in workflow
-    assert "-NsisCompression bzip2" in workflow
+    assert "-NsisCompression zlib" in workflow
     assert workflow.count("--cargo-profile continuous") == 2
+
+    # zlib is the fastest NSIS algorithm Tauri accepts, and releases keep LZMA.
+    release = read(".github/workflows/release.yml")
+    assert "zlib" not in release
 
 
 def test_release_workflow_keeps_the_release_profile_and_lzma_compression():
@@ -635,6 +647,7 @@ def test_release_workflow_keeps_the_release_profile_and_lzma_compression():
         "cargo-profile",
         "continuous",
         "bzip2",
+        "zlib",
         "CARGO_PROFILE_RELEASE_LTO",
     ):
         assert continuous_only not in release

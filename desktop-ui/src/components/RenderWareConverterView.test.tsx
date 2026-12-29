@@ -112,10 +112,53 @@ describe("RenderWareConverterView", () => {
     });
 
     expect(bridge.rwDetectBlender).toHaveBeenCalled();
+    // The initial probe leaves the Rust session cache enabled; only manual
+    // re-detection forces a fresh scan.
+    expect(bridge.rwDetectBlender).toHaveBeenCalledWith();
     expect(container.textContent).toContain("Blender ready");
     expect(container.textContent).toContain("4.2.3 LTS");
     expect(container.textContent).toContain("mmd_tools installed");
     expect(container.textContent).toContain("DragonFF installed");
+  });
+
+  it("shows a scanning indicator while Blender detection is pending, then the ready state", async () => {
+    let resolveDetect: (info: typeof readyBlender) => void = () => {};
+    bridge.rwDetectBlender.mockImplementation(
+      () =>
+        new Promise<typeof readyBlender>((resolve) => {
+          resolveDetect = resolve;
+        }),
+    );
+
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(<RenderWareConverterView onStatus={vi.fn()} />);
+    });
+
+    expect(bridge.rwDetectBlender).toHaveBeenCalled();
+    expect(container.textContent).toContain("Scanning for Blender...");
+    expect(container.textContent).toContain("Scanning local installs, BLENDER_PATH, and add-ons...");
+    const redetectBtn = Array.from(container.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("Scanning..."),
+    ) as HTMLButtonElement | undefined;
+    expect(redetectBtn).toBeDefined();
+    expect(redetectBtn?.disabled).toBe(true);
+    expect(container.textContent).not.toContain("Blender not detected");
+    expect(container.textContent).not.toContain("Set BLENDER_PATH or point at blender.exe below.");
+
+    await act(async () => {
+      resolveDetect(readyBlender);
+    });
+
+    expect(container.textContent).toContain("Blender ready");
+    expect(container.textContent).toContain("4.2.3 LTS");
+    expect(container.textContent).toContain("mmd_tools installed");
+    expect(container.textContent).toContain("DragonFF installed");
+    expect(
+      Array.from(container.querySelectorAll("button")).some((button) =>
+        button.textContent?.includes("Re-detect"),
+      ),
+    ).toBe(true);
   });
 
   it("reports a missing Blender instead of pretending it is ready", async () => {
@@ -134,6 +177,61 @@ describe("RenderWareConverterView", () => {
 
     expect(container.textContent).toContain("Blender not detected");
     expect(container.textContent).not.toContain("Blender ready");
+  });
+
+  it("forces a fresh Blender scan on manual Re-detect and Use this Blender", async () => {
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(<RenderWareConverterView onStatus={vi.fn()} />);
+    });
+
+    expect(bridge.rwDetectBlender).toHaveBeenCalledTimes(1);
+    expect(bridge.rwDetectBlender).toHaveBeenLastCalledWith();
+
+    bridge.rwDetectBlender.mockClear();
+
+    const redetectBtn = Array.from(container.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("Re-detect"),
+    ) as HTMLButtonElement | undefined;
+    expect(redetectBtn).toBeDefined();
+    await act(async () => {
+      redetectBtn?.click();
+    });
+
+    expect(bridge.rwDetectBlender).toHaveBeenCalledTimes(1);
+    expect(bridge.rwDetectBlender).toHaveBeenCalledWith(undefined, true);
+
+    bridge.rwDetectBlender.mockClear();
+
+    const togglePathBtn = Array.from(container.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("Custom Blender path"),
+    );
+    expect(togglePathBtn).toBeDefined();
+    await act(async () => {
+      togglePathBtn?.click();
+    });
+
+    const pathInput = container.querySelector('input[type="text"]') as HTMLInputElement | null;
+    expect(pathInput).not.toBeNull();
+    const customPath = "C:\\Program Files\\Blender Foundation\\Blender 4.2\\blender.exe";
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(
+        pathInput,
+        customPath,
+      );
+      pathInput?.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+
+    const useBtn = Array.from(container.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("Use this Blender"),
+    );
+    expect(useBtn).toBeDefined();
+    await act(async () => {
+      useBtn?.click();
+    });
+
+    expect(bridge.rwDetectBlender).toHaveBeenCalledTimes(1);
+    expect(bridge.rwDetectBlender).toHaveBeenCalledWith(customPath, true);
   });
 
   it("converts a chosen 3D model and renders the DFF/TXD outcome cards", async () => {

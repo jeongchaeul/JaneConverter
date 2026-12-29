@@ -330,19 +330,36 @@ pub async fn runtime_self_check() -> Result<serde_json::Value, String> {
     .map_err(|e| format!("Task execution error: {e}"))
 }
 
+fn acquire_settings_save_guards<'a>(
+    settings_gate: &'a std::sync::RwLock<()>,
+    settings_write: &'a std::sync::Mutex<()>,
+) -> Result<
+    (
+        std::sync::RwLockReadGuard<'a, ()>,
+        std::sync::MutexGuard<'a, ()>,
+    ),
+    String,
+> {
+    let gate_guard = settings_gate.try_read().map_err(|error| match error {
+        std::sync::TryLockError::WouldBlock => "A library move is already running.",
+        std::sync::TryLockError::Poisoned(_) => "The storage operation registry is unavailable.",
+    })?;
+    let write_guard = settings_write
+        .lock()
+        .map_err(|_| "The settings writer is unavailable.".to_owned())?;
+    Ok((gate_guard, write_guard))
+}
+
 #[tauri::command]
 pub async fn settings_save(
     state: State<'_, AppState>,
     settings: model::ConverterSettings,
 ) -> Result<(), String> {
-    let storage_operation = std::sync::Arc::clone(&state.storage_operation);
+    let settings_gate = std::sync::Arc::clone(&state.settings_gate);
+    let settings_write = std::sync::Arc::clone(&state.settings_write);
     tauri::async_runtime::spawn_blocking(move || {
-        let _storage_guard = storage_operation.try_lock().map_err(|error| match error {
-            std::sync::TryLockError::WouldBlock => "A library move is already running.",
-            std::sync::TryLockError::Poisoned(_) => {
-                "The storage operation registry is unavailable."
-            }
-        })?;
+        let (_gate_guard, _write_guard) =
+            acquire_settings_save_guards(&settings_gate, &settings_write)?;
         write_settings(&settings).map_err(|error| format!("Could not save settings: {error}"))
     })
     .await
@@ -355,6 +372,7 @@ pub async fn set_data_root_path(
     path: String,
 ) -> Result<String, String> {
     let storage_operation = std::sync::Arc::clone(&state.storage_operation);
+    let settings_gate = std::sync::Arc::clone(&state.settings_gate);
     let active_job = std::sync::Arc::clone(&state.active_job);
     tauri::async_runtime::spawn_blocking(move || {
         let _storage_guard = storage_operation.try_lock().map_err(|error| match error {
@@ -363,6 +381,9 @@ pub async fn set_data_root_path(
                 "The storage operation registry is unavailable."
             }
         })?;
+        let _gate_guard = settings_gate
+            .write()
+            .map_err(|_| "The storage operation registry is unavailable.")?;
         if active_job
             .lock()
             .map_err(|_| "The conversion registry is unavailable.")?
@@ -833,4 +854,78 @@ pub fn window_close(
 #[tauri::command]
 pub fn window_is_maximized(window: tauri::Window) -> Result<bool, String> {
     window.is_maximized().map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier, Mutex, RwLock};
+    use std::thread;
+    use std::time::Duration;
+
+    #[test]
+    fn concurrent_settings_save_lock_acquisitions_serialize_without_would_block() {
+        let gate = Arc::new(RwLock::new(()));
+        let writer = Arc::new(Mutex::new(()));
+        let barrier = Arc::new(Barrier::new(2));
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                let gate = Arc::clone(&gate);
+                let writer = Arc::clone(&writer);
+                let barrier = Arc::clone(&barrier);
+                let active = Arc::clone(&active);
+                let max_active = Arc::clone(&max_active);
+                thread::spawn(move || {
+                    barrier.wait();
+                    let guards = acquire_settings_save_guards(&gate, &writer)
+                        .expect("concurrent settings_save must queue, not fail");
+                    let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_active.fetch_max(current, Ordering::SeqCst);
+                    thread::sleep(Duration::from_millis(30));
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    drop(guards);
+                })
+            })
+            .collect();
+
+        for handle in handles {
+            handle.join().expect("thread should finish cleanly");
+        }
+        assert_eq!(max_active.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn settings_save_reports_library_move_while_storage_operation_holds_gate() {
+        let gate = RwLock::new(());
+        let writer = Mutex::new(());
+        let _storage_guard = gate.write().expect("acquire storage gate write lock");
+
+        let error = acquire_settings_save_guards(&gate, &writer)
+            .err()
+            .expect("settings save must be rejected during a storage operation");
+        assert_eq!(error, "A library move is already running.");
+    }
+
+    #[test]
+    fn conversion_read_gate_blocks_only_for_storage_operations() {
+        let gate = RwLock::new(());
+        let writer = Mutex::new(());
+
+        {
+            let guards =
+                acquire_settings_save_guards(&gate, &writer).expect("acquire settings save guards");
+            assert!(gate.try_read().is_ok());
+            drop(guards);
+        }
+
+        let _storage_guard = gate.write().expect("acquire storage gate write lock");
+        assert!(matches!(
+            gate.try_read(),
+            Err(std::sync::TryLockError::WouldBlock)
+        ));
+    }
 }
