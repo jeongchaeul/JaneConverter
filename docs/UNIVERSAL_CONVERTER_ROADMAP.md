@@ -2,6 +2,8 @@
 
 **Baseline version:** `v2.3.7`
 
+> **Live current state:** For the exact current version, shipped commits, architecture decisions, caveats, and verification commands, read **[PROGRESS_AND_HANDOFF.md](PROGRESS_AND_HANDOFF.md)**. That document is the active handoff source updated on every milestone push; this roadmap describes the phased plan and historical implementation record.
+
 This roadmap describes the phased evolution of JaneConverter from a media download and conversion toolbox into a focused local converter for video, audio, images, camera RAW, 3D assets, and DAW project utilities.
 
 Every phase is scoped to be independently shippable. Each phase lands behind its own tests, keeps the existing `v2.3.7` behavior as the default path, and must pass the full local verification matrix (Python suite, browser extension tests, desktop UI Vitest and build, Rust Tauri bridge format check and cargo tests) plus live CI on Windows x64, Ubuntu 22.04, macOS arm64, and macOS x64 before it is considered complete.
@@ -204,6 +206,21 @@ Local verification results (2026-12-29):
 - `cargo test --manifest-path desktop-ui/src-tauri/Cargo.toml`: 164 passed, 0 failed (exit 0).
 - `cd desktop-ui && npm test -- --run`: 24 test files passed, 245 tests passed. The first run flaked one SettingsView Matugen test under parallel load; the file passed standalone (15/15) and the full suite passed on rerun (245/245).
 - `cd desktop-ui && npm run build`: succeeded (Vite production build, 1668 modules transformed, exit 0).
+
+---
+
+## Post-Phase-6 Hardening and Polish (Completed 2026-12-29)
+
+**Status: Implemented / Verified**
+
+Follow-up hardening landed after the roadmap phases:
+
+- **Bundled image wheels (`aaffdc8`)**: HEIC (`pillow-heif 1.8.1`), JXL (`pillow-jxl-plugin 1.3.8`), Camera RAW (`rawpy 0.25.1`), and SVG (`resvg-py 0.6.0`) ship inside the frozen engine with smoke tests (`PNG -> HEIC`, `PNG -> JXL`, `SVG -> PNG`), so every Phase 3 capability reports `true` in packaged builds. The same commit hardens sibling bundled FFmpeg priority and cached encoder and filter guards.
+- **Linux RPATH fix (`818edab`, with `4cd1cc3` and `89de7aa`)**: The Linux AppImage build sets `NO_STRIP=true` so linuxdeploy accepts modern manylinux wheel binaries, normalizes `$ORIGIN` RPATH on bundled wheel libraries so linuxdeploy resolves `rawpy` dependencies, and runs `tauri build --verbose` to surface linuxdeploy output on failures.
+- **Honest Windows RAM reporting (`ec7331d`)**: Removed cosmetic `SetProcessWorkingSetSize` trimming so memory telemetry reflects real usage, with genuine heap drops and WebView2 `LOW` memory usage and `TrySuspend`.
+- **`UpdateChangesModal` redesign (`48a344b`)**: Highlights the latest update summary card and collapses installed update history.
+
+See [PROGRESS_AND_HANDOFF.md](PROGRESS_AND_HANDOFF.md) for the live current-state summary and verification commands.
 
 ---
 
