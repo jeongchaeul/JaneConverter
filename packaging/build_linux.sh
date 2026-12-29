@@ -401,6 +401,10 @@ export npm_config_cache="${npm_config_cache:-$BUILD_ROOT/npm-cache}"
   npm run build
 )
 write_tauri_config
+# Newer manylinux wheels (pillow-heif, pillow-jxl, rawpy, resvg-py) carry modern
+# ELF sections that Ubuntu 22.04's older strip inside linuxdeploy rejects (Tauri #8929).
+# Cargo release and PyInstaller already strip their outputs safely.
+export NO_STRIP=true
 if ((ENABLE_UPDATER)); then
   export JANECONVERTER_BUILD_COMMIT="$BUILD_COMMIT"
   echo "Building the signed Linux AppImage updater..."
