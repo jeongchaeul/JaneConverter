@@ -357,21 +357,6 @@ fn is_app_state_idle(state: &AppState) -> bool {
     no_job && no_access && no_fb && no_social
 }
 
-#[cfg(target_os = "windows")]
-fn trim_windows_working_set() {
-    extern "system" {
-        fn GetCurrentProcess() -> isize;
-        fn SetProcessWorkingSetSize(
-            h_process: isize,
-            dw_minimum_working_set_size: usize,
-            dw_maximum_working_set_size: usize,
-        ) -> i32;
-    }
-    unsafe {
-        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
-    }
-}
-
 #[cfg(target_os = "linux")]
 fn configure_linux_webview_memory_management(window: &WebviewWindow, state: AppState) {
     use webkit2gtk::{CacheModel, WebContextExt, WebViewExt};
@@ -473,7 +458,6 @@ fn configure_webview_memory_management(window: &WebviewWindow, state: AppState) 
                 set_webview_memory_state(&webview_window, true, WebviewSuspendAction::None);
                 catalog::clear_cache();
                 library::clear_timings_cache();
-                trim_windows_working_set();
             }
         }
         tauri::WindowEvent::Resized(_) => {
@@ -489,7 +473,6 @@ fn configure_webview_memory_management(window: &WebviewWindow, state: AppState) 
                         WebviewSuspendAction::TrySuspend,
                     );
                 }
-                trim_windows_working_set();
             } else if !minimized && was_minimized.swap(false, std::sync::atomic::Ordering::Relaxed)
             {
                 set_webview_memory_state(&webview_window, false, WebviewSuspendAction::Resume);
@@ -514,11 +497,11 @@ pub fn run() {
                 .spawn(|| {
                     sweep_stale_webview_profiles_sync();
                     native_log::log_startup();
-                    std::thread::sleep(std::time::Duration::from_secs(5));
-                    #[cfg(target_os = "windows")]
-                    trim_windows_working_set();
                     #[cfg(target_os = "linux")]
-                    trim_linux_heap();
+                    {
+                        std::thread::sleep(std::time::Duration::from_secs(5));
+                        trim_linux_heap();
+                    }
                 });
             #[cfg(any(target_os = "windows", target_os = "linux"))]
             {
